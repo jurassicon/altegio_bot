@@ -52,7 +52,7 @@ from altegio_bot.campaigns.easyweek_customer_history import (
 )
 from altegio_bot.campaigns.easyweek_eligibility import OPTED_OUT
 from altegio_bot.campaigns.easyweek_preview_history import (
-    HISTORY_CHECK_DEADLINE,
+    HISTORY_CHECK_TIMED_OUT,
     PREVIEW_HISTORY_META_KEY,
     PreviewCandidate,
     PreviewHistoryOutcome,
@@ -783,6 +783,11 @@ async def test_the_phase_deadline_withholds_what_it_could_not_read(
     so the deadline is reached deterministically. The first candidate's own read
     completes, and its verified row survives the timeout — a phase that lost
     finished work would be re-reading histories it had already paid for.
+
+    The blocked row's reason says a READ was interrupted, not that the phase
+    never reached it: the request went out and the workspace was asked. The other
+    case — a row no request was ever made for — is its own reason and is covered
+    in ``campaigns/test_easyweek_preview_identity.py``.
     """
     first = await _earned(session_maker, 1)
     second = await _earned(session_maker, 2)
@@ -808,8 +813,10 @@ async def test_the_phase_deadline_withholds_what_it_could_not_read(
     rows = {row.client_id: row for row in await _rows(session_maker, run.id)}
 
     assert rows[first.client_id].excluded_reason is None
-    assert rows[second.client_id].excluded_reason == HISTORY_CHECK_DEADLINE
-    assert _facts(rows[second.client_id])["completed_visits_total"] is None
+    assert rows[second.client_id].excluded_reason == HISTORY_CHECK_TIMED_OUT
+    facts = _facts(rows[second.client_id])
+    assert facts["completed_visits_total"] is None
+    assert facts["requests_started"] == 1
     blocked.set()
 
 
@@ -917,6 +924,9 @@ async def test_a_return_after_the_preview_leaves_the_snapshot_alone(
                 client_id=person.client_id or 0,
                 booking_uuid=person.booking_uuid,
                 numeric_customer_id=person.customer_id,
+                # §44.2's contact route, as the runner supplies it: the number
+                # this booking's own delivery captured.
+                captured_contact=person.phone,
             )
         ],
         location=registry().locations[COMPANY_ID],

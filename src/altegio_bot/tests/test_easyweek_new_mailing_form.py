@@ -43,8 +43,9 @@ import altegio_bot.campaigns.runner as runner_module
 import altegio_bot.ops.campaigns_api as campaigns_api_module
 import altegio_bot.ops.router as ops_router_module
 from altegio_bot.campaigns.easyweek_customer_history import HISTORY_COMPLETED_VISITS_NOT_ONE
+from altegio_bot.campaigns.easyweek_preview_history import HISTORY_CHECK_ABSENT_TEXT
 from altegio_bot.main import app
-from altegio_bot.models.models import PROVIDER_ALTEGIO, CampaignRun
+from altegio_bot.models.models import PROVIDER_ALTEGIO, CampaignRecipient, CampaignRun
 from altegio_bot.ops.auth import require_ops_auth
 from altegio_bot.tests.easyweek_preview_history_fixtures import (
     SyntheticEasyWeek,
@@ -93,6 +94,12 @@ async def http_client(session_maker, monkeypatch) -> AsyncClient:
     monkeypatch.setattr(campaigns_api_module, "SessionLocal", session_maker)
     monkeypatch.setattr(runner_module, "SessionLocal", session_maker)
     monkeypatch.setattr(segment_module, "SessionLocal", session_maker)
+    # The live phase reads the local database too — §44.2's identity rule and its
+    # contact route — through its own short sessions. Patched here rather than in
+    # each test, because every test in this module drives the real endpoint
+    # against this database and a session pointing anywhere else cannot see the
+    # rows the test has just written.
+    patch_preview_sessions(monkeypatch, session_maker)
     monkeypatch.setitem(app.dependency_overrides, require_ops_auth, lambda: None)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
@@ -934,3 +941,207 @@ emit({start: el("f-period-start").value, end: el("f-period-end").value});
 
     assert answer["start"] == "2026-10-01"
     assert answer["end"] == "2026-10-31"
+
+
+# ===========================================================================
+# 6. Review round 2: the branch calendar on every EasyWeek screen
+# ===========================================================================
+#
+# One wave, one pair of days, everywhere an operator can read it. A correctly
+# bounded Karlsruhe October begins at 22:00 on 30 September, so every surface
+# that printed the first ten characters of the stored instant named the wrong
+# month — and the period itself was right, which is the worst version of this.
+
+
+@pytest.mark.asyncio
+async def test_the_detail_page_names_the_branches_own_calendar_period(http_client, session_maker) -> None:
+    """Full Karlsruhe October reads as 1–31 October on the campaign page."""
+    summary = await _create_preview_for_days(http_client, company_id=COMPANY_ID)
+
+    page = (await http_client.get(f"/ops/campaigns/{summary['id']}")).text
+
+    assert "Календарный период филиала" in page
+    assert "2026-10-01 — 2026-10-31" in page
+
+
+@pytest.mark.asyncio
+async def test_an_arbitrary_range_is_named_as_itself(http_client) -> None:
+    """Not rounded to its month, in the JSON or on the page."""
+    summary = await _create_preview_for_days(
+        http_client, company_id=COMPANY_ID, first_day="2026-10-05", last_day="2026-10-09"
+    )
+
+    assert (summary["period_first_day"], summary["period_last_day"]) == ("2026-10-05", "2026-10-09")
+    page = (await http_client.get(f"/ops/campaigns/{summary['id']}")).text
+    assert "2026-10-05 — 2026-10-09" in page
+
+
+@pytest.mark.asyncio
+async def test_an_altegio_run_is_not_described_by_the_branch_calendar(http_client, session_maker) -> None:
+    """The new semantics are EasyWeek's. An Altegio run keeps its instants only.
+
+    Stating a branch calendar about an Altegio run would describe it with a rule
+    it was never created under, and its own screens are unchanged — which is also
+    what keeps every other consumer of this API reading what it always did.
+    """
+    async with session_maker() as session:
+        async with session.begin():
+            run = CampaignRun(
+                provider=PROVIDER_ALTEGIO,
+                campaign_code="new_clients_monthly",
+                mode="preview",
+                company_ids=[COMPANY_ID],
+                period_start=datetime(2026, 10, 1, tzinfo=timezone.utc),
+                period_end=datetime(2026, 10, 31, 23, 59, 59, tzinfo=timezone.utc),
+                status="completed",
+            )
+            session.add(run)
+            await session.flush()
+            run_id = run.id
+
+    page = (await http_client.get(f"/ops/campaigns/{run_id}")).text
+    listing = (await http_client.get("/ops/campaigns/runs?limit=50")).json()
+    row = next(item for item in listing["items"] if item["id"] == run_id)
+
+    assert "Календарный период филиала" not in page
+    assert row["period_first_day"] is None and row["period_last_day"] is None
+    assert row["period_start"].startswith("2026-10-01T00:00:00")
+
+
+# ===========================================================================
+# 7. Review round 2: the four outcomes, told apart on every surface
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_a_source_booking_the_history_describes_differently_says_so(
+    http_client, session_maker, monkeypatch
+) -> None:
+    """The concrete reason reaches the screen, not just the counters.
+
+    One completed visit, inside the period, nothing booked ahead — and the
+    booking's own response and its row in the history disagree about when it
+    started. Every number looks ordinary, so a sentence built from the counters
+    alone said nothing at all about why the row was refused.
+    """
+    person = await seed_person(session_maker, 1, visits_total=1, local_counter=1, local_stamp=STAMP)
+    api = single_visit_world([person], location_uuid=LOCATION_UUID, start_time=START)
+    direct = api.get_booking
+
+    async def shifted(booking_uuid: str) -> Any:
+        payload = dict(await direct(booking_uuid))
+        # The same booking, one hour later. Only the direct read moves; the
+        # history keeps the original time.
+        payload["start_time"] = (START + timedelta(hours=1)).isoformat()
+        return payload
+
+    api.get_booking = shifted  # type: ignore[method-assign]
+    patch_preview_reader(monkeypatch, api)
+    patch_preview_sessions(monkeypatch, session_maker)
+
+    summary = await _create_preview_for_days(http_client, company_id=COMPANY_ID)
+    rows = (await http_client.get(f"/ops/campaigns/runs/{summary['id']}/recipients")).json()["items"]
+    row = next(item for item in rows if item["client_id"] == person.client_id)
+
+    check = row["history_check"]
+    assert row["excluded_reason"] == "easyweek_campaign_source_booking_state_mismatch"
+    assert check["stage"] == "unverified"
+    assert "расходятся по времени или состоянию" in check["summary"]
+    # And the history WAS read in full, which is what makes this a fact about the
+    # booking rather than a failure to check.
+    assert check["history_complete"] is True
+    assert check["attempted"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_old_snapshot_without_facts_states_that_there_is_no_check_data(http_client, session_maker) -> None:
+    """A preview from before the live check says so, on the page and in the JSON.
+
+    Built as such a snapshot really is: an automatic row with its §33.2 durable
+    source proof — the five fields an earned row has always carried — and nothing
+    from the live phase, because the live phase did not exist when it was
+    published. Silence read as "fine" is the substitution §47 exists to remove,
+    so the absence of historical check data is stated rather than left blank.
+    """
+    person = await seed_person(session_maker, 1, visits_total=1, local_counter=1, local_stamp=STAMP)
+    async with session_maker() as session:
+        async with session.begin():
+            run = CampaignRun(
+                provider="easyweek",
+                campaign_code="new_clients_monthly",
+                mode="preview",
+                company_ids=[COMPANY_ID],
+                period_start=datetime(2026, 9, 30, 22, tzinfo=timezone.utc),
+                period_end=datetime(2026, 10, 31, 23, tzinfo=timezone.utc),
+                status="completed",
+            )
+            session.add(run)
+            await session.flush()
+            session.add(
+                CampaignRecipient(
+                    campaign_run_id=run.id,
+                    provider="easyweek",
+                    company_id=COMPANY_ID,
+                    client_id=person.client_id,
+                    phone_e164=person.phone,
+                    display_name=person.name,
+                    status="candidate",
+                    recipient_basis="earned_first_visit",
+                    source_easyweek_event_id=person.event_ids[0],
+                    source_record_id=person.record_id,
+                    source_booking_uuid=person.booking_uuid,
+                    source_visits_total=1,
+                    source_visits_total_updated_at=STAMP,
+                )
+            )
+            run_id = run.id
+
+    rows = (await http_client.get(f"/ops/campaigns/runs/{run_id}/recipients")).json()["items"]
+    page = (await http_client.get(f"/ops/campaigns/{run_id}/recipients")).text
+    detail = (await http_client.get(f"/ops/campaigns/runs/{run_id}")).json()
+
+    assert rows[0]["history_check"] is None
+    assert HISTORY_CHECK_ABSENT_TEXT in page
+    # The run itself carries no live-check record either, which is what "created
+    # before §47" means — as opposed to "the phase ran and found nobody".
+    assert detail.get("meta_live_history_check") is None
+
+
+@pytest.mark.asyncio
+async def test_the_totals_and_the_rows_agree_in_ops_and_json(http_client, session_maker, monkeypatch) -> None:
+    """Candidates, checked, verified, proven exclusions — reconciled, not restated.
+
+    Two people: one with a single October visit and one who came twice. The
+    coverage numbers the run publishes have to add up to the rows the recipients
+    endpoint returns, because an operator reads one of them and acts on the other.
+    """
+    good = await seed_person(session_maker, 1, visits_total=1, local_counter=1, local_stamp=STAMP)
+    # The control case §47 exists for: two different October bookings whose
+    # deliveries carried counters 0 and 1, so the local selection took the second
+    # for a first visit. Only the live read knows there were two.
+    twice = await seed_person(session_maker, 2, visits_total=0, local_counter=1, local_stamp=STAMP)
+    second = await seed_second_booking(session_maker, twice, visits_total=1, starts_at=SECOND_START)
+    api = single_visit_world([good, twice], location_uuid=LOCATION_UUID, start_time=START)
+    api.visit(
+        booking_uuid=second.booking_uuid,
+        customer_uuid=customer_uuid_for(twice.index),
+        location_uuid=LOCATION_UUID,
+        start_time=SECOND_START,
+    )
+    patch_preview_reader(monkeypatch, api)
+    patch_preview_sessions(monkeypatch, session_maker)
+
+    summary = await _create_preview_for_days(http_client, company_id=COMPANY_ID)
+    detail = (await http_client.get(f"/ops/campaigns/runs/{summary['id']}")).json()
+    rows = (await http_client.get(f"/ops/campaigns/runs/{summary['id']}/recipients")).json()["items"]
+
+    coverage = detail["meta_live_history_check"]["coverage"]
+    checks = [row["history_check"] for row in rows if row["history_check"] is not None]
+    assert coverage.get("history_candidates", 0) == len(checks)
+    assert coverage.get("history_checked_candidates", 0) == sum(1 for check in checks if check["attempted"])
+    assert coverage.get("history_verified_first_visit", 0) == sum(1 for check in checks if check["verified"])
+    assert coverage.get("history_proven_exclusions", 0) == sum(1 for check in checks if check["proven_exclusion"])
+    assert "history_not_attempted" not in coverage
+    # And the two rows really are the two different answers this test is about.
+    assert sorted(check["stage"] for check in checks) == ["proven_exclusion", "verified"]
+    assert {row["excluded_reason"] for row in rows} == {None, HISTORY_COMPLETED_VISITS_NOT_ONE}

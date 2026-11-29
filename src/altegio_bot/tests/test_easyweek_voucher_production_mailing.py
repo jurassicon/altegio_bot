@@ -29,7 +29,7 @@ import dataclasses
 import json
 import logging
 import uuid as uuid_module
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import func, select, text
@@ -39,7 +39,11 @@ from altegio_bot.campaigns.configuration import (
     CAMPAIGN_EXECUTION_NOT_AUTHORIZED,
     resolve_campaign_readiness,
 )
-from altegio_bot.campaigns.easyweek_campaign_period import period_bounds_from_dates
+from altegio_bot.campaigns.easyweek_campaign_period import (
+    campaign_period_label,
+    canonical_campaign_period,
+    period_bounds_from_dates,
+)
 from altegio_bot.campaigns.easyweek_voucher_batch.ledger import VOUCHER_BATCH_DOMAIN
 from altegio_bot.campaigns.easyweek_voucher_delivery.binding import voucher_code_mac
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
@@ -1065,6 +1069,83 @@ async def test_the_same_person_in_a_different_period_is_allowed(session_maker, p
     assert rows == 4
 
 
+async def _entitlement_header(session_maker, run_id: int, *, period: tuple[datetime, datetime]) -> int:
+    """One frozen header, written directly, for the constraint-level checks.
+
+    Deliberately not through the freeze: these tests are about what the DATABASE
+    does with two item rows, so the rows are the only thing under test and the
+    header is scaffolding.
+    """
+    now = utcnow()
+    async with session_maker() as session:
+        async with session.begin():
+            row = EasyWeekVoucherProductionBatch(
+                batch_scope="easyweek_voucher_production_mailing_v1",
+                request_schema_version="1",
+                baseline_version=PRODUCTION_BASELINE_VERSION,
+                provider=PROVIDER_EASYWEEK,
+                company_id=COMPANY_ID,
+                campaign_code="new_clients_monthly",
+                recipient_basis="operator_manual_selection",
+                campaign_run_id=run_id,
+                campaign_period_start=period[0],
+                campaign_period_end=period[1],
+                location_uuid=uuid_module.UUID(KARLSRUHE_LOCATION_UUID),
+                staffer_uuid=uuid_module.UUID(STAFFER_UUID),
+                payment_account_uuid=uuid_module.UUID(ACCOUNT_UUID),
+                voucher_template_uuid=uuid_module.UUID(EASYWEEK_VOUCHER_TEMPLATE_UUID),
+                frozen_digest="f" * 64,
+                recipient_count=1,
+                voucher_unit_price_minor=UNIT_PRICE_MINOR,
+                voucher_issue_price_minor=UNIT_PRICE_MINOR,
+                total_exposure_minor=UNIT_PRICE_MINOR,
+                total_issue_price_minor=UNIT_PRICE_MINOR,
+                approved_recipient_count=1,
+                approved_exposure_minor=UNIT_PRICE_MINOR,
+                status="frozen",
+                frozen_at=now,
+                evidence={},
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            await session.flush()
+            return int(row.id)
+
+
+def _entitlement_item(
+    batch_id: int,
+    run_id: int,
+    recipient_id: int,
+    marker: str,
+    *,
+    period: tuple[datetime, datetime],
+):
+    """One planned slot for the SAME human being, under *period*."""
+    now = utcnow()
+    return EasyWeekVoucherProductionBatchItem(
+        batch_id=batch_id,
+        batch_recipient_count=1,
+        slot=1,
+        provider=PROVIDER_EASYWEEK,
+        company_id=COMPANY_ID,
+        campaign_code="new_clients_monthly",
+        recipient_basis="operator_manual_selection",
+        campaign_run_id=run_id,
+        campaign_recipient_id=recipient_id,
+        easyweek_customer_uuid=uuid_module.UUID(CUSTOMER_UUIDS[0]),
+        campaign_period_start=period[0],
+        campaign_period_end=period[1],
+        voucher_value_minor=UNIT_PRICE_MINOR,
+        voucher_quantity=1,
+        reconciliation_marker=marker,
+        status=VOUCHER_PRODUCTION_ITEM_PLANNED,
+        evidence={},
+        created_at=now,
+        updated_at=now,
+    )
+
+
 async def test_the_database_enforces_the_entitlement_across_batches(session_maker):
     """The unique index, not the check in the composition, is the arbiter."""
     run_a, recipients_a = await seed_production_preview(session_maker, count=1, offset=0)
@@ -1140,6 +1221,155 @@ async def test_the_database_enforces_the_entitlement_across_batches(session_make
         with pytest.raises(IntegrityError):
             async with session.begin():
                 session.add(item(batch_b, run_b, recipients_b[0], "marker-b"))
+
+
+# The three ranges §47 review round 2 names, as the days an operator picks.
+_OCTOBER_RANGES = [
+    pytest.param(date(2026, 10, 1), date(2026, 10, 31), id="october-1-31"),
+    pytest.param(date(2026, 10, 1), date(2026, 10, 28), id="october-1-28"),
+    pytest.param(date(2026, 10, 5), date(2026, 10, 9), id="october-5-9"),
+]
+
+
+def _legacy_bounds(first: date, last: date) -> tuple[datetime, datetime]:
+    """Exactly what the previous version of the Ops form sent for these days."""
+    return (
+        datetime(first.year, first.month, first.day, 0, 0, 0, tzinfo=timezone.utc),
+        datetime(last.year, last.month, last.day, 23, 59, 59, tzinfo=timezone.utc),
+    )
+
+
+@pytest.mark.parametrize(("first", "last"), _OCTOBER_RANGES)
+async def test_the_same_days_in_the_old_and_new_form_are_one_voucher(
+    session_maker, production_configuration, binding_key, first: date, last: date
+):
+    """A historical position in the previous format, then the same days again.
+
+    Through the ordinary FREEZE both times, because the stored period columns are
+    what the entitlement index compares and only a real freeze writes them.
+
+    All three ranges, because the duration heuristic that used to decide this got
+    two of them wrong in opposite directions. 1–28 October was taken for the whole
+    month, so a short wave and the full one collided; 5–9 October was not a month
+    at all, so it kept its raw instants — and the old form's and the new form's
+    instants for those five days differ, which is the same person's second €15.
+    """
+    await seed_template_and_sender(session_maker)
+    legacy_start, legacy_end = _legacy_bounds(first, last)
+    run_legacy, _ = await seed_production_preview(
+        session_maker, count=2, offset=0, period_start=legacy_start, period_end=legacy_end
+    )
+    fixed_start, fixed_end = period_bounds_from_dates(first, last)
+    assert (fixed_start, fixed_end) != (legacy_start, legacy_end)
+    run_fixed, _ = await seed_production_preview(
+        session_maker, count=2, offset=0, period_start=fixed_start, period_end=fixed_end
+    )
+    reader = FakeReader(count=2)
+
+    assert (await _freeze(session_maker, reader, production_request(run_id=run_legacy), count=2)).outcome == "frozen"
+
+    plan = await _plan(
+        session_maker,
+        reader,
+        stage=STAGE_FREEZE,
+        request=production_request(run_id=run_fixed),
+        approval=approval_for(2),
+    )
+    assert not plan.ready
+    assert ENTITLEMENT_ALREADY_EXISTS in plan.reasons
+
+
+@pytest.mark.parametrize(("first", "last"), _OCTOBER_RANGES)
+async def test_the_database_refuses_the_second_voucher_for_the_same_days(session_maker, first: date, last: date):
+    """The index is the arbiter, not the pre-check, for every one of the three.
+
+    A pre-check can be raced, skipped or reached with stale state; the constraint
+    cannot. So the identity the new form writes is held against a row stored in
+    the old format at the level that actually decides it.
+    """
+    run_a, recipients_a = await seed_production_preview(session_maker, count=1, offset=0)
+    run_b, recipients_b = await seed_production_preview(session_maker, count=1, offset=0)
+    legacy = _legacy_bounds(first, last)
+    fixed = canonical_campaign_period(*period_bounds_from_dates(first, last))
+    # The point of the fix, stated before it is relied on.
+    assert fixed == legacy
+
+    batch_a = await _entitlement_header(session_maker, run_a, period=legacy)
+    batch_b = await _entitlement_header(session_maker, run_b, period=fixed)
+    async with session_maker() as session:
+        async with session.begin():
+            session.add(_entitlement_item(batch_a, run_a, recipients_a[0], "marker-legacy", period=legacy))
+    async with session_maker() as session:
+        with pytest.raises(IntegrityError):
+            async with session.begin():
+                session.add(_entitlement_item(batch_b, run_b, recipients_b[0], "marker-fixed", period=fixed))
+
+
+async def test_two_concurrent_freezes_of_one_person_let_exactly_one_commit(
+    session_maker, production_configuration, binding_key
+):
+    """Two operators, two previews of the same wave, one voucher.
+
+    The pre-check in the composition cannot settle this: both transactions read a
+    world in which nothing has been frozen yet. What settles it is the entitlement
+    index, and what this proves is that the losing side is a refusal rather than a
+    second €15.
+    """
+    await seed_template_and_sender(session_maker)
+    first_day, last_day = date(2026, 10, 1), date(2026, 10, 31)
+    legacy_start, legacy_end = _legacy_bounds(first_day, last_day)
+    fixed_start, fixed_end = period_bounds_from_dates(first_day, last_day)
+    run_old, _ = await seed_production_preview(
+        session_maker, count=1, offset=0, period_start=legacy_start, period_end=legacy_end
+    )
+    run_new, _ = await seed_production_preview(
+        session_maker, count=1, offset=0, period_start=fixed_start, period_end=fixed_end
+    )
+    reader = FakeReader(count=1)
+
+    async def attempt(run_id: int):
+        return await _freeze(session_maker, reader, production_request(run_id=run_id), count=1)
+
+    results = await asyncio.gather(attempt(run_old), attempt(run_new), return_exceptions=True)
+
+    frozen = [result for result in results if not isinstance(result, BaseException) and result.outcome == "frozen"]
+    assert len(frozen) == 1, f"both attempts got through: {results}"
+    # And exactly one entitlement row exists for that person.
+    async with session_maker() as session:
+        rows = await session.scalar(select(func.count()).select_from(EasyWeekVoucherProductionBatchItem))
+    assert rows == 1
+
+
+async def test_a_voucher_screen_names_the_days_the_operator_picked(
+    session_maker, production_configuration, binding_key
+):
+    """§47 item 6, on the batch an operator actually reads.
+
+    The header stores the wave's real interval, and for a correctly bounded
+    Karlsruhe October that interval begins at 22:00 on 30 September. Every screen
+    used to take the first ten characters of it, so the preparation page, the
+    listing and the report all named the wrong month.
+    """
+    await seed_template_and_sender(session_maker)
+    fixed_start, fixed_end = period_bounds_from_dates(date(2026, 10, 1), date(2026, 10, 31))
+    assert fixed_start.date().isoformat() == "2026-09-30"
+    run_id, _ = await seed_production_preview(
+        session_maker, count=1, offset=0, period_start=fixed_start, period_end=fixed_end
+    )
+    reader = FakeReader(count=1)
+    assert (await _freeze(session_maker, reader, production_request(run_id=run_id), count=1)).outcome == "frozen"
+
+    snapshot = await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)
+    headlines = await ledger_module.list_batches(session_maker, limit=5)
+
+    assert snapshot.period_label == "2026-10-01..2026-10-31"
+    assert snapshot.as_safe_dict()["campaign_period"] == "2026-10-01..2026-10-31"
+    assert [row.as_safe_dict()["campaign_period"] for row in headlines] == ["2026-10-01..2026-10-31"]
+    # An arbitrary range is answered as itself, not rounded to a month.
+    assert (
+        campaign_period_label(*period_bounds_from_dates(date(2026, 10, 5), date(2026, 10, 9)))
+        == "2026-10-05..2026-10-09"
+    )
 
 
 async def test_a_recipient_of_the_historical_manual_canary_is_excluded(

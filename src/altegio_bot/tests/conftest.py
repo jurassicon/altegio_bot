@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+import altegio_bot.campaigns.easyweek_preview_history as preview_history
 import altegio_bot.campaigns.easyweek_read_quota as read_quota
 import altegio_bot.db as app_db
 from altegio_bot.models.models import Base, Client
@@ -69,10 +70,18 @@ def _own_easyweek_read_quota() -> Iterator[None]:
     """
     read_quota.reset_workspace_read_quota()
     read_quota._process_quota = read_quota.ReadQuota(limit=1_000_000)
+    # The live phase's process-wide CONCURRENCY gate is built lazily on the
+    # running loop and then cached, which is correct in a process with one loop
+    # and wrong across a test suite: a semaphore bound to a finished loop
+    # silently stops admitting anybody, so a later test that actually runs two
+    # previews at once hangs until its own budget expires. Dropped per test for
+    # the same reason the quota is.
+    preview_history._workspace_slots = None
     try:
         yield
     finally:
         read_quota.reset_workspace_read_quota()
+        preview_history._workspace_slots = None
 
 
 @pytest.fixture(scope="session", autouse=True)

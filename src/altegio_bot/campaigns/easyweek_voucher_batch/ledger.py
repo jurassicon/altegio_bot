@@ -53,7 +53,10 @@ from typing import Any, Final
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from altegio_bot.campaigns.easyweek_campaign_period import canonical_campaign_period
+from altegio_bot.campaigns.easyweek_campaign_period import (
+    campaign_period_label_from_iso,
+    canonical_campaign_period,
+)
 from altegio_bot.campaigns.easyweek_voucher_batch.identity import (
     BATCH_SCHEMA_VERSION,
     BATCH_SCOPE,
@@ -313,9 +316,10 @@ class BatchSnapshot:
     @property
     def period_label(self) -> str | None:
         """``2026-08-01..2026-08-31``, or ``None`` before the freeze."""
-        if not self.campaign_period_start or not self.campaign_period_end:
-            return None
-        return f"{self.campaign_period_start[:10]}..{self.campaign_period_end[:10]}"
+        # The branch-calendar days, not the first ten characters of each stored
+        # instant: a correctly bounded Karlsruhe October starts at 22:00 on 30
+        # September, and slicing its text showed the month a day early.
+        return campaign_period_label_from_iso(self.campaign_period_start, self.campaign_period_end)
 
     def item(self, slot: int) -> ItemSnapshot | None:
         for entry in self.items:

@@ -107,14 +107,23 @@ class ReadQuota:
         self._prune(self._clock())
         return len(self._grants)
 
-    async def acquire(self, *, deadline: float | None = None) -> None:
+    async def acquire(self, *, deadline: float | None = None) -> float:
         """Take one permit, waiting for it if the window is full.
 
         ``deadline`` is an instant on the same clock. ``QuotaExhausted`` is
         raised when the permit would only become free after it — including when
         the deadline has already passed, because a caller out of time must not
         spend a request it can no longer use.
+
+        Returns the seconds actually spent waiting for the permit, so a caller
+        can tell its own read timeout that this time was not EasyWeek being slow.
+        That distinction is the difference between a preview of twenty-one people
+        completing and most of it timing out: three reads each is sixty-three
+        requests, the window holds fifty, so somebody always waits — and a
+        per-candidate read timeout that counted the wait would expire on a
+        perfectly healthy API.
         """
+        entered = self._clock()
         async with self._gate:
             while True:
                 now = self._clock()
@@ -123,7 +132,7 @@ class ReadQuota:
                     if deadline is not None and now >= deadline:
                         raise QuotaExhausted
                     self._grants.append(now)
-                    return
+                    return max(0.0, now - entered)
                 ready_at = self._grants[0] + self._window
                 if deadline is not None and ready_at > deadline:
                     raise QuotaExhausted
@@ -160,13 +169,27 @@ class QuotaLimitedReader:
     through it.
     """
 
-    def __init__(self, inner: Any, *, quota: ReadQuota, deadline: float | None = None) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        quota: ReadQuota,
+        deadline: float | None = None,
+        on_wait: Callable[[float], None] | None = None,
+    ) -> None:
         self._inner = inner
         self._quota = quota
         self._deadline = deadline
+        self._on_wait = on_wait
 
     async def _permit(self) -> None:
-        await self._quota.acquire(deadline=self._deadline)
+        waited = await self._quota.acquire(deadline=self._deadline)
+        if waited > 0.0 and self._on_wait is not None:
+            # Queueing for the workspace's own allowance is not EasyWeek being
+            # slow, so the caller gets the chance to give its read timeout the
+            # time back. The overall preview deadline is unaffected, which is
+            # what keeps the phase bounded.
+            self._on_wait(waited)
 
     def _barrier(self) -> Any:
         # The client asks this between a retry delay and the repeat request. A

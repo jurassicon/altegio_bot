@@ -45,7 +45,10 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from altegio_bot.campaigns.easyweek_campaign_period import canonical_campaign_period
+from altegio_bot.campaigns.easyweek_campaign_period import (
+    campaign_period_label,
+    canonical_campaign_period,
+)
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader
 from altegio_bot.campaigns.easyweek_manual_voucher import identity as manual_identity
 from altegio_bot.campaigns.easyweek_manual_voucher.eligibility import (
@@ -234,7 +237,11 @@ class BatchComposition:
         """
         if self.campaign_period_start is None or self.campaign_period_end is None:
             return None
-        return f"{self.campaign_period_start.date().isoformat()}..{self.campaign_period_end.date().isoformat()}"
+        # The two days the operator picked, resolved in the branch's own zone.
+        # `.date()` on each instant is a different question: a correctly bounded
+        # Karlsruhe October begins at 22:00 on 30 September, so that answer named
+        # a day the wave is not about.
+        return campaign_period_label(self.campaign_period_start, self.campaign_period_end)
 
     def as_safe_dict(self) -> dict[str, Any]:
         return {

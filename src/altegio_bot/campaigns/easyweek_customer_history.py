@@ -15,6 +15,7 @@ from altegio_bot.easyweek_client import (
     EasyWeekConfigError,
     EasyWeekNotFoundError,
     EasyWeekRetryableError,
+    EasyWeekThrottledError,
 )
 from altegio_bot.easyweek_locations import EasyWeekLocation
 
@@ -59,6 +60,11 @@ API_RETRYABLE_UNCERTAINTY: Final = "easyweek_campaign_api_retryable_uncertainty"
 # one, because the two lead an operator to different actions: this one says the
 # key is saturated and the answer is a minute away, not that EasyWeek faltered.
 API_QUOTA_EXHAUSTED: Final = "easyweek_campaign_api_quota_exhausted"
+# EasyWeek answered 429 with a ``Retry-After`` longer than this client waits, so
+# the attempt was abandoned rather than repeated before the delay elapsed. Its
+# own code for the same reason the one above has one: the key is being throttled
+# by the provider, which is a different thing to look at than a failed request.
+API_THROTTLED: Final = "easyweek_campaign_api_throttled"
 
 
 class LiveProofDisposition(str, Enum):
@@ -99,6 +105,20 @@ class FutureBookingState(str, Enum):
 # identity rule stays the one the webhook bridge already proved rather than a
 # second implementation of it.
 OwnerCheck = Callable[[uuid.UUID], Awaitable[str | None]]
+
+# The second half of the same question, asked once the customer card has been
+# read and before a single history page is requested. §44.2's contact route is
+# the only evidence an older card — no stored UUID, no workspace binding — can
+# still offer, and that evidence is the number the live card reports held against
+# the number this workspace captured at the source booking. It therefore cannot
+# be answered before the card exists, and it must be answered before the history
+# does: reading one card of the customer a booking names is unavoidable, reading
+# a stranger's entire booking list is not.
+#
+# Takes the proven customer UUID and the card's contact exactly as the provider
+# sent it, unnormalised; the judgement normalises both sides through one
+# contract. ``None`` means the link is proven.
+ContactCheck = Callable[[uuid.UUID, str | None], Awaitable[str | None]]
 
 
 class CustomerHistoryReader(Protocol):
@@ -210,6 +230,17 @@ def _api_refusal(exc: Exception, *, stage: str, pages_read: int = 0) -> Customer
             customer_identity_current=stage == "history",
             pages_read=pages_read,
         )
+    if isinstance(exc, EasyWeekThrottledError):
+        # Checked before the general retryable case it subclasses: "the workspace
+        # told us to wait a minute" and "the request failed" lead an operator to
+        # different places, and the first one has a known answer.
+        return _refusal(
+            API_THROTTLED,
+            disposition=LiveProofDisposition.RETRYABLE_UNCERTAINTY,
+            source_booking_current=stage in ("customer", "history"),
+            customer_identity_current=stage == "history",
+            pages_read=pages_read,
+        )
     if isinstance(exc, EasyWeekRetryableError):
         return _refusal(
             API_RETRYABLE_UNCERTAINTY,
@@ -316,6 +347,22 @@ def _customer_uuid(payload: object) -> uuid.UUID | None:
     if isinstance(payload, dict) and "data" in payload:
         payload = payload.get("data")
     return _canonical_uuid(payload.get("uuid")) if isinstance(payload, dict) else None
+
+
+def _customer_contact(payload: object) -> str | None:
+    """The card's own number as the provider sent it, or ``None``.
+
+    Raw on purpose: the identity judgement owns the normalisation, so there is
+    exactly one place where "these two numbers are the same number" is decided.
+    Reads the same ``phone`` field and the same ``data`` envelope the UUID is
+    read from, and never logs or returns it anywhere else.
+    """
+    if isinstance(payload, dict) and "data" in payload:
+        payload = payload.get("data")
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("phone")
+    return raw if isinstance(raw, str) else None
 
 
 def _history_row(payload: object, *, customer_uuid: uuid.UUID) -> tuple[_Booking | None, str | None]:
@@ -617,6 +664,7 @@ async def prove_customer_booking_history(
     period_end: datetime,
     now: datetime,
     owner_check: OwnerCheck | None = None,
+    contact_check: ContactCheck | None = None,
     pause: Callable[[float], Awaitable[None]] | None = None,
     pause_sec: float = 0.0,
 ) -> CustomerLiveProof:
@@ -649,6 +697,7 @@ async def prove_customer_booking_history(
         cutoff=now,
         checked_at=now,
         owner_check=owner_check,
+        contact_check=contact_check,
         pause=pause,
         pause_sec=pause_sec,
     )
@@ -732,6 +781,16 @@ class FirstVisitHistoryFacts:
     # cutoff: §47.1 requires both, because one is the moment the rule is applied
     # at and the other is the moment the data was observed.
     checked_at: datetime | None = None
+    # How many of this row's reads were actually STARTED — one per call this
+    # phase made to the provider, the client's own retries of a call counted with
+    # the call they repeat. The one honest answer to "was this row checked?", and
+    # the reason it is counted rather than inferred from the reason code: a row
+    # refused because the client could not be constructed, or because its branch
+    # left the registry, has a perfectly definite reason and nobody ever asked
+    # EasyWeek anything about it, while a row that timed out on its third page
+    # was very much asked. Totals built on the reason code claimed verification
+    # in the first case and denied it in the second.
+    requests_started: int = 0
 
     @property
     def ready(self) -> bool:
@@ -765,6 +824,7 @@ class FirstVisitHistoryFacts:
             "source_visit_in_period": self.source_visit_in_period,
             "future_booking": self.future_booking.value,
             "pages_read": self.pages_read,
+            "requests_started": self.requests_started,
             "checked_at": self.checked_at.isoformat() if self.checked_at is not None else None,
         }
 
@@ -793,6 +853,7 @@ async def prove_first_visit_composition(
     cutoff: datetime,
     checked_at: datetime,
     owner_check: OwnerCheck | None = None,
+    contact_check: ContactCheck | None = None,
     pause: Callable[[float], Awaitable[None]] | None = None,
     pause_sec: float = 0.0,
 ) -> FirstVisitHistoryFacts:
@@ -825,11 +886,13 @@ async def prove_first_visit_composition(
         )
 
     if owner_check is not None:
-        # BEFORE the card and the history are read, not after. The booking has
-        # just named its current owner; if that is somebody else, then reading
-        # their card and their whole booking list would be reading one person's
-        # history to decide another person's row — which is both the wrong
-        # answer and a request nobody is entitled to make.
+        # Stage one of two, and BEFORE the card and the history are read. The
+        # booking has just named its current owner; if the local database already
+        # knows that is somebody else, then reading their card and their whole
+        # booking list would be reading one person's history to decide another
+        # person's row — the wrong answer and a request nobody is entitled to
+        # make. A caller whose bindings settle nothing answers ``None`` here and
+        # finishes the question in ``contact_check`` below, once the card exists.
         owner_reason = await owner_check(source.customer_uuid)
         if owner_reason is not None:
             return FirstVisitHistoryFacts(
@@ -866,6 +929,27 @@ async def prove_first_visit_composition(
             source_booking_current=True,
             checked_at=checked_at,
         )
+
+    if contact_check is not None:
+        # The card is read and proven; the history is not read yet. This is the
+        # only moment §44.2's contact route can be applied — it needs the card's
+        # number — and the last moment at which applying it still saves a
+        # stranger's booking list from being walked.
+        contact_reason = await contact_check(source.customer_uuid, _customer_contact(customer_payload))
+        if contact_reason is not None:
+            return FirstVisitHistoryFacts(
+                disposition=LiveProofDisposition.PERMANENT_REFUSAL,
+                reason=contact_reason,
+                source_booking_current=True,
+                # The card read back as the customer the booking names — but
+                # whether that customer is THIS row's is precisely what could not
+                # be established, and that is what this field says. Reporting it
+                # as current because the card's own uuid matched itself would
+                # leave every surface downstream describing an unprovable
+                # identity as an unreadable history.
+                customer_identity_current=False,
+                checked_at=checked_at,
+            )
 
     rows_or_none, collect_reason, collect_disposition, pages_read = await _collect_customer_history(
         reader, customer_uuid=source.customer_uuid, paced=paced

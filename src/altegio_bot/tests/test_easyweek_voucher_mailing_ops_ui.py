@@ -1053,6 +1053,13 @@ _COMPOSITION_FUNCTIONS = (
     # the real functions rather than a copy that can drift from them.
     "historyCount",
     "historyCounters",
+    # §47 review round 2: the row detail is three labelled blocks now — what the
+    # local chain knows, what EasyWeek confirmed, and what nobody checked. Pulled
+    # by name like everything else here, so the harness runs the shipped bytes.
+    "detailBlock",
+    "localEvidenceBlock",
+    "easyweekBlock",
+    "unknownBlock",
     "historyDetail",
     "stateCell",
     "nameSourceNote",

@@ -63,7 +63,10 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from altegio_bot.campaigns.easyweek_campaign_period import canonical_campaign_period
+from altegio_bot.campaigns.easyweek_campaign_period import (
+    campaign_period_label,
+    canonical_campaign_period,
+)
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader
 from altegio_bot.campaigns.easyweek_manual_recipient import prove_customer
 from altegio_bot.campaigns.easyweek_manual_voucher import identity as manual_identity
@@ -72,6 +75,7 @@ from altegio_bot.campaigns.easyweek_manual_voucher.eligibility import (
     ManualRecipientProof,
     prove_manual_recipient,
 )
+from altegio_bot.campaigns.easyweek_voucher_delivery import identity as delivery_identity
 from altegio_bot.campaigns.easyweek_voucher_delivery.eligibility import RecipientProof, prove_recipient
 from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     APPROVAL_COUNT_MISMATCH,
@@ -147,6 +151,14 @@ _REASON_TRANSLATION: dict[str, str] = {
     manual_identity.CUSTOMER_LOOKUP_UNDETERMINED: CUSTOMER_LOOKUP_UNDETERMINED,
     manual_identity.RECIPIENT_OPTED_OUT: RECIPIENT_OPTED_OUT,
     manual_identity.LIVE_GUARD_UNCERTAIN: LIVE_GUARD_UNCERTAIN,
+    # The earned row's live guard speaks the delivery vocabulary, and since §47's
+    # identity chain it is usually the FIRST thing to notice that the customer
+    # EasyWeek names is not this row's — earlier than the production phase's own
+    # phone route, and for less. One fact, one name on this screen: without this
+    # the same refusal appeared as `customer_identity_not_current` when the guard
+    # caught it and as `voucher_production_customer_identity_not_current` when
+    # the later check did.
+    delivery_identity.CUSTOMER_IDENTITY_NOT_CURRENT: CUSTOMER_IDENTITY_NOT_CURRENT,
 }
 
 
@@ -443,7 +455,11 @@ class ProductionComposition:
         """
         if self.campaign_period_start is None or self.campaign_period_end is None:
             return None
-        return f"{self.campaign_period_start.date().isoformat()}..{self.campaign_period_end.date().isoformat()}"
+        # The two days the operator picked, resolved in the branch's own zone.
+        # `.date()` on each instant is a different question: a correctly bounded
+        # Karlsruhe October begins at 22:00 on 30 September, so that answer named
+        # a day the wave is not about.
+        return campaign_period_label(self.campaign_period_start, self.campaign_period_end)
 
     def as_safe_dict(self) -> dict[str, Any]:
         return {

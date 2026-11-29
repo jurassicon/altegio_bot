@@ -39,6 +39,7 @@ import httpx
 import pytest
 
 import altegio_bot.campaigns.easyweek_preview_history as preview_history
+from altegio_bot.campaigns.easyweek_candidate_owner import OwnerVerdict
 from altegio_bot.campaigns.easyweek_customer_history import (
     API_QUOTA_EXHAUSTED,
     LiveProofDisposition,
@@ -55,7 +56,11 @@ from altegio_bot.campaigns.easyweek_read_quota import (
     QuotaLimitedReader,
     ReadQuota,
 )
-from altegio_bot.easyweek_client import CANONICAL_API_BASE_URL, EasyWeekClient
+from altegio_bot.easyweek_client import (
+    CANONICAL_API_BASE_URL,
+    CUSTOMER_BOOKINGS_PER_PAGE,
+    EasyWeekClient,
+)
 from altegio_bot.easyweek_locations import EasyWeekLocation
 from altegio_bot.easyweek_log_redaction import REDACTED, EasyWeekUrlLogFilter
 from altegio_bot.tests.easyweek_preview_history_fixtures import (
@@ -290,8 +295,11 @@ async def _verify(
     budget: float,
     client_id: int = 1,
 ) -> Any:
-    async def accept(candidate: PreviewCandidate, observed: uuid.UUID) -> str | None:
-        return None
+    async def accept(candidate: PreviewCandidate, observed: uuid.UUID) -> OwnerVerdict:
+        # Identity is not what these tests are about: the link is stated as
+        # proven, so the second stage is never reached and every refusal below is
+        # about the allowance.
+        return OwnerVerdict(proven=True)
 
     return await verify_preview_candidates(
         [PreviewCandidate(client_id=client_id, booking_uuid=BOOKING_UUID)],
@@ -354,6 +362,285 @@ async def test_two_previews_of_different_branches_share_one_allowance(
     assert len(api.history_calls) == 2
     # And the window was actually hit, which is the point of the test.
     assert clock.slept, "neither preview waited: the allowance was not shared"
+
+
+# ===========================================================================
+# 3b. Review round 2: the wait, the retries and one shared client
+# ===========================================================================
+
+
+async def _verify_many(
+    *,
+    quota: ReadQuota,
+    api: Any,
+    budget: float,
+    bookings: list[tuple[int, uuid.UUID]],
+) -> Any:
+    async def accept(candidate: PreviewCandidate, observed: uuid.UUID) -> OwnerVerdict:
+        return OwnerVerdict(proven=True)
+
+    return await verify_preview_candidates(
+        [PreviewCandidate(client_id=client_id, booking_uuid=booking) for client_id, booking in bookings],
+        location=LOCATION,
+        period_start=PERIOD_START,
+        period_end=PERIOD_END,
+        cutoff=CUTOFF,
+        reader_factory=_factory(api),
+        owner_resolver=accept,
+        quota=quota,
+        budget_seconds=budget,
+    )
+
+
+def _crowd(count: int) -> tuple[SyntheticEasyWeek, list[tuple[int, uuid.UUID]]]:
+    """*count* people, one completed visit each, histories of a single page."""
+    api = SyntheticEasyWeek()
+    rows: list[tuple[int, uuid.UUID]] = []
+    for index in range(1, count + 1):
+        booking = uuid.UUID(int=0x4C00_0000 + index, version=4)
+        api.visit(
+            booking_uuid=booking,
+            customer_uuid=customer_uuid_for(index),
+            location_uuid=LOCATION.location_uuid,
+            start_time=VISIT,
+        )
+        rows.append((index, booking))
+    return api, rows
+
+
+async def test_twenty_one_healthy_candidates_all_pass_the_allowance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three reads each is sixty-three requests; the window holds fifty.
+
+    So somebody always waits, and that wait is the workspace's allowance rather
+    than a slow card. The per-candidate READ timeout used to count it and expired
+    on a perfectly healthy API — most of a twenty-one person preview came back
+    "did not finish in time" with nothing wrong anywhere.
+    """
+    clock = _Clock()
+    quota = _quota(clock, limit=WORKSPACE_READ_BUDGET_PER_MINUTE)
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    api, rows = _crowd(21)
+
+    outcome = await _verify_many(quota=quota, api=api, budget=600.0, bookings=rows)
+
+    assert len(outcome.facts) == 21
+    unready = {client_id: facts.reason for client_id, facts in outcome.facts.items() if not facts.ready}
+    assert unready == {}
+    assert outcome.coverage["history_verified_first_visit"] == 21
+    assert outcome.coverage["history_checked_candidates"] == 21
+    # Sixty-three requests really were made, and the window really was hit.
+    assert len(api.booking_calls) + len(api.customer_calls) + len(api.history_calls) == 63
+    assert clock.slept, "nobody queued: the allowance was not applied"
+
+
+async def test_two_branch_previews_of_many_people_both_finish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two previews, one key, and enough people that they contend for every permit."""
+    clock = _Clock()
+    quota = _quota(clock, limit=WORKSPACE_READ_BUDGET_PER_MINUTE)
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    api, rows = _crowd(24)
+    left, right = rows[:12], rows[12:]
+
+    first, second = await asyncio.gather(
+        _verify_many(quota=quota, api=api, budget=600.0, bookings=left),
+        _verify_many(quota=quota, api=api, budget=600.0, bookings=right),
+    )
+
+    assert [facts.ready for facts in first.facts.values()] == [True] * 12
+    assert [facts.ready for facts in second.facts.values()] == [True] * 12
+    assert len(api.booking_calls) == 24
+    assert clock.slept, "neither preview waited: the allowance was not shared"
+
+
+async def test_every_page_of_a_long_history_takes_exactly_one_permit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pages are requests. One permit each, and not one more.
+
+    Built with a page size the fixture states, so the number of pages is a
+    property of the world rather than of how the reader happens to loop.
+    """
+    clock = _Clock()
+    quota = _quota(clock, limit=WORKSPACE_READ_BUDGET_PER_MINUTE)
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    api = _world()
+    # One page over the fixed page size, so the history is two pages long. The
+    # page size is the client's and is not negotiable — a caller that could
+    # choose it could also truncate a walk — so the only way to get a second page
+    # is to have more bookings than one page holds. The verdict will refuse this
+    # row for having many visits; the point is the request count.
+    for index in range(2, CUSTOMER_BOOKINGS_PER_PAGE + 2):
+        api.visit(
+            booking_uuid=uuid.UUID(int=0x4D00_0000 + index, version=4),
+            customer_uuid=CUSTOMER_UUID,
+            location_uuid=LOCATION.location_uuid,
+            start_time=VISIT - timedelta(days=index),
+        )
+
+    outcome = await _verify_many(quota=quota, api=api, budget=600.0, bookings=[(1, BOOKING_UUID)])
+
+    assert [page for _, page in api.history_calls] == [1, 2]
+    requests = len(api.booking_calls) + len(api.customer_calls) + len(api.history_calls)
+    assert requests == 4
+    assert quota.granted_within_window() == requests
+    assert outcome.facts[1].pages_read == 2
+    assert outcome.facts[1].requests_started == requests
+
+
+async def test_retry_after_longer_than_allowed_is_not_repeated_early() -> None:
+    """``Retry-After: 60`` must not be answered by a request at the tenth second.
+
+    The header used to be clamped to the ten-second ceiling and then slept on, so
+    a workspace asking for a minute got a repeat request well inside it — against
+    a key it had just throttled. The attempt is abandoned instead, and the caller
+    is told the workspace is rate-limiting.
+    """
+    from altegio_bot.easyweek_client import EasyWeekThrottledError
+
+    attempts: list[str] = []
+    waited: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(str(request.url))
+        return httpx.Response(429, headers={"Retry-After": "60"}, json={"message": "slow down"})
+
+    async def record(seconds: float) -> None:
+        waited.append(seconds)
+
+    client = EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=record,
+    )
+    async with client:
+        with pytest.raises(EasyWeekThrottledError) as raised:
+            await client.get_booking(str(BOOKING_UUID))
+
+    assert len(attempts) == 1, "the client repeated a request the server had deferred"
+    assert waited == [], "the client slept on a delay it was not prepared to honour"
+    assert raised.value.retry_after == 60.0
+    assert raised.value.retryable is True
+
+
+async def test_a_short_retry_after_is_still_honoured() -> None:
+    """The control: a delay this client will wait for is waited for, in full."""
+    attempts: list[str] = []
+    waited: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(str(request.url))
+        if len(attempts) == 1:
+            return httpx.Response(429, headers={"Retry-After": "3"}, json={"message": "slow down"})
+        return httpx.Response(200, json={"data": _booking_body()})
+
+    async def record(seconds: float) -> None:
+        waited.append(seconds)
+
+    client = EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=record,
+    )
+    async with client:
+        body = await client.get_booking(str(BOOKING_UUID))
+
+    assert body["uuid"] == str(BOOKING_UUID)
+    assert waited == [3.0]
+
+
+async def test_a_throttled_read_is_uncertainty_with_its_own_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Waiting to the allowed moment is no longer possible, so the row says so."""
+    from altegio_bot.campaigns.easyweek_customer_history import API_THROTTLED
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "600"}, json={"message": "slow down"})
+
+    clock = _Clock()
+    quota = _quota(clock, limit=WORKSPACE_READ_BUDGET_PER_MINUTE)
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    client = EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=_instant,
+    )
+    async with client:
+        outcome = await _verify_many(quota=quota, api=client, budget=600.0, bookings=[(1, BOOKING_UUID)])
+
+    facts = outcome.facts[1]
+    assert facts.reason == API_THROTTLED
+    assert facts.disposition is LiveProofDisposition.RETRYABLE_UNCERTAINTY
+    # A temporary inability to read, never a fact about the customer.
+    assert facts.proven_business_exclusion is False
+    assert facts.completed_visits_total is None
+    assert facts.requests_started == 1
+
+
+async def test_two_readers_on_one_client_do_not_share_a_retry_barrier() -> None:
+    """One client, two concurrent readers, two different barriers.
+
+    The hook used to live on the client as a single attribute, restored to "the
+    previous value" on exit. That is only correct while the blocks nest, and two
+    tasks do not nest: whichever installed its barrier second answered for both,
+    so one preview spent permits on the other's deadline — or on none at all.
+    """
+    taken: dict[str, int] = {"left": 0, "right": 0}
+    answered: list[str] = []
+    bookings = {
+        "left": uuid.UUID("4e000000-0000-4000-8000-00000000000a"),
+        "right": uuid.UUID("4e000000-0000-4000-8000-00000000000b"),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        first = url not in answered
+        answered.append(url)
+        # 429 on each reader's FIRST attempt and 200 on its second, decided per
+        # URL rather than by a global counter: whose turn it is must not depend
+        # on how the two tasks happen to interleave.
+        if first:
+            return httpx.Response(429, headers={"Retry-After": "1"}, json={"message": "slow down"})
+        body = _booking_body()
+        body["uuid"] = url.rsplit("/", 1)[-1]
+        return httpx.Response(200, json={"data": body})
+
+    client = EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=_instant,
+    )
+
+    async def read(name: str) -> None:
+        async def barrier() -> None:
+            taken[name] += 1
+            # Yield inside the barrier, so the two tasks are genuinely
+            # interleaved while both hold a barrier installed.
+            await asyncio.sleep(0)
+
+        with client.retry_barrier(barrier):
+            await asyncio.sleep(0)
+            await client.get_booking(str(bookings[name]))
+
+    async with client:
+        await asyncio.gather(read("left"), read("right"))
+
+    # Each reader retried once, and each counted its OWN retry.
+    assert taken == {"left": 1, "right": 1}
+    # And nothing is left installed for the next caller.
+    assert len(answered) == 4
 
 
 # ===========================================================================

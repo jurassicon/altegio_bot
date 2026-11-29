@@ -155,7 +155,13 @@ async def seed_person(
     payload_location_id: int = COMPANY_ID,
     payload_location_uuid: str = LOCATION_UUID,
     customer_uuid: uuid.UUID | None = None,
-    capture_phone: bool = False,
+    # True by default, because that is what a real ``booking-succeeded`` delivery
+    # carries: the webhook's captured number is where ``Client.phone_e164`` comes
+    # from in the first place. §44.2's contact route reads this very field, so a
+    # fixture defaulting it away made "no contact was ever captured" the normal
+    # case and the honest one the exception. Tests about the zero-counter
+    # diagnostic's contact counting all state it explicitly either way.
+    capture_phone: bool = True,
     card_phone: str | None = None,
 ) -> Person:
     person = Person(index)
@@ -264,6 +270,12 @@ async def seed_second_booking(
     company_id: int = COMPANY_ID,
     location_uuid: str = LOCATION_UUID,
     deleted: bool = False,
+    # As for ``seed_person``: a real delivery carries the contact, and §44.2's
+    # contact route is the only way a card the UUID bridge has not reached can
+    # prove itself. A second booking is often the one the segmenter chooses as
+    # the source, so a delivery that captured nothing made every such candidate
+    # unidentifiable.
+    capture_phone: bool = True,
 ) -> SecondBooking:
     """Give ``person`` another booking at ``starts_at``, with its own delivery.
 
@@ -301,6 +313,7 @@ async def seed_second_booking(
                         visits_total=visits_total,
                         location_id=company_id,
                         location_uuid=location_uuid,
+                        customer_phone=person.phone if capture_phone else None,
                     ),
                     payload_hash=f"event-{uuid.uuid4()}",
                 )

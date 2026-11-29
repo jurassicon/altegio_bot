@@ -41,9 +41,24 @@ from altegio_bot.easyweek_client import CUSTOMER_BOOKINGS_PER_PAGE
 _CUSTOMER_UUID_BASE = 0x2200_0000
 
 
+# Which synthetic person each customer UUID belongs to, recorded as the UUIDs are
+# built. It is how a card can report the number that person's delivery captured
+# without every world in every test having to say so: §44.2's contact route
+# compares the two, and a world where the card reports nothing refuses every
+# older card — a true refusal, but not the one most of these tests are about.
+_UUID_INDEX: dict[uuid.UUID, int] = {}
+
+
 def customer_uuid_for(index: int) -> uuid.UUID:
     """The synthetic EasyWeek customer UUID of the person ``seed_person(index)``."""
-    return uuid.UUID(int=_CUSTOMER_UUID_BASE + index, version=4)
+    value = uuid.UUID(int=_CUSTOMER_UUID_BASE + index, version=4)
+    _UUID_INDEX[value] = index
+    return value
+
+
+def synthetic_card_phone(index: int) -> str:
+    """The number ``seed_person(index)`` has, by the same formula ``Person`` uses."""
+    return f"+4915100{index:05d}"
 
 
 @dataclass
@@ -94,6 +109,15 @@ class SyntheticEasyWeek:
     # A customer whose card resolves to a DIFFERENT UUID: §44.2's reassignment
     # case, which must never be silently followed.
     customer_uuid_override: dict[uuid.UUID, uuid.UUID] = field(default_factory=dict)
+    # The number each customer CARD reports, by resolved customer UUID. §44.2's
+    # contact route compares it with the number this workspace captured at the
+    # source booking, so a world that wants an older card (no stored UUID, no
+    # workspace binding) to prove itself has to state one. A card absent from
+    # this mapping reports no phone at all, which is "not confirmed" — never a
+    # match.
+    customer_phones: dict[uuid.UUID, str] = field(default_factory=dict)
+    # Cards that report NO number at all, for the cases where that is the point.
+    cards_without_phone: set[uuid.UUID] = field(default_factory=set)
     # Pagination the caller deliberately breaks: the reported `total` for one
     # customer, overriding the real row count.
     history_total_override: dict[uuid.UUID, int] = field(default_factory=dict)
@@ -158,7 +182,20 @@ class SyntheticEasyWeek:
         parsed = uuid.UUID(customer_uuid)
         self._maybe_raise(self.customer_errors, parsed)
         resolved = self.customer_uuid_override.get(parsed, parsed)
-        return {"uuid": str(resolved)}
+        card: dict[str, Any] = {"uuid": str(resolved)}
+        phone = self._card_phone(resolved)
+        if phone is not None:
+            card["phone"] = phone
+        return card
+
+    def _card_phone(self, customer_uuid: uuid.UUID) -> str | None:
+        """What this card says its number is, in order of how explicit it is."""
+        if customer_uuid in self.cards_without_phone:
+            return None
+        if customer_uuid in self.customer_phones:
+            return self.customer_phones[customer_uuid]
+        index = _UUID_INDEX.get(customer_uuid)
+        return synthetic_card_phone(index) if index is not None else None
 
     async def list_customer_bookings(
         self, customer_uuid: str, page: int, per_page: int = CUSTOMER_BOOKINGS_PER_PAGE
@@ -253,6 +290,7 @@ __all__ = [
     "SyntheticEasyWeek",
     "customer_uuid_for",
     "patch_preview_reader",
+    "synthetic_card_phone",
     "patch_preview_sessions",
     "refuse_preview_reader",
     "single_visit_world",

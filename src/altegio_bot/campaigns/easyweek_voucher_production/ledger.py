@@ -80,7 +80,10 @@ from typing import Any, Final
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from altegio_bot.campaigns.easyweek_campaign_period import canonical_campaign_period
+from altegio_bot.campaigns.easyweek_campaign_period import (
+    campaign_period_label_from_iso,
+    canonical_campaign_period,
+)
 from altegio_bot.campaigns.easyweek_voucher_delivery.binding import voucher_code_matches
 from altegio_bot.campaigns.easyweek_voucher_production import delivery_evidence
 from altegio_bot.campaigns.easyweek_voucher_production.composition import source_proof_digest
@@ -396,10 +399,15 @@ class BatchSnapshot:
 
     @property
     def period_label(self) -> str | None:
-        """``2026-08-01..2026-08-31``, or ``None`` when there is no batch."""
-        if not self.campaign_period_start or not self.campaign_period_end:
-            return None
-        return f"{self.campaign_period_start[:10]}..{self.campaign_period_end[:10]}"
+        """``2026-08-01..2026-08-31``, or ``None`` when there is no batch.
+
+        The two days the operator picked, resolved in the branch's own zone —
+        not the first ten characters of each instant. The header stores the
+        wave's real interval, and for a correctly bounded Karlsruhe October that
+        interval begins at 22:00 on 30 September: slicing its text showed the
+        month as starting a day early on every screen that reads this label.
+        """
+        return campaign_period_label_from_iso(self.campaign_period_start, self.campaign_period_end)
 
     def item(self, slot: int) -> ItemSnapshot | None:
         for entry in self.items:
@@ -680,9 +688,9 @@ class BatchHeadline:
     total_issue_price_minor: int = 0
 
     def as_safe_dict(self) -> dict[str, Any]:
-        period = None
-        if self.campaign_period_start and self.campaign_period_end:
-            period = f"{self.campaign_period_start[:10]}..{self.campaign_period_end[:10]}"
+        # The same branch-calendar label the snapshot shows, so a listing row and
+        # the batch it opens never name two different periods.
+        period = campaign_period_label_from_iso(self.campaign_period_start, self.campaign_period_end)
         return {
             "batch_id": self.batch_id,
             "campaign_run_id": self.campaign_run_id,

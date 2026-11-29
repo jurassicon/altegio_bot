@@ -237,9 +237,14 @@ async def _mark_run_failed(run_id: int, error: str) -> None:
 _settlements: set[asyncio.Task[Any]] = set()
 
 PUBLICATION_ROLLED_BACK: Final = "campaign_preview_publication_rolled_back"
+# The task was cancelled before the publishing transaction was reached at all —
+# during segmentation, while waiting for the workspace read allowance, or inside
+# a live GET. Its own reason because nothing was written and nothing was rolled
+# back: there is no partial audience to look for, only a run that was stopped.
+PREVIEW_CANCELLED: Final = "campaign_preview_cancelled"
 
 
-async def _settle_interrupted_preview(run_id: int) -> CampaignRun | None:
+async def _settle_interrupted_preview(run_id: int, *, reason: str = PUBLICATION_ROLLED_BACK) -> CampaignRun | None:
     """Decide what an interrupted publication actually did, then finish it.
 
     Called when the final transaction raised — and that single fact does not say
@@ -274,7 +279,7 @@ async def _settle_interrupted_preview(run_id: int) -> CampaignRun | None:
                 if run.status != "running":
                     return None
                 meta = dict(run.meta or {})
-                meta["last_error"] = PUBLICATION_ROLLED_BACK
+                meta["last_error"] = reason
                 run.meta = meta
                 run.status = "failed"
                 run.completed_at = utcnow()
@@ -455,6 +460,10 @@ async def _verify_easyweek_candidates(
                 # that other person's card and history.
                 stored_customer_uuid=candidate.client.easyweek_customer_uuid,
                 numeric_customer_id=candidate.client.altegio_client_id,
+                # §44.2's contact route for a card the UUID bridge has not
+                # reached: the number this booking's own delivery captured, which
+                # is the only thing such a card can still be proven by.
+                captured_contact=candidate.source_captured_contact,
             )
         )
     if not pending:
@@ -526,6 +535,53 @@ async def run_preview(params: RunParams) -> CampaignRun:
             run = await _create_run(session, params, status="running")
             run_id = run.id
 
+    # From here the run EXISTS with status `running`, and every way out of this
+    # function has to leave it in a terminal state. The phases below already
+    # answer every failure they can see; this answers the one they cannot —
+    # cancellation, which is a `BaseException` and therefore walks straight
+    # through `except Exception`.
+    #
+    # It used to be caught only around the final transaction, so a task cancelled
+    # during segmentation, while queueing for the read allowance, or inside a
+    # live GET left the run `running` for ever: no snapshot, no failure, nothing
+    # for an operator to retry, and a preview that stayed "in progress" until
+    # somebody went looking in the database.
+    #
+    # The settlement is shielded so the cancellation that reached us does not
+    # also abort the read that decides the status, and it is deliberately
+    # idempotent: the publication's own handler may already have settled this
+    # run, in which case this one finds a terminal status and changes nothing.
+    try:
+        return await _run_preview_phases(run_id, provider=provider, params=params, cutoff=cutoff)
+    except asyncio.CancelledError:
+        await _settle_now(run_id, reason=PREVIEW_CANCELLED)
+        raise
+
+
+async def _settle_now(run_id: int, *, reason: str) -> None:
+    """Settle an interrupted run without letting a second cancellation stop it."""
+    settlement = asyncio.create_task(_settle_interrupted_preview(run_id, reason=reason))
+    _settlements.add(settlement)
+    settlement.add_done_callback(_settlements.discard)
+    try:
+        await asyncio.shield(settlement)
+    except asyncio.CancelledError:
+        pass
+
+
+async def _run_preview_phases(
+    run_id: int,
+    *,
+    provider: str,
+    params: RunParams,
+    cutoff: datetime,
+) -> CampaignRun:
+    """Segmentation, the live check and the one publishing transaction.
+
+    Split out of :func:`run_preview` for one reason: the run row already exists
+    when this is entered, so the caller can wrap the whole of it — not just its
+    last transaction — in the guard that guarantees a terminal status.
+    """
     source_meta: dict[str, object]
     if provider == PROVIDER_EASYWEEK:
         # Separate local source: no Altegio CRM/loyalty/service API and no
@@ -563,6 +619,10 @@ async def run_preview(params: RunParams) -> CampaignRun:
                 candidate.source_booking_uuid = item.proof.booking_uuid
                 candidate.source_visits_total = item.proof.visits_total
                 candidate.source_visits_total_updated_at = item.proof.visits_total_updated_at
+                # In memory only, for §44.2's contact route during the live
+                # check. Never written to the recipient row — see
+                # `ClientCandidate.source_captured_contact`.
+                candidate.source_captured_contact = item.proof.captured_contact
             candidate.easyweek_zero_visit_source = item.zero_source
             candidates.append(candidate)
         source_meta = segment.safe_meta()
@@ -621,17 +681,12 @@ async def run_preview(params: RunParams) -> CampaignRun:
             source_meta=source_meta,
         )
     except asyncio.CancelledError:
-        # The task was cancelled, possibly mid-commit. The settlement is
-        # shielded so the cancellation that reached us does not also abort the
-        # read that decides what the run's status should be; it keeps running
-        # even if this coroutine is cancelled again while waiting for it.
-        settlement = asyncio.create_task(_settle_interrupted_preview(run_id))
-        _settlements.add(settlement)
-        settlement.add_done_callback(_settlements.discard)
-        try:
-            await asyncio.shield(settlement)
-        except asyncio.CancelledError:
-            pass
+        # The task was cancelled, possibly mid-commit — the one place where the
+        # outcome is genuinely unknown, which is why this keeps its own reason
+        # rather than the generic cancellation one. The settlement reads the
+        # actual state and is shielded, so the cancellation that reached us does
+        # not also abort the read that decides the run's status.
+        await _settle_now(run_id, reason=PUBLICATION_ROLLED_BACK)
         raise
     except Exception:
         settled = await _settle_interrupted_preview(run_id)

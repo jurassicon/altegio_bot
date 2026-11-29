@@ -256,7 +256,10 @@ class FakeEasyWeekReader:
         self.order = order
         self.marker = marker
         self.booking = booking_payload()
-        self.customer = {"uuid": str(EW_CUSTOMER_UUID)}
+        # The card reports its own number, as a real EasyWeek customer does.
+        # §44.2's contact route compares it with the number the source booking's
+        # delivery captured.
+        self.customer = {"uuid": str(EW_CUSTOMER_UUID), "phone": PHONE}
         self.pages = {1: history_page([booking_payload()])}
         self.order_pages: list[dict[str, Any]] = [orders_page([])]
         self.calls: list[str] = []
@@ -452,6 +455,17 @@ async def seed_recipient(
                     "location_uuid": KARLSRUHE_LOCATION_UUID,
                     "customer_id": CUSTOMER_ID,
                     "visits_total": 1,
+                    # The contact the webhook captures with every delivery, and
+                    # where ``Client.phone_e164`` comes from in the first place.
+                    # §44.2's contact route reads this field: a card the UUID
+                    # bridge has not reached can be proven to be this customer
+                    # only by holding it against the number the live card
+                    # reports, so a delivery that captured nothing leaves the
+                    # §44.4 re-check unable to identify anybody.
+                    # The card's own number, whichever the caller chose: §44.2's
+                    # contact route compares the captured one with the number the
+                    # live card reports, so the two have to be the same person's.
+                    "customer_phone": client_phone if client_phone is not None else phone,
                 },
                 payload_hash=f"event-{uuid_module.uuid4()}",
             )

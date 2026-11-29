@@ -33,6 +33,7 @@ import pytest
 
 import altegio_bot.campaigns.easyweek_segment as segment_module
 from altegio_bot.campaigns.easyweek_customer_history import HISTORY_COMPLETED_VISITS_NOT_ONE
+from altegio_bot.campaigns.easyweek_preview_history import HISTORY_CHECK_ABSENT_TEXT
 from altegio_bot.models.models import PROVIDER_ALTEGIO, CampaignRecipient, CampaignRun
 from altegio_bot.tests.easyweek_preview_history_fixtures import (
     SyntheticEasyWeek,
@@ -277,4 +278,111 @@ async def test_the_new_form_cannot_start_an_altegio_mailing_from_history(page, s
     async with session_maker() as session:
         runs = list((await session.execute(CampaignRun.__table__.select())).mappings().all())
     assert len(runs) == 1, "a historical Altegio link created a new run"
+    assert_no_page_errors(page)
+
+
+# ===========================================================================
+# Review round 2: the branch calendar and the four outcomes, in a real browser
+# ===========================================================================
+
+
+async def test_the_campaign_page_names_the_branch_calendar_period(page, session_maker, monkeypatch) -> None:
+    """From the form to the campaign page: full Karlsruhe October reads as 1–31.
+
+    The whole operator path, in one browser: the dates are typed into the form,
+    the server resolves them in the branch's zone — so the stored period starts at
+    22:00 on 30 September — and the page the operator then opens has to name the
+    month they chose rather than the day the instant falls on.
+    """
+    person, second = await _two_october_visits(session_maker, company_id=COMPANY_ID, index=1)
+    patch_preview_reader(monkeypatch, _world(person, second, location_uuid=LOCATION_UUID))
+
+    await _create_preview_in_browser(page, company_id=COMPANY_ID)
+    async with session_maker() as session:
+        runs = list((await session.execute(CampaignRun.__table__.select())).mappings().all())
+    run_id = runs[0]["id"]
+
+    await page.goto(f"/ops/campaigns/{run_id}")
+    body = await page.inner_text("body")
+
+    assert "Календарный период филиала" in body
+    assert "2026-10-01 — 2026-10-31" in body
+    # The instants are still there in full, because a reader checking a boundary
+    # needs them; what changed is that they are no longer the only answer.
+    assert "2026-09-30" in body
+    assert_no_page_errors(page)
+
+
+async def test_an_arbitrary_range_is_named_as_itself_in_the_browser(page, session_maker, monkeypatch) -> None:
+    """Not every period is a month, and a range must not be shown as one."""
+    person, second = await _two_october_visits(session_maker, company_id=COMPANY_ID, index=1)
+    patch_preview_reader(monkeypatch, _world(person, second, location_uuid=LOCATION_UUID))
+
+    await page.goto("/ops/campaigns/new-clients")
+    await page.select_option("#f-ew-company", str(COMPANY_ID))
+    await page.fill("#f-period-start", "2026-10-05")
+    await page.fill("#f-period-end", "2026-10-09")
+    await page.click("#btn-preview")
+    await page.wait_for_selector("#preview-alert .alert", timeout=WAIT_MS)
+
+    async with session_maker() as session:
+        runs = list((await session.execute(CampaignRun.__table__.select())).mappings().all())
+    await page.goto(f"/ops/campaigns/{runs[0]['id']}")
+    body = await page.inner_text("body")
+
+    assert "2026-10-05 — 2026-10-09" in body
+    assert_no_page_errors(page)
+
+
+async def test_an_old_snapshot_says_there_is_no_check_data(page, session_maker) -> None:
+    """A preview published before the live check, opened the way an operator does.
+
+    Its recipients page has to SAY that there are no historical check data,
+    because a blank cell next to a candidate row reads as a clean result — which
+    is exactly the substitution §47 exists to remove.
+    """
+    person = await seed_person(session_maker, 1, visits_total=1, local_counter=1, local_stamp=STAMP)
+    async with session_maker() as session:
+        async with session.begin():
+            run = CampaignRun(
+                provider="easyweek",
+                campaign_code="new_clients_monthly",
+                mode="preview",
+                company_ids=[COMPANY_ID],
+                period_start=datetime(2026, 9, 30, 22, tzinfo=timezone.utc),
+                period_end=datetime(2026, 10, 31, 23, tzinfo=timezone.utc),
+                status="completed",
+            )
+            session.add(run)
+            await session.flush()
+            session.add(
+                CampaignRecipient(
+                    campaign_run_id=run.id,
+                    provider="easyweek",
+                    company_id=COMPANY_ID,
+                    client_id=person.client_id,
+                    phone_e164=person.phone,
+                    display_name=person.name,
+                    status="candidate",
+                    recipient_basis="earned_first_visit",
+                    source_easyweek_event_id=person.event_ids[0],
+                    source_record_id=person.record_id,
+                    source_booking_uuid=person.booking_uuid,
+                    source_visits_total=1,
+                    source_visits_total_updated_at=STAMP,
+                )
+            )
+            run_id = run.id
+
+    await page.goto(f"/ops/campaigns/{run_id}/recipients")
+    body = await page.inner_text("body")
+
+    assert HISTORY_CHECK_ABSENT_TEXT in body
+    # And it carries no verdict badge in either direction: nothing was checked,
+    # so neither "подтверждено" nor "исключено" may be on this row. Asserted on
+    # the cell rather than on the page, because «Было исключено автоматически» is
+    # a column heading and would match the word on any page.
+    rows = await page.locator("table tr").all_inner_texts()
+    row = next(text for text in rows if person.phone in text)
+    assert "подтверждено" not in row and "исключено" not in row
     assert_no_page_errors(page)

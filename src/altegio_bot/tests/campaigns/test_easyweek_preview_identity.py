@@ -35,12 +35,13 @@ import asyncio
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterable
 
 import pytest
 from sqlalchemy import func, select
 
 import altegio_bot.campaigns.easyweek_preview_history as preview_history
+import altegio_bot.campaigns.easyweek_read_quota as read_quota
 import altegio_bot.campaigns.easyweek_segment as segment
 import altegio_bot.campaigns.runner as runner
 from altegio_bot.campaigns.easyweek_candidate_owner import owner_refusal
@@ -57,10 +58,12 @@ from altegio_bot.campaigns.easyweek_customer_history import (
 )
 from altegio_bot.campaigns.easyweek_preview_history import (
     HISTORY_CHECK_DEADLINE,
+    HISTORY_CHECK_TIMED_OUT,
     PREVIEW_HISTORY_META_KEY,
     PreviewCandidate,
     verify_preview_candidates,
 )
+from altegio_bot.campaigns.easyweek_read_quota import ReadQuota
 from altegio_bot.campaigns.runner import PUBLICATION_ROLLED_BACK, RunParams
 from altegio_bot.models.models import (
     PROVIDER_EASYWEEK,
@@ -99,9 +102,31 @@ def _configuration(easyweek_zero_visit_configuration: None) -> None:
 
 
 async def _earned(session_maker, index: int = 1, **changes: Any) -> Person:
-    options: dict[str, Any] = {"visits_total": 1, "local_counter": 1, "local_stamp": STAMP}
+    # ``capture_phone`` by default: §44.2's contact route is the only evidence an
+    # older card (no stored customer UUID, no workspace binding) can offer about
+    # itself, and that evidence is the number THIS booking's delivery captured.
+    # A seeded delivery that captured nothing is a separate, deliberate case.
+    options: dict[str, Any] = {
+        "visits_total": 1,
+        "local_counter": 1,
+        "local_stamp": STAMP,
+        "capture_phone": True,
+    }
     options.update(changes)
     return await seed_person(session_maker, index, **options)
+
+
+def _params() -> RunParams:
+    """The run the cancellation tests start, so they can own the task."""
+    return RunParams(
+        provider=PROVIDER_EASYWEEK,
+        company_id=COMPANY_ID,
+        location_id=COMPANY_ID,
+        period_start=PERIOD_START,
+        period_end=PERIOD_END,
+        mode="preview",
+        campaign_code="new_clients_monthly",
+    )
 
 
 async def _preview(
@@ -174,12 +199,23 @@ async def _add_card(session_maker, *, company_id: int, numeric: int, customer_uu
             )
 
 
-def _reassigned_world(person: Person, *, owner: uuid.UUID, start: datetime = START) -> SyntheticEasyWeek:
+def _reassigned_world(
+    person: Person,
+    *,
+    owner: uuid.UUID,
+    start: datetime = START,
+    card_phone: str | None = None,
+) -> SyntheticEasyWeek:
     """The source booking, now owned by *owner*, who has exactly one visit.
 
     Deliberately the shape that would PASS every other check: one completed,
     non-cancelled, single-service visit inside the campaign's period, nothing
     booked ahead. The only thing wrong with it is whose visit it is.
+
+    ``card_phone`` is the number the OWNER's card reports. Left out, the card
+    reports none, which is what §44.2 answers "identity not confirmed" to. A test
+    about a legitimate old card passes the person's own number; a test about a
+    transfer deliberately does not.
     """
     api = SyntheticEasyWeek()
     api.visit(
@@ -188,6 +224,8 @@ def _reassigned_world(person: Person, *, owner: uuid.UUID, start: datetime = STA
         location_uuid=LOCATION_UUID,
         start_time=start,
     )
+    if card_phone is not None:
+        api.customer_phones[owner] = card_phone
     return api
 
 
@@ -246,7 +284,7 @@ async def test_the_same_world_publishes_the_row_when_the_owner_still_matches(
     Without this the test above would only prove that nothing gets published.
     """
     person = await _earned(session_maker, 1, customer_uuid=customer_uuid_for(1))
-    api = _reassigned_world(person, owner=customer_uuid_for(1))
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
 
     run = await _preview(session_maker, monkeypatch, api)
     row = await _only_row(session_maker, run.id)
@@ -290,23 +328,153 @@ async def test_an_old_card_is_refused_when_that_uuid_belongs_to_another_customer
     assert moved[0].excluded_reason == SOURCE_BOOKING_OWNER_CHANGED
 
 
-async def test_an_old_card_with_no_conflicting_binding_is_still_accepted(
+async def test_an_old_cards_legitimate_owner_is_proven_by_the_captured_contact(
     session_maker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The ordinary state of a card the UUID bridge has not reached yet.
 
-    Nothing contradicts the provider's answer, so the check proceeds. This is the
-    control that keeps the identity rule from quietly emptying every audience
-    whose cards predate the bridge.
+    §44.2's second route, and the control that keeps this rule from quietly
+    emptying every audience whose cards predate the bridge: the number this
+    workspace captured at the source booking is the number the card the provider
+    names reports now, and no local card on that number claims another owner. So
+    the link is PROVEN, not merely uncontradicted.
     """
     person = await _earned(session_maker, 1)
-    api = _reassigned_world(person, owner=customer_uuid_for(1))
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
 
     run = await _preview(session_maker, monkeypatch, api)
     row = await _only_row(session_maker, run.id)
 
     assert row.excluded_reason is None
     assert (row.meta or {})[PREVIEW_HISTORY_META_KEY]["disposition"] == LiveProofDisposition.READY.value
+
+
+async def test_an_unlinked_transfer_between_two_old_cards_is_refused(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A → Б where NEITHER card binds anything. The hole this rule closes.
+
+    Both cards predate the UUID bridge, so there is no stored UUID on either and
+    no numeric↔UUID correspondence anywhere to contradict. The first version of
+    this check read that as a clearance and published client A's row on client
+    Б's history. Nothing proves they are the same person, and the absence of a
+    known conflict is not evidence.
+
+    The card the provider names carries Б's own number, which is a perfectly
+    valid card — just not this person's.
+    """
+    person = await _earned(session_maker, 1)
+    other = await _earned(session_maker, 2)
+    api = _reassigned_world(person, owner=customer_uuid_for(2), card_phone=other.phone)
+
+    run = await _preview(session_maker, monkeypatch, api)
+
+    async with session_maker() as session:
+        rows = list(
+            (await session.execute(select(CampaignRecipient).where(CampaignRecipient.campaign_run_id == run.id)))
+            .scalars()
+            .all()
+        )
+    moved = [row for row in rows if row.source_booking_uuid == person.booking_uuid]
+    assert len(moved) == 1
+    assert moved[0].excluded_reason == CANDIDATE_IDENTITY_AMBIGUOUS
+    assert moved[0].status == "skipped"
+    # And nobody's booking list was walked for this row.
+    assert (str(customer_uuid_for(2)), 1) not in api.history_calls
+
+
+async def test_an_old_card_whose_contact_was_never_captured_is_not_confirmed(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No stored UUID, no binding, and the delivery captured no number either.
+
+    There is simply nothing to prove the link with. "Identity not confirmed" is
+    the whole answer, and it is returned before the history is read.
+    """
+    person = await _earned(session_maker, 1, capture_phone=False)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+
+    run = await _preview(session_maker, monkeypatch, api)
+    row = await _only_row(session_maker, run.id)
+
+    assert row.excluded_reason == CANDIDATE_IDENTITY_AMBIGUOUS
+    assert api.history_calls == []
+
+
+async def test_a_card_whose_live_number_disagrees_is_not_confirmed(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The captured contact and the live card do not name the same number."""
+    person = await _earned(session_maker, 1)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone="+4915100099999")
+
+    run = await _preview(session_maker, monkeypatch, api)
+    row = await _only_row(session_maker, run.id)
+
+    assert row.excluded_reason == CANDIDATE_IDENTITY_AMBIGUOUS
+    assert api.history_calls == []
+
+
+async def test_a_number_another_card_claims_cannot_prove_this_person(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§44.2's local arm: a number two numeric customers share identifies neither.
+
+    The contact matches on both sides, and a card at another branch of the same
+    workspace holds the same number against a different numeric customer. The
+    route is refused rather than resolved — picking one would pick a person.
+    """
+    person = await _earned(session_maker, 1)
+    async with session_maker() as session:
+        async with session.begin():
+            session.add(
+                Client(
+                    provider=PROVIDER_EASYWEEK,
+                    company_id=FOREIGN_COMPANY_B,
+                    altegio_client_id=person.customer_id + 1,
+                    easyweek_customer_uuid=None,
+                    phone_e164=person.phone,
+                    display_name="Synthetic other branch",
+                    raw={},
+                    wa_opted_out=False,
+                )
+            )
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+
+    run = await _preview(session_maker, monkeypatch, api)
+    row = await _only_row(session_maker, run.id)
+
+    assert row.excluded_reason == CANDIDATE_IDENTITY_AMBIGUOUS
+    assert api.history_calls == []
+
+
+async def test_the_bindings_are_checked_in_both_directions_with_a_filled_uuid(
+    session_maker,
+) -> None:
+    """A card whose own UUID agrees is still not enough on its own.
+
+    §44.2's contradictions are symmetric, and a workspace that gives one UUID to
+    two numeric customers describes two people as one. Asked of the rule directly,
+    because this is the case a caller would never think to construct: the card and
+    the provider agree, and the workspace does not.
+    """
+    person = await _earned(session_maker, 1, customer_uuid=customer_uuid_for(1))
+    await _add_card(
+        session_maker,
+        company_id=FOREIGN_COMPANY_A,
+        numeric=person.customer_id + 5,
+        customer_uuid=customer_uuid_for(1),
+    )
+    async with session_maker() as session:
+        assert (
+            await owner_refusal(
+                session,
+                stored_customer_uuid=customer_uuid_for(1),
+                numeric_customer_id=person.customer_id,
+                observed_customer_uuid=customer_uuid_for(1),
+            )
+            == SOURCE_BOOKING_OWNER_CHANGED
+        )
 
 
 async def test_two_uuids_against_one_numeric_customer_is_ambiguous_not_a_guess(
@@ -326,7 +494,7 @@ async def test_two_uuids_against_one_numeric_customer_is_ambiguous_not_a_guess(
         numeric=person.customer_id,
         customer_uuid=customer_uuid_for(32),
     )
-    api = _reassigned_world(person, owner=customer_uuid_for(1))
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
 
     run = await _preview(session_maker, monkeypatch, api)
     row = await _only_row(session_maker, run.id)
@@ -543,7 +711,7 @@ async def test_a_cancelled_publication_does_not_leave_the_run_running(
 ) -> None:
     """Cancellation is handled, not merely propagated."""
     person = await _earned(session_maker, 1)
-    api = _reassigned_world(person, owner=customer_uuid_for(1))
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
 
     def cancelled(run_id: int, provider: str, candidate: Any) -> Any:
         raise asyncio.CancelledError
@@ -559,6 +727,122 @@ async def test_a_cancelled_publication_does_not_leave_the_run_running(
         assert await session.scalar(select(func.count()).select_from(CampaignRecipient)) == 0
 
 
+async def test_a_real_cancellation_during_a_live_get_ends_the_run(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The task is really cancelled while a provider request is in flight.
+
+    Not a synthetic ``CancelledError`` raised inside the publishing transaction —
+    an actual ``task.cancel()`` at the one point the old code had no answer for.
+    Cancellation is a ``BaseException``, so every ``except Exception`` in the
+    phases walked straight past it and the run stayed `running` for ever: no
+    snapshot, no failure, and nothing for an operator to retry.
+    """
+    person = await _earned(session_maker, 1)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+    reading = asyncio.Event()
+
+    class _Hanging:
+        """Answers nothing and says when it was asked."""
+
+        async def get_booking(self, booking_uuid: str) -> dict[str, Any]:
+            reading.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")  # pragma: no cover
+
+        async def get_customer(self, customer_uuid: str) -> dict[str, Any]:  # pragma: no cover
+            return await api.get_customer(customer_uuid)
+
+        async def list_customer_bookings(  # pragma: no cover
+            self, customer_uuid: str, page: int, per_page: int = 100
+        ) -> dict[str, Any]:
+            return await api.list_customer_bookings(customer_uuid, page, per_page)
+
+    monkeypatch.setattr(segment, "SessionLocal", session_maker)
+    monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    patch_preview_sessions(monkeypatch, session_maker)
+    patch_preview_reader(monkeypatch, _Hanging())
+
+    task = asyncio.create_task(runner.run_preview(_params()))
+    await asyncio.wait_for(reading.wait(), timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    async with session_maker() as session:
+        run = list((await session.execute(select(CampaignRun))).scalars().all())[0]
+        assert run.status == "failed"
+        assert (run.meta or {}).get("last_error") == runner.PREVIEW_CANCELLED
+        assert run.completed_at is not None
+        # Nothing was written, so there is no partial audience to find.
+        assert await session.scalar(select(func.count()).select_from(CampaignRecipient)) == 0
+
+
+async def test_a_cancellation_during_segmentation_ends_the_run(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before any provider request, and after the `running` row exists."""
+    await _earned(session_maker, 1)
+    monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    monkeypatch.setattr(segment, "SessionLocal", session_maker)
+
+    async def cancelled(**kwargs: Any) -> Any:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(segment, "build_easyweek_segment", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await runner.run_preview(_params())
+
+    async with session_maker() as session:
+        run = list((await session.execute(select(CampaignRun))).scalars().all())[0]
+        assert run.status == "failed"
+        assert (run.meta or {}).get("last_error") == runner.PREVIEW_CANCELLED
+        assert await session.scalar(select(func.count()).select_from(CampaignRecipient)) == 0
+
+
+async def test_a_cancellation_while_queueing_for_the_allowance_ends_the_run(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Waiting for a read permit is as cancellable as a request, and as covered.
+
+    The quota is emptied before the phase starts and its window is a minute long,
+    so the first read queues; the task is cancelled there, with no request ever
+    made.
+    """
+    person = await _earned(session_maker, 1)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+    queueing = asyncio.Event()
+
+    async def never_elapses(seconds: float) -> None:
+        # The window's wait, made observable and made endless: the phase is
+        # provably parked on the allowance when this is entered, and stays there
+        # until the test cancels it.
+        queueing.set()
+        await asyncio.Event().wait()
+
+    # A short window, so the next permit is comfortably inside the phase's own
+    # budget: the point is that the phase WAITS and is cancelled there, not that
+    # it gives up on the allowance, which has its own test.
+    quota = ReadQuota(limit=1, window=5.0, sleep=never_elapses)
+    await quota.acquire()
+    monkeypatch.setattr(read_quota, "_process_quota", quota)
+    monkeypatch.setattr(segment, "SessionLocal", session_maker)
+    monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    patch_preview_sessions(monkeypatch, session_maker)
+    patch_preview_reader(monkeypatch, api)
+
+    task = asyncio.create_task(runner.run_preview(_params()))
+    await asyncio.wait_for(queueing.wait(), timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert api.booking_calls == []
+    async with session_maker() as session:
+        run = list((await session.execute(select(CampaignRun))).scalars().all())[0]
+        assert run.status == "failed"
+        assert (run.meta or {}).get("last_error") == runner.PREVIEW_CANCELLED
+        assert await session.scalar(select(func.count()).select_from(CampaignRecipient)) == 0
+
+
 async def test_a_failure_after_a_landed_commit_reports_the_published_snapshot(
     session_maker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -569,7 +853,7 @@ async def test_a_failure_after_a_landed_commit_reports_the_published_snapshot(
     decides — and it says the snapshot is published.
     """
     person = await _earned(session_maker, 1)
-    api = _reassigned_world(person, owner=customer_uuid_for(1))
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
     real = runner._publish_preview
 
     async def commit_then_fail(*args: Any, **kwargs: Any) -> Any:
@@ -587,7 +871,7 @@ async def test_a_failure_after_a_landed_commit_reports_the_published_snapshot(
 async def test_a_run_another_process_changed_is_not_overwritten(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
     """Settling a status is closing one nobody else will, not having the last word."""
     person = await _earned(session_maker, 1)
-    api = _reassigned_world(person, owner=customer_uuid_for(1))
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
 
     async def discard_then_fail(run_id: int, **kwargs: Any) -> Any:
         async with session_maker() as session:
@@ -620,13 +904,13 @@ class _BlockingReader:
     ends the wait, and the test does not depend on how fast the machine is.
     """
 
-    def __init__(self, inner: SyntheticEasyWeek, *, blocked: uuid.UUID) -> None:
+    def __init__(self, inner: SyntheticEasyWeek, *, blocked: Iterable[uuid.UUID]) -> None:
         self._inner = inner
-        self._blocked = str(blocked)
+        self._blocked = {str(value) for value in blocked}
         self._never = asyncio.Event()
 
     async def get_booking(self, booking_uuid: str) -> dict[str, Any]:
-        if booking_uuid == self._blocked:
+        if booking_uuid in self._blocked:
             await self._never.wait()
         return await self._inner.get_booking(booking_uuid)
 
@@ -637,15 +921,18 @@ class _BlockingReader:
         return await self._inner.list_customer_bookings(customer_uuid, page, per_page)
 
 
-async def test_a_row_nobody_reached_is_not_counted_as_checked(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
-    """ "Checked" means a request went out and an answer came back for that row.
+async def test_a_read_that_started_and_timed_out_is_checked_but_unverified(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request went out for this row and no answer came back. Both are true.
 
-    One candidate answers, one never does and the phase runs out of time. The
-    totals have to show one of each — a total that counted the second as checked
-    would claim verification that never happened.
+    The first version of these totals decided "checked" from the reason code, and
+    a timeout was in the not-attempted set — so a row the workspace had actually
+    been asked about was reported as one nobody touched, and its own reason said
+    the phase never ran. The count of requests is what settles it.
     """
     person = await _earned(session_maker, 1)
-    api = _reassigned_world(person, owner=customer_uuid_for(1))
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
     stuck = uuid.UUID("3c000000-0000-4000-8000-000000000003")
     patch_preview_sessions(monkeypatch, session_maker)
     monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
@@ -656,28 +943,98 @@ async def test_a_row_nobody_reached_is_not_counted_as_checked(session_maker, mon
                 client_id=person.client_id or 0,
                 booking_uuid=person.booking_uuid,
                 numeric_customer_id=person.customer_id,
+                captured_contact=person.phone,
             ),
             PreviewCandidate(
                 client_id=(person.client_id or 0) + 10_000,
                 booking_uuid=stuck,
                 numeric_customer_id=person.customer_id,
+                captured_contact=person.phone,
             ),
         ],
         location=registry().locations[COMPANY_ID],
         period_start=PERIOD_START,
         period_end=PERIOD_END,
         cutoff=datetime.now(timezone.utc),
-        reader_factory=_factory(_BlockingReader(api, blocked=stuck)),
+        reader_factory=_factory(_BlockingReader(api, blocked=[stuck])),
         budget_seconds=0.3,
     )
 
     assert outcome.coverage["history_candidates"] == 2
-    assert outcome.coverage["history_checked_candidates"] == 1
-    assert outcome.coverage["history_not_attempted"] == 1
+    # Both rows cost the workspace a request, so both were checked...
+    assert outcome.coverage["history_checked_candidates"] == 2
+    assert "history_not_attempted" not in outcome.coverage
+    # ...and only one of them produced an answer.
     assert outcome.coverage["history_verified_first_visit"] == 1
-    # Not attempted is not "unverified after a read" either: nothing was read.
-    assert "history_unverified_candidates" not in outcome.coverage
-    assert outcome.reason_counts == {HISTORY_CHECK_DEADLINE: 1}
+    assert outcome.coverage["history_unverified_candidates"] == 1
+    assert outcome.reason_counts == {HISTORY_CHECK_TIMED_OUT: 1}
+    stalled = outcome.facts[(person.client_id or 0) + 10_000]
+    assert stalled.requests_started == 1
+    assert stalled.disposition is LiveProofDisposition.RETRYABLE_UNCERTAINTY
+
+
+async def test_a_row_nobody_reached_is_not_counted_as_checked(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ "Checked" means a request actually went out for THAT row.
+
+    Two candidates occupy both of this preview's slots and never answer, so the
+    third is still queued when the budget expires: nothing was asked about that
+    person at all. A total that counted it would claim verification that never
+    happened, and its reason has to say the phase never reached it rather than
+    that a read was interrupted.
+    """
+    person = await _earned(session_maker, 1)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+    first_stuck = uuid.UUID("3c000000-0000-4000-8000-000000000003")
+    second_stuck = uuid.UUID("3c000000-0000-4000-8000-000000000004")
+    base = person.client_id or 0
+    patch_preview_sessions(monkeypatch, session_maker)
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    assert preview_history.MAX_CONCURRENT_CANDIDATE_READS == 2
+
+    outcome = await verify_preview_candidates(
+        [
+            # Sorted by client id, so the two blocked rows take both slots first
+            # and the real candidate is the one left waiting.
+            PreviewCandidate(
+                client_id=base + 1,
+                booking_uuid=first_stuck,
+                numeric_customer_id=person.customer_id,
+                captured_contact=person.phone,
+            ),
+            PreviewCandidate(
+                client_id=base + 2,
+                booking_uuid=second_stuck,
+                numeric_customer_id=person.customer_id,
+                captured_contact=person.phone,
+            ),
+            PreviewCandidate(
+                client_id=base + 3,
+                booking_uuid=person.booking_uuid,
+                numeric_customer_id=person.customer_id,
+                captured_contact=person.phone,
+            ),
+        ],
+        location=registry().locations[COMPANY_ID],
+        period_start=PERIOD_START,
+        period_end=PERIOD_END,
+        cutoff=datetime.now(timezone.utc),
+        reader_factory=_factory(_BlockingReader(api, blocked=[first_stuck, second_stuck])),
+        budget_seconds=0.3,
+    )
+
+    assert outcome.coverage["history_candidates"] == 3
+    assert outcome.coverage["history_checked_candidates"] == 2
+    assert outcome.coverage["history_not_attempted"] == 1
+    assert outcome.coverage["history_verified_first_visit"] == 0
+    unreached = outcome.facts[base + 3]
+    assert unreached.requests_started == 0
+    assert unreached.reason == HISTORY_CHECK_DEADLINE
+    # Never an exclusion, and never a zero: nothing at all is claimed here.
+    assert unreached.disposition is LiveProofDisposition.RETRYABLE_UNCERTAINTY
+    assert unreached.completed_visits_total is None
+    assert unreached.future_booking is FutureBookingState.UNCHECKED
+    assert outcome.reason_counts[HISTORY_CHECK_DEADLINE] == 1
+    assert outcome.reason_counts[HISTORY_CHECK_TIMED_OUT] == 2
 
 
 async def test_an_empty_new_audience_is_not_a_snapshot_without_the_phase(

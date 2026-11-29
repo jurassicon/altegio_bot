@@ -11,7 +11,7 @@ import logging
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Final
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Form, Request
@@ -19,8 +19,15 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
+from altegio_bot.campaigns.easyweek_campaign_period import campaign_period_days
 from altegio_bot.campaigns.easyweek_manual_voucher.ledger import preview_is_locked_by_manual_canary
 from altegio_bot.campaigns.easyweek_preview_history import (
+    CHECK_STAGE_NOT_ATTEMPTED,
+    CHECK_STAGE_PROVEN_EXCLUSION,
+    CHECK_STAGE_TIMED_OUT,
+    CHECK_STAGE_UNVERIFIED,
+    CHECK_STAGE_VERIFIED,
+    HISTORY_CHECK_ABSENT_TEXT,
     PREVIEW_HISTORY_META_KEY,
     history_check_view,
 )
@@ -3429,6 +3436,27 @@ _FROM_PREVIEW_RE = re.compile(r"^[0-9]{1,10}$")
 _MAX_RUN_ID = 2147483647  # a PostgreSQL integer primary key
 
 
+def _easyweek_calendar_period_row(run: CampaignRun) -> str:
+    """The two days an EasyWeek operator picked, beside the instants.
+
+    EasyWeek only, deliberately. The branch calendar is what decides an EasyWeek
+    wave; stating it about an Altegio run would describe that run with a rule it
+    was never created under, and Altegio's own screens are unchanged.
+
+    The instants above stay exactly as they were: they are the contract, and a
+    reader checking a boundary needs them. This row answers the other question —
+    which month was chosen — which the instants of a correctly bounded Karlsruhe
+    October answer as "30 September".
+    """
+    if run.provider != PROVIDER_EASYWEEK or run.period_start is None or run.period_end is None:
+        return ""
+    first_day, last_day = campaign_period_days(run.period_start, run.period_end)
+    return (
+        '      <dt class="col-sm-3">Календарный период филиала</dt>\n'
+        f'      <dd class="col-sm-9">{_esc(first_day.isoformat())} — {_esc(last_day.isoformat())}</dd>'
+    )
+
+
 def _parse_from_preview(raw: str | None) -> int | None:
     """The `from_preview` query parameter as a run id, or None."""
     if raw is None:
@@ -4285,13 +4313,19 @@ function renderPreviewSummary(data) {{
   const block = document.getElementById("history-summary");
   if (block) {{
     if (!check) {{
-      block.innerHTML = '<div class="text-muted small">Проверка истории визитов по этому снимку ' +
-        'не выполнялась (нет предварительных автоматических кандидатов).</div>';
+      block.innerHTML = '<div class="text-muted small">Исторических данных о проверке нет: ' +
+        'снимок создан до появления живой сверки истории (§47).</div>';
     }} else {{
       const cov = check.coverage || {{}};
       block.innerHTML = '<div class="border rounded p-2 bg-light small">' +
         '<b>Проверка истории визитов (§47.1).</b> ' +
+        'Кандидатов: ' + escHtml(String(cov.history_candidates || 0)) + '. ' +
+        // Rows a request actually went out for. Deliberately beside the next
+        // number rather than merged with it: a row nobody reached was not
+        // checked, and a total that added them claimed verification that never
+        // happened.
         'Проверено кандидатов: ' + escHtml(String(cov.history_checked_candidates || 0)) + '. ' +
+        'Запрос не начинался: ' + escHtml(String(cov.history_not_attempted || 0)) + '. ' +
         'Подтверждён первый визит: ' + escHtml(String(cov.history_verified_first_visit || 0)) + '. ' +
         'Доказанные исключения: ' + escHtml(String(cov.history_proven_exclusions || 0)) + '. ' +
         'Не удалось проверить: ' + escHtml(String(cov.history_unverified_candidates || 0)) + '.' +
@@ -4389,13 +4423,21 @@ async function loadRecipients(eligibleOnly) {{
 // screen say "0 визитов" about a history nobody managed to read.
 function historyCell(check) {{
   if (!check) {{
-    return '<span class="text-muted">не проверялась</span>';
+    // An old snapshot, an Altegio row or a manual addition. Said in words, so
+    // nobody reads an empty cell as a clean result.
+    return '<span class="text-muted">' + escHtml({json.dumps(HISTORY_CHECK_ABSENT_TEXT)}) + '</span>';
   }}
-  const badge = check.verified
+  // The four outcomes §47 requires an operator to tell apart, decided on the
+  // server and only drawn here.
+  const badge = check.stage === "verified"
     ? '<span class="badge bg-success">подтверждено</span>'
-    : (check.proven_exclusion
+    : (check.stage === "proven_exclusion"
         ? '<span class="badge bg-warning text-dark">исключено</span>'
-        : '<span class="badge bg-secondary">не проверено</span>');
+        : (check.stage === "not_attempted"
+            ? '<span class="badge bg-light text-dark">запрос не начинался</span>'
+            : (check.stage === "timed_out"
+                ? '<span class="badge bg-secondary">чтение прервано</span>'
+                : '<span class="badge bg-secondary">не проверено</span>')));
   const code = check.reason ? '<div class="text-muted"><code>' + escHtml(check.reason) + '</code></div>' : "";
   const at = check.checked_at
     ? '<div class="text-muted">прочитано: ' + escHtml(String(check.checked_at)) + '</div>'
@@ -5080,6 +5122,7 @@ async def ops_campaign_run_detail(request: Request, run_id: int) -> str:
       <dd class="col-sm-9">{_esc(run.provider)}</dd>
       <dt class="col-sm-3">Period</dt>
       <dd class="col-sm-9">{_esc(_fmt_dt(run.period_start))} → {_esc(_fmt_dt(run.period_end))}</dd>
+{_easyweek_calendar_period_row(run)}
       <dt class="col-sm-3">Created</dt>
       <dd class="col-sm-9">{_esc(_fmt_dt(run.created_at, tz))}</dd>
       <dt class="col-sm-3">Completed</dt>
@@ -5832,6 +5875,18 @@ async function recomputeStats(runId) {{
 # ---------------------------------------------------------------------------
 
 
+# The four §47 outcomes as badges. A table rather than a chain of conditions,
+# because the page and the recipients JSON must agree about which of the four a
+# row is in, and the server decides that once in `history_check_view`.
+_HISTORY_STAGE_BADGE: Final = {
+    CHECK_STAGE_VERIFIED: '<span class="badge bg-success">подтверждено</span>',
+    CHECK_STAGE_PROVEN_EXCLUSION: '<span class="badge bg-warning text-dark">исключено</span>',
+    CHECK_STAGE_TIMED_OUT: '<span class="badge bg-secondary">чтение прервано</span>',
+    CHECK_STAGE_NOT_ATTEMPTED: '<span class="badge bg-light text-dark">запрос не начинался</span>',
+    CHECK_STAGE_UNVERIFIED: '<span class="badge bg-secondary">не проверено</span>',
+}
+
+
 def _history_check_cell(recipient: CampaignRecipient) -> str:
     """One row's §47.1 live history check, as the operator reads it.
 
@@ -5843,13 +5898,8 @@ def _history_check_cell(recipient: CampaignRecipient) -> str:
     """
     view = history_check_view((recipient.meta or {}).get(PREVIEW_HISTORY_META_KEY))
     if view is None:
-        return '<span class="text-muted small">не проверялась</span>'
-    if view["verified"]:
-        badge = '<span class="badge bg-success">подтверждено</span>'
-    elif view["proven_exclusion"]:
-        badge = '<span class="badge bg-warning text-dark">исключено</span>'
-    else:
-        badge = '<span class="badge bg-secondary">не проверено</span>'
+        return f'<span class="text-muted small">{_esc(HISTORY_CHECK_ABSENT_TEXT)}</span>'
+    badge = _HISTORY_STAGE_BADGE.get(str(view["stage"]), '<span class="badge bg-secondary">не проверено</span>')
 
     def number(key: str) -> str:
         value = view[key]

@@ -122,6 +122,7 @@ from altegio_bot.easyweek_client import (
     EasyWeekPermanentError,
     EasyWeekProtocolError,
     EasyWeekRetryableError,
+    _retry_barrier,
 )
 from altegio_bot.easyweek_migration.customer_api import LOOKUP_FOUND, lookup_customer_by_phone
 from altegio_bot.models.models import (
@@ -299,6 +300,7 @@ async def _preview_with_zero_row(
     customer_uuid: uuid.UUID | None = CUSTOMER_UUID,
     opted_out: bool = False,
     deliveries: int = 1,
+    capture_phone: bool = True,
 ) -> tuple[int, int, Person]:
     person = await seed_person(
         session_maker,
@@ -306,6 +308,7 @@ async def _preview_with_zero_row(
         customer_uuid=customer_uuid,
         opted_out=opted_out,
         deliveries=deliveries,
+        capture_phone=capture_phone,
     )
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
@@ -675,7 +678,11 @@ async def test_a_reassigned_booking_is_not_confirmed(session_maker, monkeypatch:
 async def test_a_card_without_a_stored_customer_uuid_is_not_confirmed(
     session_maker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run_id, recipient_id, person = await _preview_with_zero_row(session_maker, monkeypatch, customer_uuid=None)
+    # No stored UUID AND no captured contact: §44.2 has neither of its two
+    # routes, so the identity cannot be decided by reading anything.
+    run_id, recipient_id, person = await _preview_with_zero_row(
+        session_maker, monkeypatch, customer_uuid=None, capture_phone=False
+    )
     reader = FakeEasyWeek(booking=_booking_response(booking_uuid=person.booking_uuid))
 
     report = await _check(session_maker, run_id=run_id, recipient_id=recipient_id, reader=reader)
@@ -4701,7 +4708,10 @@ async def test_the_retry_barrier_is_removed_after_the_check(session_maker, monke
             pause_sec=0.0,
         )
         assert report.ok is True
-        assert client._before_retry is None
+        # The hook lives in a context variable now, not on the client: one client
+        # is shared by concurrent readers, and an attribute was a single slot for
+        # all of them.
+        assert _retry_barrier.get() is None
 
 
 # ===========================================================================

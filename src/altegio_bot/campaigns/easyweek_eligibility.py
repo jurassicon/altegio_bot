@@ -10,12 +10,16 @@ from typing import Any, Awaitable, Callable, Final, Protocol
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from altegio_bot.campaigns.easyweek_candidate_owner import owner_refusal_for_client
+from altegio_bot.campaigns.easyweek_candidate_owner import (
+    owner_binding_verdict,
+    owner_contact_refusal,
+)
 from altegio_bot.campaigns.easyweek_customer_history import (
     CustomerHistoryReader,
     FutureBookingState,
     prove_customer_booking_history,
 )
+from altegio_bot.campaigns.easyweek_zero_visit import captured_contact_phone
 from altegio_bot.campaigns.provider import CAMPAIGN_LIVE_GUARD_UNPROVEN
 from altegio_bot.easyweek_client import (
     EasyWeekAuthError,
@@ -405,6 +409,7 @@ async def evaluate_recipient(
         )
 
     assert visit is not None and location is not None
+    identity_proven = False
     if client_reader is None:
         return CampaignEligibilityResult(
             local_eligible=True,
@@ -420,9 +425,45 @@ async def evaluate_recipient(
     # can be asked at all, and the identity of the client this row belongs to,
     # so a booking that has since moved to another card cannot be answered with
     # that other person's history.
+    # §44.2's contact route needs the number THIS booking's delivery captured.
+    # Read here, from the very delivery the durable proof names and which the
+    # local chain above has already matched against this recipient — never from
+    # the card's current number and never from the booking's current owner.
+    assert event is not None  # the local chain above proved it
+    captured = captured_contact_phone(
+        event_hint=event.event_hint,
+        payload=event.payload,
+        body_truncated=bool(event.body_truncated),
+        location_registry=registry.locations,
+        company_id=recipient.company_id,
+        booking_uuid=visit.booking_uuid,
+        booking_id=visit.booking_id,
+        customer_id=visit.customer_id,
+    )
+
     async def owner_check(observed: uuid.UUID) -> str | None:
         assert client is not None  # the local chain above proved it
-        return await owner_refusal_for_client(session, client=client, observed_customer_uuid=observed)
+        verdict = await owner_binding_verdict(
+            session,
+            stored_customer_uuid=client.easyweek_customer_uuid,
+            numeric_customer_id=client.altegio_client_id,
+            observed_customer_uuid=observed,
+        )
+        nonlocal identity_proven
+        identity_proven = verdict.proven
+        return verdict.refusal
+
+    async def contact_check(observed: uuid.UUID, observed_contact: str | None) -> str | None:
+        if identity_proven:
+            return None
+        assert client is not None
+        return await owner_contact_refusal(
+            session,
+            numeric_customer_id=client.altegio_client_id,
+            observed_customer_uuid=observed,
+            captured_contact=captured,
+            observed_contact=observed_contact,
+        )
 
     proof = await prove_customer_booking_history(
         client_reader,
@@ -432,6 +473,7 @@ async def evaluate_recipient(
         period_end=run.period_end,
         now=now,
         owner_check=owner_check,
+        contact_check=contact_check,
         pause=pause,
         pause_sec=pause_sec,
     )

@@ -127,6 +127,11 @@ def _configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+# The one number this module's synthetic client, its delivery and its live card
+# all carry. §44.2's contact route compares the captured one with the card's.
+CLIENT_PHONE = "+4915112345678"
+
+
 def _payload(**changes: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "uid": str(BOOKING_UUID),
@@ -135,6 +140,11 @@ def _payload(**changes: Any) -> dict[str, Any]:
         "location_uuid": LOCATION_UUID,
         "customer_id": CUSTOMER_ID,
         "visits_total": 1,
+        # The contact every real delivery carries, and where ``phone_e164`` comes
+        # from. §44.2's contact route reads it to prove that the customer EasyWeek
+        # names is this card's owner, so a delivery without it leaves an older
+        # card unidentifiable.
+        "customer_phone": CLIENT_PHONE,
     }
     payload.update(changes)
     return payload
@@ -164,7 +174,7 @@ async def _seed(
     starts_at: datetime = START,
     deleted: bool = False,
     raw: dict | None = None,
-    phone: str | None = "+4915112345678",
+    phone: str | None = CLIENT_PHONE,
     opted_out: bool = False,
 ) -> tuple[EasyWeekEvent, Record, Client]:
     async with session_maker() as session:
@@ -703,7 +713,8 @@ class _Reader:
 
     async def get_customer(self, customer_uuid: str) -> dict[str, Any]:
         self.customer_calls.append(customer_uuid)
-        return {"uuid": customer_uuid}
+        # With its number, as a real card has one.
+        return {"uuid": customer_uuid, "phone": CLIENT_PHONE}
 
     async def list_customer_bookings(self, customer_uuid: str, page: int, per_page: int = 100) -> dict[str, Any]:
         self.history_calls.append((customer_uuid, page, per_page))

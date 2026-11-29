@@ -387,6 +387,15 @@ class RecipientLine:
     # contract does not apply to. Deliberately distinct from "read and not
     # verified", which carries facts.
     history_check: dict[str, Any] | None = None
+    # §47 item 5. The row's refusals MINUS the one the live history read
+    # produced, so the screen can state three different things separately:
+    # what the local chain knows about this row, what EasyWeek actually
+    # confirmed, and what nobody checked. Printing them as one list made
+    # "there is a booking ahead in our own records" and "EasyWeek says there is
+    # a booking ahead" look like the same finding, and an operator acts
+    # differently on each — the first is a local record to go and look at, the
+    # second is the provider's current state.
+    local_reasons: tuple[str, ...] = ()
 
     def as_ui_dict(self) -> dict[str, Any]:
         # Named `as_ui_dict`, not `as_safe_dict`, on purpose: the name is the
@@ -400,6 +409,7 @@ class RecipientLine:
             "manual_policy": self.manual_policy,
             "state": self.state,
             "reasons": list(self.reasons),
+            "local_reasons": list(self.local_reasons),
             "name_from_preview": self.name_from_preview,
             "history_check": self.history_check,
         }
@@ -794,6 +804,15 @@ async def _composition_lines(
     lines: list[RecipientLine] = []
     for member in composition.members:
         reasons = [composition_module.translate_reason(reason) for reason in member.proof.reasons]
+        # Which of them is the LIVE read's own verdict, before translation: the
+        # facts view reports that code, and everything else on this row came from
+        # the local chain. Compared on the untranslated codes, because that is
+        # what both sides are.
+        live_facts = history_check_view(getattr(member.proof, "history_facts", None))
+        live_code = live_facts.get("reason") if live_facts else None
+        local_codes = [
+            composition_module.translate_reason(reason) for reason in member.proof.reasons if reason != live_code
+        ]
         if member.slot in duplicates:
             # The one batch-level blocker that CAN be pinned to rows reliably: the
             # duplicate is these two members and nobody else, which is what the
@@ -825,7 +844,8 @@ async def _composition_lines(
                 # Asked for rather than assumed: a manual member carries a proof
                 # of a different shape, with no first-visit history contract to
                 # report, and for that row the answer is honestly nothing.
-                history_check=history_check_view(getattr(member.proof, "history_facts", None)),
+                history_check=live_facts,
+                local_reasons=tuple(dict.fromkeys(local_codes)),
             )
         )
     return tuple(lines)

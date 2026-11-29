@@ -64,6 +64,16 @@ class ClientCandidate:
     # counter cannot know, and it is kept on excluded rows too so the exclusion
     # can be investigated without reading anybody's history again.
     easyweek_preview_history: dict[str, Any] | None = field(default=None)
+    # §44.2's contact route, for §47.1's identity check only: the number this
+    # workspace captured AT THE SOURCE BOOKING, as the webhook normalised it.
+    #
+    # TRANSIENT. It exists for the few seconds between segmentation and the live
+    # read, so an older card with no stored customer UUID and no workspace
+    # binding can still prove that the customer EasyWeek now names is the same
+    # person. Nothing persists it: no recipient column, no meta key, no digest,
+    # no log line and nothing a browser is served. Treat adding it to any of
+    # those as introducing a phone number into a durable diagnostic.
+    source_captured_contact: str | None = field(default=None)
 
     @property
     def is_eligible(self) -> bool:

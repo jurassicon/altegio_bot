@@ -27,11 +27,25 @@ import pytest
 
 from altegio_bot.campaigns.easyweek_campaign_period import (
     branch_timezone,
-    campaign_month,
     campaign_period_days,
+    campaign_period_label,
     canonical_campaign_period,
     period_bounds_from_dates,
+    recognised_period_days,
 )
+
+
+def legacy(first: date, last: date) -> tuple[datetime, datetime]:
+    """Exactly what the old Ops form sent for these two chosen days.
+
+    ``periodStartDate + "T00:00:00Z"`` and ``periodEndDate + "T23:59:59Z"`` — the
+    shape every period stored before the branch calendar existed therefore holds.
+    """
+    return (
+        datetime(first.year, first.month, first.day, 0, 0, 0, tzinfo=timezone.utc),
+        datetime(last.year, last.month, last.day, 23, 59, 59, tzinfo=timezone.utc),
+    )
+
 
 BERLIN = ZoneInfo("Europe/Berlin")
 
@@ -147,35 +161,77 @@ def test_two_different_months_are_two_entitlements() -> None:
     assert october != november
 
 
-def test_a_custom_range_keeps_its_own_bounds() -> None:
-    """Not every period is a wave, and a range must not be read as its month.
+# The three ranges the review names, as the pairs of days an operator picks.
+_RANGES = [
+    pytest.param(date(2026, 10, 1), date(2026, 10, 31), id="october-1-31"),
+    pytest.param(date(2026, 10, 1), date(2026, 10, 28), id="october-1-28"),
+    pytest.param(date(2026, 10, 5), date(2026, 10, 9), id="october-5-9"),
+]
 
-    Collapsing five days in October into "October" would refuse a voucher nobody
-    has been given.
+
+@pytest.mark.parametrize(("first", "last"), _RANGES)
+def test_the_same_days_in_either_form_are_one_entitlement(first: date, last: date) -> None:
+    """Whole month, part of a month, five days: the identity is the days.
+
+    The duration heuristic this replaced got two of these three wrong. 1–28
+    October lasted 28 days and started on the first, so it was taken for the whole
+    month and collapsed onto it; 5–9 October was not a month at all, so it kept
+    its raw instants — and the old form's and the new form's instants for those
+    five days are different values, which is a second voucher for the same week.
     """
-    bounds = period_bounds_from_dates(date(2026, 10, 5), date(2026, 10, 9))
-
-    assert campaign_month(*bounds) is None
-    assert canonical_campaign_period(*bounds) == bounds
-
-
-@pytest.mark.parametrize(
-    ("first", "last"),
-    [
-        (date(2026, 2, 1), date(2026, 2, 28)),
-        (date(2026, 3, 1), date(2026, 3, 31)),
-        (date(2026, 10, 1), date(2026, 10, 31)),
-        (date(2026, 12, 1), date(2026, 12, 31)),
-    ],
-)
-def test_every_month_shape_is_recognised_as_its_month(first: date, last: date) -> None:
-    """February's 28 days and a 31-day month plus an hour of DST, both included."""
-    assert campaign_month(*period_bounds_from_dates(first, last)) == (first.year, first.month)
+    assert canonical_campaign_period(*period_bounds_from_dates(first, last)) == canonical_campaign_period(
+        *legacy(first, last)
+    )
 
 
-def test_a_two_month_range_is_not_a_month() -> None:
+@pytest.mark.parametrize(("first", "last"), _RANGES)
+def test_the_canonical_pair_is_what_the_old_form_already_stored(first: date, last: date) -> None:
+    """The label has to equal the stored value, or it protects nothing."""
+    expected = legacy(first, last)
+    assert canonical_campaign_period(*expected) == expected
+    assert canonical_campaign_period(*period_bounds_from_dates(first, last)) == expected
+
+
+def test_a_shorter_october_is_not_the_whole_october() -> None:
+    """Different ranges keep different identities. The heuristic merged these two.
+
+    An operator who ran 1–28 October could not then run the full month: everybody
+    in both would be refused a voucher they had never been given.
+    """
+    short = canonical_campaign_period(*period_bounds_from_dates(date(2026, 10, 1), date(2026, 10, 28)))
+    whole = canonical_campaign_period(*period_bounds_from_dates(date(2026, 10, 1), date(2026, 10, 31)))
+    five = canonical_campaign_period(*period_bounds_from_dates(date(2026, 10, 5), date(2026, 10, 9)))
+
+    assert short != whole
+    assert five not in (short, whole)
+
+
+@pytest.mark.parametrize(("first", "last"), _RANGES)
+def test_both_shapes_name_the_same_two_days(first: date, last: date) -> None:
+    assert recognised_period_days(*period_bounds_from_dates(first, last)) == (first, last)
+    assert recognised_period_days(*legacy(first, last)) == (first, last)
+
+
+def test_a_shape_neither_form_produced_has_no_day_identity() -> None:
+    """Unrecognised is not a guess. It keeps its own instants, as before.
+
+    A half-open UTC pair — ``01T00:00:00Z``…``01T00:00:00Z`` of the next month —
+    is neither what the old form sent nor what the branch calendar produces, and
+    inferring days from it would merge it with periods it is not.
+    """
+    odd = (
+        datetime(2026, 10, 1, 0, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 11, 1, 0, 0, 0, tzinfo=timezone.utc),
+    )
+    assert recognised_period_days(*odd) is None
+    assert canonical_campaign_period(*odd) == odd
+
+
+def test_a_two_month_range_is_still_its_own_two_days() -> None:
+    """Nothing here is about months. Two months of days are two days."""
     bounds = period_bounds_from_dates(date(2026, 10, 1), date(2026, 11, 30))
-    assert campaign_month(*bounds) is None
+    assert recognised_period_days(*bounds) == (date(2026, 10, 1), date(2026, 11, 30))
+    assert canonical_campaign_period(*bounds) == legacy(date(2026, 10, 1), date(2026, 11, 30))
 
 
 # ===========================================================================
@@ -208,13 +264,34 @@ def test_a_naive_stored_period_is_read_as_utc_not_as_local() -> None:
     assert canonical_campaign_period(*naive) == LEGACY_OCTOBER
 
 
-def test_a_backwards_period_is_not_a_month() -> None:
+def test_a_backwards_period_has_no_day_identity() -> None:
     start, end = period_bounds_from_dates(date(2026, 10, 1), date(2026, 10, 31))
-    assert campaign_month(end, start) is None
+    assert recognised_period_days(end, start) is None
     assert canonical_campaign_period(end, start) == (end, start)
 
 
-def test_the_month_span_window_excludes_a_fortnight() -> None:
+def test_a_fortnight_keeps_its_own_fortnight() -> None:
     bounds = period_bounds_from_dates(date(2026, 10, 1), date(2026, 10, 14))
     assert (bounds[1] - bounds[0]) == timedelta(days=14)
-    assert campaign_month(*bounds) is None
+    assert recognised_period_days(*bounds) == (date(2026, 10, 1), date(2026, 10, 14))
+    assert canonical_campaign_period(*bounds) != canonical_campaign_period(
+        *period_bounds_from_dates(date(2026, 10, 1), date(2026, 10, 31))
+    )
+
+
+# ===========================================================================
+# The label every EasyWeek screen prints
+# ===========================================================================
+
+
+@pytest.mark.parametrize(("first", "last"), _RANGES)
+def test_the_label_is_the_days_the_operator_picked(first: date, last: date) -> None:
+    """Both representations print the same two days, and neither prints 30 September.
+
+    Every voucher screen used to slice ten characters off the stored instant. For
+    a correctly bounded Karlsruhe October that is ``2026-09-30``: the period was
+    right and the label named the wrong month.
+    """
+    expected = f"{first.isoformat()}..{last.isoformat()}"
+    assert campaign_period_label(*period_bounds_from_dates(first, last)) == expected
+    assert campaign_period_label(*legacy(first, last)) == expected

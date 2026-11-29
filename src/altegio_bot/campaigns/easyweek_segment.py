@@ -106,6 +106,14 @@ class EasyWeekSourceProof:
     booking_uuid: uuid.UUID
     visits_total: int
     visits_total_updated_at: datetime
+    # The contact THIS booking's own delivery captured, verified against the
+    # branch, the booking UUID, the numeric booking id and the numeric customer
+    # id by :func:`captured_contact_phone` — never a number read back from the
+    # booking's current owner. §44.2's second identity route needs it, and §47.1
+    # uses it only to ask whether the customer EasyWeek now names is this person.
+    #
+    # Carried in memory to the live phase and no further: nothing stores it.
+    captured_contact: str | None = None
 
 
 @dataclass
@@ -143,6 +151,9 @@ class _Evidence:
     client: Client
     candidate: ClientCandidate
     locally_eligible: bool
+    # See :attr:`EasyWeekSourceProof.captured_contact`. Read here, where the
+    # delivery is already open, rather than looked up again later.
+    captured_contact: str | None = None
 
 
 @dataclass(frozen=True)
@@ -659,6 +670,21 @@ async def build_easyweek_segment(
                     client=client,
                     candidate=candidate,
                     locally_eligible=local.eligible,
+                    # One rule for "which number did this booking capture",
+                    # shared with the zero-counter path: the branch, the booking
+                    # UUID, the numeric booking id and the numeric customer id
+                    # must all line up with this delivery, or there is no usable
+                    # contact here. `None` is never "no contact exists".
+                    captured_contact=captured_contact_phone(
+                        event_hint=event.event_hint,
+                        payload=payload,
+                        body_truncated=bool(event.body_truncated),
+                        location_registry=locations.locations,
+                        company_id=company_id,
+                        booking_uuid=visit.booking_uuid,
+                        booking_id=visit.booking_id,
+                        customer_id=visit.customer_id,
+                    ),
                 )
             )
 
@@ -693,6 +719,7 @@ async def build_easyweek_segment(
                 booking_uuid=chosen.visit.booking_uuid,
                 visits_total=chosen.visit.visits_total,
                 visits_total_updated_at=stamp,
+                captured_contact=chosen.captured_contact,
             )
             result.coverage["eligible_unique_clients"] += 1
             result.candidates.append(EasyWeekCandidate(candidate=chosen.candidate, proof=proof))
