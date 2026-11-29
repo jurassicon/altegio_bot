@@ -21,6 +21,14 @@ class ClientSnapshot:
     phone_e164: str | None
     wa_opted_out: bool
     provider: str = PROVIDER_ALTEGIO
+    # The EasyWeek card's own proven identity, where the UUID bridge has reached
+    # it. Carried on the snapshot because §47.1's live read has to hold the
+    # provider's answer about who owns the source booking NOW against the client
+    # the row is being published for — and a booking can be moved to another
+    # customer after the delivery that proved this candidate was stored. ``None``
+    # for every Altegio row and for an older EasyWeek card, which is identified
+    # by ``altegio_client_id`` (the external customer id) instead.
+    easyweek_customer_uuid: uuid.UUID | None = None
 
 
 @dataclass

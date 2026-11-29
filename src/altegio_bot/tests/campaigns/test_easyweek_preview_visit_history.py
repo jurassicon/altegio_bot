@@ -55,12 +55,13 @@ from altegio_bot.campaigns.easyweek_preview_history import (
     HISTORY_CHECK_DEADLINE,
     PREVIEW_HISTORY_META_KEY,
     PreviewCandidate,
+    PreviewHistoryOutcome,
     check_budget_seconds,
     history_check_view,
     verify_preview_candidates,
 )
 from altegio_bot.campaigns.easyweek_zero_visit import ZERO_VISITS_REPORTED
-from altegio_bot.campaigns.runner import RunParams
+from altegio_bot.campaigns.runner import PUBLICATION_ROLLED_BACK, RunParams
 from altegio_bot.easyweek_client import (
     EasyWeekConfigError,
     EasyWeekNotFoundError,
@@ -77,6 +78,7 @@ from altegio_bot.tests.easyweek_preview_history_fixtures import (
     SyntheticEasyWeek,
     customer_uuid_for,
     patch_preview_reader,
+    patch_preview_sessions,
     refuse_preview_reader,
 )
 from altegio_bot.tests.easyweek_zero_visit_fixtures import (
@@ -144,6 +146,7 @@ async def _preview(
     """Create a preview through the ordinary runner entry point."""
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    patch_preview_sessions(monkeypatch, session_maker)
     if refuse is not None:
         refuse_preview_reader(monkeypatch, refuse)
     else:
@@ -833,8 +836,12 @@ async def test_a_failed_save_publishes_no_rows_and_no_counters(session_maker, mo
     async with session_maker() as session:
         runs = list((await session.execute(select(CampaignRun))).scalars().all())
         assert len(runs) == 1
-        # The run is left as it was — not completed — and nothing was published.
-        assert runs[0].status == "running"
+        # Nothing was published, and the run does not stay `running` for ever:
+        # the rollback is confirmed, so the status is settled to `failed` with
+        # the reason that says what happened.
+        assert runs[0].status == "failed"
+        assert (runs[0].meta or {}).get("last_error") == PUBLICATION_ROLLED_BACK
+        assert runs[0].completed_at is not None
         assert runs[0].candidates_count == 0
         assert await session.scalar(select(func.count()).select_from(CampaignRecipient)) == 0
         assert await session.scalar(select(func.count()).select_from(MessageJob)) == 0
@@ -905,7 +912,13 @@ async def test_a_return_after_the_preview_leaves_the_snapshot_alone(
 
     # A fresh check of the same candidate, as a later stage would run it.
     fresh = await verify_preview_candidates(
-        [PreviewCandidate(client_id=person.client_id or 0, booking_uuid=person.booking_uuid)],
+        [
+            PreviewCandidate(
+                client_id=person.client_id or 0,
+                booking_uuid=person.booking_uuid,
+                numeric_customer_id=person.customer_id,
+            )
+        ],
         location=registry().locations[COMPANY_ID],
         period_start=PERIOD_START,
         period_end=PERIOD_END,
@@ -971,7 +984,12 @@ async def test_the_zero_counter_diagnostic_keeps_its_own_row_and_reason(
     async with session_maker() as session:
         reloaded = await session.get(CampaignRun, run.id)
         assert reloaded is not None
-        assert (reloaded.meta or {}).get("live_history_check") is None
+        # The phase ran and had nobody to verify, which is recorded as exactly
+        # that. An ABSENT key means "created before §47"; this one says zero
+        # candidates, and the two must not look alike on a screen.
+        recorded = (reloaded.meta or {}).get("live_history_check")
+        assert isinstance(recorded, dict)
+        assert recorded["coverage"] == {"history_candidates": 0}
 
 
 async def test_a_locally_excluded_row_keeps_its_local_reason(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1101,8 +1119,14 @@ async def test_without_the_live_check_the_defective_row_is_published_again(
     )
     real = runner._verify_easyweek_candidates
 
-    async def unchecked(candidates, **_kwargs):
-        return None
+    async def unchecked(candidates, **kwargs):
+        # The phase as it was BEFORE §47.1: the audience is published on the
+        # local evidence alone. It answers with an EMPTY outcome rather than
+        # nothing, because the caller's contract is that the phase always
+        # answers; what this mutation removes is the verification, not the
+        # record that a phase ran.
+        moment = kwargs["cutoff"]
+        return PreviewHistoryOutcome(cutoff=moment, started_at=moment, finished_at=moment)
 
     monkeypatch.setattr(runner, "_verify_easyweek_candidates", unchecked)
     defective = await _preview(session_maker, monkeypatch, api)

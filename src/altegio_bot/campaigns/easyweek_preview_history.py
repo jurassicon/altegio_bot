@@ -59,8 +59,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import AsyncIterator, Awaitable, Callable, Final, Sequence
 
+from altegio_bot.campaigns.easyweek_candidate_owner import owner_refusal
 from altegio_bot.campaigns.easyweek_customer_history import (
     API_CONFIGURATION_UNAVAILABLE,
+    API_QUOTA_EXHAUSTED,
+    CANDIDATE_IDENTITY_AMBIGUOUS,
+    SOURCE_BOOKING_OWNER_CHANGED,
     CustomerHistoryReader,
     FirstVisitHistoryFacts,
     FutureBookingState,
@@ -68,8 +72,16 @@ from altegio_bot.campaigns.easyweek_customer_history import (
     classify_read_failure,
     prove_first_visit_composition,
 )
+from altegio_bot.campaigns.easyweek_read_quota import (
+    QuotaExhausted,
+    QuotaLimitedReader,
+    ReadQuota,
+    workspace_read_quota,
+)
+from altegio_bot.db import SessionLocal
 from altegio_bot.easyweek_client import EasyWeekClient, EasyWeekConfigError, EasyWeekError
 from altegio_bot.easyweek_locations import EasyWeekLocation
+from altegio_bot.easyweek_log_redaction import redact_easyweek_url_logging
 from altegio_bot.utils import utcnow
 
 # The durable, PII-free record of this phase's answer for one row. Stored on the
@@ -130,13 +142,25 @@ class PreviewCandidate:
     """One preliminary automatic candidate, by the identity its proof names.
 
     ``client_id`` is the key the segmenter already made unique per preview, and
-    ``booking_uuid`` is the source booking that row was proven from. Nothing
-    else is carried: no phone, no name and no customer UUID — the customer is
-    resolved from the booking itself, by the provider, during the check.
+    ``booking_uuid`` is the source booking that row was proven from.
+
+    The two identity fields are the local card's own binding, carried so the
+    provider's answer can be held against it. A booking is mutable: EasyWeek can
+    move it to a different customer after the delivery that proved this
+    candidate was stored, and without this the check would read the NEW owner's
+    card and history and publish THIS client's row on them. ``stored_customer_uuid``
+    is the card's proven UUID where it has one; ``numeric_customer_id`` is the
+    external customer id every EasyWeek card carries, which is what an older
+    card not yet reached by the UUID bridge is identified by.
+
+    No phone and no name: neither identifies anybody here, and matching on
+    either is the guess §44.2 forbids.
     """
 
     client_id: int
     booking_uuid: uuid.UUID
+    stored_customer_uuid: uuid.UUID | None = None
+    numeric_customer_id: int | None = None
 
 
 @dataclass
@@ -167,7 +191,16 @@ class PreviewHistoryOutcome:
 
 @asynccontextmanager
 async def default_reader() -> AsyncIterator[CustomerHistoryReader]:
-    """The production reader: one client for the whole phase, closed after it."""
+    """The production reader: one client for the whole phase, closed after it.
+
+    The log redaction is installed BEFORE the client is constructed, not merely
+    before the first request: ``httpx`` logs the full URL at INFO, the web
+    application runs at INFO, and every URL this phase builds names a human —
+    ``/bookings/{uuid}``, ``/customers/{uuid}``, ``?customer_uuid=...``. A
+    container log is not somewhere an identifier can be taken back out of, and a
+    client can log while it connects.
+    """
+    redact_easyweek_url_logging()
     async with EasyWeekClient() as client:
         yield client
 
@@ -177,6 +210,28 @@ async def default_reader() -> AsyncIterator[CustomerHistoryReader]:
 # test passes its own synthetic reader, which is the only way the control case
 # can be reproduced without touching a real workspace.
 ReaderFactory = Callable[[], AbstractAsyncContextManager[CustomerHistoryReader]]
+
+# Given a candidate and the customer the provider says its booking belongs to
+# NOW, is that the candidate's own client? ``None`` for yes, a stable reason code
+# for no or for "cannot be told".
+OwnerResolver = Callable[[PreviewCandidate, uuid.UUID], Awaitable[str | None]]
+
+
+async def default_owner_resolver(candidate: PreviewCandidate, observed: uuid.UUID) -> str | None:
+    """The production resolver: §44.2's identity rule, read in its own session.
+
+    A SHORT read-only session per question, opened after the booking has been
+    read and closed before the next request goes out. This phase must never hold
+    a transaction across HTTP, and it does not: there is no transaction here,
+    only two indexed lookups.
+    """
+    async with SessionLocal() as session:
+        return await owner_refusal(
+            session,
+            stored_customer_uuid=candidate.stored_customer_uuid,
+            numeric_customer_id=candidate.numeric_customer_id,
+            observed_customer_uuid=observed,
+        )
 
 
 def _unavailable(exc: BaseException) -> FirstVisitHistoryFacts:
@@ -200,14 +255,28 @@ def _not_attempted(reason: str, *, checked_at: datetime) -> FirstVisitHistoryFac
     )
 
 
+# The two reasons that mean no request was ever made for this row. They are not
+# findings about anybody, and counting them among the rows that were checked is
+# how a total comes to claim more verification than actually happened.
+_NOT_ATTEMPTED_REASONS: Final = frozenset({HISTORY_CHECK_NOT_ATTEMPTED, HISTORY_CHECK_DEADLINE})
+
+
 def _count(outcome: PreviewHistoryOutcome, facts: FirstVisitHistoryFacts) -> None:
-    outcome.coverage["history_checked_candidates"] += 1
+    outcome.coverage["history_candidates"] += 1
+    attempted = facts.reason not in _NOT_ATTEMPTED_REASONS
+    if attempted:
+        # "Checked" means a request went out and an answer came back for THIS
+        # row. A row the phase never reached is counted below instead, so
+        # `history_checked_candidates` can be read as what it says.
+        outcome.coverage["history_checked_candidates"] += 1
+    else:
+        outcome.coverage["history_not_attempted"] += 1
     if facts.ready:
         outcome.coverage["history_verified_first_visit"] += 1
         return
     if facts.proven_business_exclusion:
         outcome.coverage["history_proven_exclusions"] += 1
-    else:
+    elif attempted:
         # A refusal nobody can act on as a fact about the customer. Counted apart
         # so the totals never present "we could not check" as "we checked".
         outcome.coverage["history_unverified_candidates"] += 1
@@ -223,6 +292,8 @@ async def verify_preview_candidates(
     period_end: datetime,
     cutoff: datetime,
     reader_factory: ReaderFactory | None = None,
+    owner_resolver: OwnerResolver | None = None,
+    quota: ReadQuota | None = None,
     pause: Callable[[float], Awaitable[None]] | None = None,
     budget_seconds: float | None = None,
 ) -> PreviewHistoryOutcome:
@@ -246,6 +317,12 @@ async def verify_preview_candidates(
 
     budget = check_budget_seconds(len(ordered)) if budget_seconds is None else budget_seconds
     factory = reader_factory or default_reader
+    resolver = owner_resolver or default_owner_resolver
+    permits = quota if quota is not None else workspace_read_quota()
+    # The instant past which neither a quota wait nor a read is worth starting.
+    # Read off the quota's own clock, so the two agree about what "too late"
+    # means — and so a test that controls the window also controls the deadline.
+    quota_deadline = permits.now() + budget
     sleeper = pause or asyncio.sleep
     local = asyncio.Semaphore(MAX_CONCURRENT_CANDIDATE_READS)
     timed_out = False
@@ -253,6 +330,9 @@ async def verify_preview_candidates(
     facts: dict[int, FirstVisitHistoryFacts] = {}
 
     async def one(reader: CustomerHistoryReader, candidate: PreviewCandidate) -> None:
+        async def owner_check(observed: uuid.UUID) -> str | None:
+            return await resolver(candidate, observed)
+
         # Both gates, the shared one outermost: a preview waiting for workspace
         # budget must not also be holding one of its own two slots.
         async with shared, local:
@@ -266,11 +346,18 @@ async def verify_preview_candidates(
                         period_end=period_end,
                         cutoff=cutoff,
                         checked_at=utcnow(),
+                        owner_check=owner_check,
                         pause=sleeper,
                         pause_sec=READ_PAUSE_SECONDS,
                     )
             except TimeoutError:
                 result = _not_attempted(HISTORY_CHECK_DEADLINE, checked_at=utcnow())
+            except QuotaExhausted:
+                # Reached only when the permit could not be taken outside a read
+                # — the reads themselves answer this with the same code through
+                # `classify_read_failure`. Uncertainty either way: the row is not
+                # published and nothing is claimed about the customer.
+                result = _not_attempted(API_QUOTA_EXHAUSTED, checked_at=utcnow())
             except EasyWeekError as exc:
                 reason, disposition = classify_read_failure(exc, stage="source")
                 result = FirstVisitHistoryFacts(disposition=disposition, reason=reason, checked_at=utcnow())
@@ -279,7 +366,11 @@ async def verify_preview_candidates(
         facts[candidate.client_id] = result
 
     try:
-        async with factory() as reader:
+        async with factory() as opened:
+            # Every GET of this phase takes a permit, the client's own retries
+            # included. The wrapper is where that happens, so no caller of the
+            # reader has to remember to ask.
+            reader = QuotaLimitedReader(opened, quota=permits, deadline=quota_deadline)
             tasks = [asyncio.create_task(one(reader, candidate)) for candidate in ordered]
             try:
                 async with asyncio.timeout(budget):
@@ -324,9 +415,11 @@ __all__ = [
     "MAX_CONCURRENT_CANDIDATE_READS",
     "PREVIEW_HISTORY_META_KEY",
     "WORKSPACE_CONCURRENT_READS",
+    "OwnerResolver",
     "PreviewCandidate",
     "PreviewHistoryOutcome",
     "check_budget_seconds",
+    "default_owner_resolver",
     "default_reader",
     "history_check_view",
     "verify_preview_candidates",
@@ -382,6 +475,9 @@ _REASON_TEXT: Final = {
     "easyweek_campaign_api_retryable_uncertainty": "EasyWeek временно не ответил",
     "easyweek_campaign_api_configuration_unavailable": "Доступ к EasyWeek не настроен",
     "easyweek_campaign_registry_unavailable": "Филиал отсутствует в серверном реестре",
+    SOURCE_BOOKING_OWNER_CHANGED: "Бронирование принадлежит другому клиенту",
+    CANDIDATE_IDENTITY_AMBIGUOUS: "Идентичность клиента неоднозначна",
+    API_QUOTA_EXHAUSTED: "Исчерпан лимит запросов к EasyWeek",
     HISTORY_CHECK_DEADLINE: "Проверка не успела в отведённое время",
     HISTORY_CHECK_NOT_ATTEMPTED: "Проверка не выполнялась",
 }
@@ -453,6 +549,12 @@ def history_check_view(meta: object) -> dict[str, object] | None:
                 f"В периоде кампании — 1 визит, после окончания периода клиент вернулся ещё раз "
                 f"({after} {_plural_visits(after)})."
             )
+        elif inside == 1:
+            # One visit in the month and no return. Said out loud even though it
+            # is the good half of the answer: this row is refused for some OTHER
+            # reason — an active future booking, say — and an operator reading
+            # only that reason would not know whether the month itself was fine.
+            parts.append("В периоде кампании — 1 завершённый визит.")
         elif inside == 0 and total:
             parts.append(f"В периоде кампании завершённых визитов нет, всего в истории — {total}.")
         elif total == 0:

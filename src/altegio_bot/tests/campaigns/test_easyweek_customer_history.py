@@ -48,6 +48,9 @@ BOOKING_UUID = uuid.UUID("11111111-2222-4333-8444-555555555555")
 CUSTOMER_UUID = uuid.UUID("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
 OTHER_UUID = uuid.UUID("99999999-8888-4777-8666-555555555555")
 NOW = datetime(2026, 9, 8, tzinfo=timezone.utc)
+# The campaign wave the fixtures' source visit (1 August) belongs to.
+PERIOD_START = datetime(2026, 8, 1, tzinfo=timezone.utc)
+PERIOD_END = datetime(2026, 9, 1, tzinfo=timezone.utc)
 LOCATION = EasyWeekLocation(
     name="test",
     location_id=1,
@@ -117,6 +120,12 @@ class _Reader:
 
 
 async def _prove(reader: _Reader, **kwargs: Any):
+    # §47 item 2: the guard applies the campaign period, because it now applies
+    # the SAME rule preview creation does. The fixtures' source visit is on
+    # 1 August, so the wave under test is August and `NOW` is the September
+    # moment a re-check would happen at.
+    kwargs.setdefault("period_start", PERIOD_START)
+    kwargs.setdefault("period_end", PERIOD_END)
     return await prove_customer_booking_history(
         reader,
         expected_booking_uuid=BOOKING_UUID,

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 
 import pytest
 import pytest_asyncio
@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+import altegio_bot.campaigns.easyweek_read_quota as read_quota
 import altegio_bot.db as app_db
 from altegio_bot.models.models import Base, Client
 from altegio_bot.settings import Settings
@@ -46,6 +47,32 @@ async def _dispose_global_engine_pool() -> AsyncGenerator[None, None]:
         yield
     finally:
         await app_db.engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _own_easyweek_read_quota() -> Iterator[None]:
+    """Give every test its own EasyWeek read quota, with room to breathe.
+
+    The real limiter is a sliding window over wall-clock time: 50 permits a
+    minute, shared by the whole process. That is right in production and
+    unusable as a background condition for a test suite — the first fifty reads
+    anywhere would make the fifty-first wait a real minute, and every EasyWeek
+    test would become order-dependent on how many reads ran before it.
+
+    So the process quota is replaced per test by one with a limit no test can
+    reach, and dropped again afterwards. Nothing is bypassed: the permit path,
+    the wrapper and the retry barrier all still run on every read. The window's
+    own arithmetic — the refusal when the next permit is beyond the deadline,
+    the retries counting as requests — is proven in
+    ``test_easyweek_read_quota.py`` against a clock it controls, which is the
+    only way to test a minute without waiting one.
+    """
+    read_quota.reset_workspace_read_quota()
+    read_quota._process_quota = read_quota.ReadQuota(limit=1_000_000)
+    try:
+        yield
+    finally:
+        read_quota.reset_workspace_read_quota()
 
 
 @pytest.fixture(scope="session", autouse=True)

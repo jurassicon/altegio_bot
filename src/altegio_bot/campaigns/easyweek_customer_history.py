@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable, Final, Iterable, Protocol
 
+from altegio_bot.campaigns.easyweek_read_quota import QuotaExhausted
 from altegio_bot.easyweek_client import (
     CUSTOMER_BOOKINGS_PER_PAGE,
     EasyWeekAuthError,
@@ -22,6 +23,15 @@ MAX_CUSTOMER_HISTORY_PAGES: Final = 50
 SOURCE_BOOKING_MALFORMED: Final = "easyweek_campaign_source_booking_malformed"
 SOURCE_BOOKING_NOT_COMPLETED: Final = "easyweek_campaign_source_booking_not_completed"
 SOURCE_CUSTOMER_UUID_UNPROVEN: Final = "easyweek_campaign_source_customer_uuid_unproven"
+# The booking is real, readable and in the right branch, but the customer it
+# names now is not the customer whose row is about to be published. A booking
+# is mutable: EasyWeek can move it to another card, and the local proof that
+# selected this candidate was written when it still pointed at this person.
+SOURCE_BOOKING_OWNER_CHANGED: Final = "easyweek_campaign_source_booking_owner_changed"
+# Nothing proves the two are the same person, and nothing proves they are not.
+# Not an accusation and not a clearance: an identity that cannot be decided
+# gives no right to read a history or to publish a row.
+CANDIDATE_IDENTITY_AMBIGUOUS: Final = "easyweek_campaign_candidate_identity_ambiguous"
 BOOKING_UUID_MISMATCH: Final = "easyweek_campaign_booking_uuid_mismatch"
 BOOKING_LOCATION_MISMATCH: Final = "easyweek_campaign_booking_location_mismatch"
 BOOKING_CANCELED: Final = "easyweek_campaign_booking_canceled"
@@ -44,6 +54,11 @@ HISTORY_SOURCE_VISIT_OUTSIDE_PERIOD: Final = "easyweek_campaign_source_visit_out
 HISTORY_ACTIVE_FUTURE_BOOKING: Final = "easyweek_campaign_active_future_booking"
 API_CONFIGURATION_UNAVAILABLE: Final = "easyweek_campaign_api_configuration_unavailable"
 API_RETRYABLE_UNCERTAINTY: Final = "easyweek_campaign_api_retryable_uncertainty"
+# The workspace's own read allowance is spent and the next permit is further
+# away than this read may wait. Its own code rather than the generic retryable
+# one, because the two lead an operator to different actions: this one says the
+# key is saturated and the answer is a minute away, not that EasyWeek faltered.
+API_QUOTA_EXHAUSTED: Final = "easyweek_campaign_api_quota_exhausted"
 
 
 class LiveProofDisposition(str, Enum):
@@ -70,6 +85,20 @@ class FutureBookingState(str, Enum):
     PRESENT = "present"
     ABSENT = "absent"
     UNCHECKED = "unchecked"
+
+
+# Does the customer this booking names NOW belong to the candidate whose row is
+# about to be published? Returns ``None`` when the two are the same person, and a
+# stable reason code when they are not or when it cannot be told.
+#
+# A callable rather than a rule written here on purpose. The answer needs the
+# local database — the card's stored customer UUID, and for an older card the
+# workspace-wide numeric correspondence — and this module is strictly HTTP: it
+# opens no session and takes no lock. So the caller, which has a session and is
+# not holding a transaction across these reads, supplies the judgement, and the
+# identity rule stays the one the webhook bridge already proved rather than a
+# second implementation of it.
+OwnerCheck = Callable[[uuid.UUID], Awaitable[str | None]]
 
 
 class CustomerHistoryReader(Protocol):
@@ -100,6 +129,12 @@ class CustomerLiveProof:
     reason: str | None = None
     disposition: LiveProofDisposition = LiveProofDisposition.PERMANENT_REFUSAL
     pages_read: int = 0
+    # The same PII-free findings §47.1 publishes on a preview row — the counters
+    # per period segment, the source visit's place in it, the future-booking
+    # state and the moment of the read — carried through the verdict so the
+    # "check the composition" screen can say WHY a row did not pass instead of
+    # printing a code. ``None`` only where no classification was produced.
+    history_facts: dict[str, Any] | None = None
 
     @property
     def no_active_future_booking(self) -> bool:
@@ -163,6 +198,18 @@ def _refusal(
 
 
 def _api_refusal(exc: Exception, *, stage: str, pages_read: int = 0) -> CustomerLiveProof:
+    if isinstance(exc, QuotaExhausted):
+        # Recognised here, for every stage at once: running out of permits is a
+        # temporary inability to read, and must not be reported as a malformed
+        # response — which is what the generic fall-through below would have
+        # called it — nor as a fact about the customer.
+        return _refusal(
+            API_QUOTA_EXHAUSTED,
+            disposition=LiveProofDisposition.RETRYABLE_UNCERTAINTY,
+            source_booking_current=stage in ("customer", "history"),
+            customer_identity_current=stage == "history",
+            pages_read=pages_read,
+        )
     if isinstance(exc, EasyWeekRetryableError):
         return _refusal(
             API_RETRYABLE_UNCERTAINTY,
@@ -566,112 +613,63 @@ async def prove_customer_booking_history(
     *,
     expected_booking_uuid: uuid.UUID,
     location: EasyWeekLocation,
+    period_start: datetime,
+    period_end: datetime,
     now: datetime,
+    owner_check: OwnerCheck | None = None,
     pause: Callable[[float], Awaitable[None]] | None = None,
     pause_sec: float = 0.0,
 ) -> CustomerLiveProof:
-    """Read and strictly reconcile one EasyWeek customer card and all bookings."""
+    """Re-prove one automatic recipient's composition live, as a send verdict.
 
-    async def paced() -> None:
-        if pause is not None:
-            await pause(pause_sec)
+    ONE rule, not two. This used to carry its own copy of the history
+    arithmetic: it counted completed visits over the whole history, never asked
+    whether the single visit was the SOURCE visit, and never asked whether that
+    visit fell inside the campaign's calendar period. A preview could therefore
+    refuse a row that this function would then pass, and the operator had no way
+    to tell which of the two answers was the real one.
 
-    try:
-        direct_payload = await reader.get_booking(str(expected_booking_uuid))
-    except Exception as exc:  # noqa: BLE001 - only typed classes are inspected
-        return _api_refusal(exc, stage="source")
-    source, reason, disposition = _source_booking(
-        direct_payload,
+    So the rule now lives in exactly one place —
+    :func:`prove_first_visit_composition` — and this is its projection onto the
+    verdict shape §33/§44.4 consume. The counting, the cutoff, the period
+    boundaries, the identity chain and the order the refusals are reported in
+    are therefore identical at creation and at re-check by construction, and a
+    change to either can no longer change only one of them.
+
+    ``now`` is this re-check's own moment: §44.4 asks what is true NOW, not what
+    was true when the preview was created, so it is both the cutoff the rule is
+    applied against and the moment the read is recorded at.
+    """
+    facts = await prove_first_visit_composition(
+        reader,
         expected_booking_uuid=expected_booking_uuid,
         location=location,
+        period_start=period_start,
+        period_end=period_end,
+        cutoff=now,
+        checked_at=now,
+        owner_check=owner_check,
+        pause=pause,
+        pause_sec=pause_sec,
     )
-    if source is None:
-        return _refusal(reason or SOURCE_BOOKING_MALFORMED, disposition=disposition)
-
-    await paced()
-    try:
-        customer_payload = await reader.get_customer(str(source.customer_uuid))
-    except Exception as exc:  # noqa: BLE001
-        result = _api_refusal(exc, stage="customer")
-        return CustomerLiveProof(**{**result.__dict__, "source_booking_current": True})
-    observed_customer_uuid = _customer_uuid(customer_payload)
-    if observed_customer_uuid is None:
-        return _refusal(CUSTOMER_RESPONSE_MALFORMED, source_booking_current=True)
-    if observed_customer_uuid != source.customer_uuid:
-        return _refusal(CUSTOMER_UUID_MISMATCH, source_booking_current=True)
-
-    rows_or_none, collect_reason, collect_disposition, pages_read = await _collect_customer_history(
-        reader, customer_uuid=source.customer_uuid, paced=paced
-    )
-    if rows_or_none is None:
-        return _refusal(
-            collect_reason or HISTORY_PAGINATION_INCOMPLETE,
-            disposition=collect_disposition,
-            source_booking_current=True,
-            customer_identity_current=True,
-            pages_read=pages_read,
-        )
-    rows = rows_or_none
-    # Computed HERE, from the complete history, before any business rule gets to
-    # refuse. Every refusal below therefore carries the real finding instead of a
-    # default: a customer with two completed visits and nothing booked ahead is
-    # reported as ABSENT, which is what §47 asks for and what the old early
-    # return could not say.
-    future_booking = _future_booking_state(rows.values(), cutoff=now)
-    history_source = rows.get(source.booking_uuid)
-    if history_source is None:
-        return _refusal(
-            HISTORY_SOURCE_BOOKING_ABSENT,
-            source_booking_current=True,
-            customer_identity_current=True,
-            history_complete=True,
-            future_booking=future_booking,
-            pages_read=pages_read,
-        )
-    if (history_source.is_canceled, history_source.is_completed) != (source.is_canceled, source.is_completed):
-        return _refusal(
-            HISTORY_SOURCE_BOOKING_STATE_MISMATCH,
-            source_booking_current=True,
-            customer_identity_current=True,
-            history_complete=True,
-            future_booking=future_booking,
-            pages_read=pages_read,
-        )
-    completed_count = sum(row.is_completed and not row.is_canceled for row in rows.values())
-    first_visit_current = completed_count == 1
-    if not first_visit_current:
-        return _refusal(
-            HISTORY_COMPLETED_VISITS_NOT_ONE,
-            disposition=LiveProofDisposition.BUSINESS_EXCLUSION,
-            source_booking_current=True,
-            customer_identity_current=True,
-            history_complete=True,
-            completed_visit_count=completed_count,
-            future_booking=future_booking,
-            pages_read=pages_read,
-        )
-    if future_booking is FutureBookingState.PRESENT:
-        return _refusal(
-            HISTORY_ACTIVE_FUTURE_BOOKING,
-            disposition=LiveProofDisposition.BUSINESS_EXCLUSION,
-            source_booking_current=True,
-            customer_identity_current=True,
-            history_complete=True,
-            completed_visit_count=completed_count,
-            first_visit_current=True,
-            future_booking=future_booking,
-            pages_read=pages_read,
-        )
     return CustomerLiveProof(
-        source_booking_current=True,
-        customer_identity_current=True,
-        history_complete=True,
-        completed_visit_count=completed_count,
-        first_visit_current=True,
-        future_booking=future_booking,
-        live_guard_ready=True,
-        disposition=LiveProofDisposition.READY,
-        pages_read=pages_read,
+        source_booking_current=facts.source_booking_current,
+        customer_identity_current=facts.customer_identity_current,
+        history_complete=facts.history_complete,
+        completed_visit_count=facts.completed_visits_total,
+        # The positive finding, stated only when the complete history actually
+        # supports it: exactly one completed visit as of the cutoff, and it is
+        # the source visit inside the campaign's period.
+        first_visit_current=(
+            facts.history_complete and facts.completed_visits_total == 1 and facts.source_visit_in_period is True
+        ),
+        future_booking=facts.future_booking,
+        live_guard_ready=facts.ready,
+        retryable_uncertainty=facts.retryable_uncertainty,
+        reason=facts.reason,
+        disposition=facts.disposition,
+        pages_read=facts.pages_read,
+        history_facts=facts.as_safe_dict(),
     )
 
 
@@ -794,6 +792,7 @@ async def prove_first_visit_composition(
     period_end: datetime,
     cutoff: datetime,
     checked_at: datetime,
+    owner_check: OwnerCheck | None = None,
     pause: Callable[[float], Awaitable[None]] | None = None,
     pause_sec: float = 0.0,
 ) -> FirstVisitHistoryFacts:
@@ -824,6 +823,21 @@ async def prove_first_visit_composition(
             reason=reason or SOURCE_BOOKING_MALFORMED,
             checked_at=checked_at,
         )
+
+    if owner_check is not None:
+        # BEFORE the card and the history are read, not after. The booking has
+        # just named its current owner; if that is somebody else, then reading
+        # their card and their whole booking list would be reading one person's
+        # history to decide another person's row — which is both the wrong
+        # answer and a request nobody is entitled to make.
+        owner_reason = await owner_check(source.customer_uuid)
+        if owner_reason is not None:
+            return FirstVisitHistoryFacts(
+                disposition=LiveProofDisposition.PERMANENT_REFUSAL,
+                reason=owner_reason,
+                source_booking_current=True,
+                checked_at=checked_at,
+            )
 
     async def paced() -> None:
         if pause is not None:
@@ -870,9 +884,23 @@ async def prove_first_visit_composition(
     rows = rows_or_none
     start = _as_utc(period_start)
     end = _as_utc(period_end)
-    completed = [row for row in rows.values() if row.is_completed and not row.is_canceled]
+    moment = _as_utc(cutoff)
+    # Completed AS OF THE CUTOFF, and that qualification is the point. A row
+    # whose visit has not started yet cannot be a visit that happened, whatever
+    # flag it carries: the provider may answer this request a minute, or an hour,
+    # after the cutoff was taken, and by then a booking for tomorrow may already
+    # read as completed. Counting it would make the snapshot depend on how long
+    # the read queued, and two rows of one preview would be judged against two
+    # different "nows". Such a row is not lost — it still starts after the
+    # cutoff, so it is an active future booking, and that is what it is reported
+    # as.
+    completed = [
+        row for row in rows.values() if row.is_completed and not row.is_canceled and _as_utc(row.start_time) <= moment
+    ]
     before = sum(1 for row in completed if _as_utc(row.start_time) < start)
     inside = sum(1 for row in completed if start <= _as_utc(row.start_time) < end)
+    # Returns after the campaign's month and up to the cutoff. Bounded above by
+    # the cutoff because `completed` already is.
     after = sum(1 for row in completed if _as_utc(row.start_time) >= end)
     future_booking = _future_booking_state(rows.values(), cutoff=cutoff)
     history_source = rows.get(source.booking_uuid)
@@ -880,6 +908,7 @@ async def prove_first_visit_composition(
         history_source is not None
         and history_source.is_completed
         and not history_source.is_canceled
+        and _as_utc(history_source.start_time) <= moment
         and start <= _as_utc(history_source.start_time) < end
     )
 

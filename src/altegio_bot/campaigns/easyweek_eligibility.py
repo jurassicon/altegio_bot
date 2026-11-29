@@ -5,11 +5,12 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Awaitable, Callable, Final, Protocol
+from typing import Any, Awaitable, Callable, Final, Protocol
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_candidate_owner import owner_refusal_for_client
 from altegio_bot.campaigns.easyweek_customer_history import (
     CustomerHistoryReader,
     FutureBookingState,
@@ -106,6 +107,11 @@ class CampaignEligibilityResult:
     future_booking: FutureBookingState = FutureBookingState.UNCHECKED
     live_guard_ready: bool = False
     pages_read: int = 0
+    # §47 item 3: the live findings behind this verdict, PII-free and already
+    # serialised, for the screen that has to explain one row. ``None`` when the
+    # live guard did not run at all — which is itself the distinction between
+    # "not proven" and "not checked".
+    history_facts: dict[str, Any] | None = None
 
     @property
     def no_active_future_booking(self) -> bool:
@@ -407,11 +413,25 @@ async def evaluate_recipient(
             reasons=(CAMPAIGN_LIVE_GUARD_UNPROVEN,),
             retryable_uncertainty=False,
         )
+
+    # §47 item 2: the re-check applies the SAME rule as preview creation, which
+    # means it needs the same two things the creation phase had — the campaign's
+    # calendar period, so "the single visit is the source visit of this month"
+    # can be asked at all, and the identity of the client this row belongs to,
+    # so a booking that has since moved to another card cannot be answered with
+    # that other person's history.
+    async def owner_check(observed: uuid.UUID) -> str | None:
+        assert client is not None  # the local chain above proved it
+        return await owner_refusal_for_client(session, client=client, observed_customer_uuid=observed)
+
     proof = await prove_customer_booking_history(
         client_reader,
         expected_booking_uuid=visit.booking_uuid,
         location=location,
+        period_start=run.period_start,
+        period_end=run.period_end,
         now=now,
+        owner_check=owner_check,
         pause=pause,
         pause_sec=pause_sec,
     )
@@ -428,6 +448,7 @@ async def evaluate_recipient(
         future_booking=proof.future_booking,
         live_guard_ready=proof.live_guard_ready,
         pages_read=proof.pages_read,
+        history_facts=proof.history_facts,
     )
 
 

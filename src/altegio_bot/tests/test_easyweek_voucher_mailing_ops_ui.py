@@ -1048,6 +1048,12 @@ _COMPOSITION_FUNCTIONS = (
     "compositionReasonLabel",
     "compositionBlockers",
     "stateRowClass",
+    # §47 item 3: the per-row history facts the state cell now renders. Pulled
+    # from the shipped page like everything else here, so the harness exercises
+    # the real functions rather than a copy that can drift from them.
+    "historyCount",
+    "historyCounters",
+    "historyDetail",
     "stateCell",
     "nameSourceNote",
     "excludeCell",

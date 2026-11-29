@@ -63,6 +63,7 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_campaign_period import canonical_campaign_period
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader
 from altegio_bot.campaigns.easyweek_manual_recipient import prove_customer
 from altegio_bot.campaigns.easyweek_manual_voucher import identity as manual_identity
@@ -867,11 +868,17 @@ async def prove_production_composition(
         # that this phase never writes to, so this stays true before and after
         # the freeze.
         reasons.append(PREVIEW_ALREADY_CONSUMED)
+    entitlement_start, entitlement_end = canonical_campaign_period(run.period_start, run.period_end)
     if await _entitlement_already_taken(
         session,
         customer_uuids=customer_uuids,
-        period_start=run.period_start,
-        period_end=run.period_end,
+        # The campaign MONTH's identity, which is what the item rows store and
+        # what the unique constraint compares. Asking with the run's own bounds
+        # would miss a batch frozen from another representation of the same
+        # month — and then the named refusal would be replaced by a constraint
+        # violation, or by a second voucher.
+        period_start=entitlement_start,
+        period_end=entitlement_end,
         exclude_batch_id=exclude_batch_id,
     ):
         reasons.append(ENTITLEMENT_ALREADY_EXISTS)

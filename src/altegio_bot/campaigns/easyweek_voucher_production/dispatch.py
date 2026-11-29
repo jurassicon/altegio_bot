@@ -42,6 +42,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from altegio_bot.campaigns.easyweek_preview_history import history_check_view
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import VoucherDeliveryClient
 from altegio_bot.campaigns.easyweek_voucher_production import composition as composition_module
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
@@ -374,6 +375,18 @@ class RecipientLine:
     # value is good enough to FIND the row on screen and is not evidence of
     # anything.
     name_from_preview: bool = False
+    # §47 item 3: WHY this row did not pass, as facts rather than a code — how
+    # many completed visits fell inside the campaign's month, how many happened
+    # before it, how many after it, whether the source visit is still in the
+    # period at all, the three-valued future-booking state, and when the read
+    # was taken. Built by the same server-side view the preview screens use, so
+    # the sentence an operator reads here is the sentence they read there.
+    #
+    # ``None`` means this row was not part of a live history read: a row nobody
+    # reached, a refusal that happened before the reads, or a manual row the
+    # contract does not apply to. Deliberately distinct from "read and not
+    # verified", which carries facts.
+    history_check: dict[str, Any] | None = None
 
     def as_ui_dict(self) -> dict[str, Any]:
         # Named `as_ui_dict`, not `as_safe_dict`, on purpose: the name is the
@@ -388,6 +401,7 @@ class RecipientLine:
             "state": self.state,
             "reasons": list(self.reasons),
             "name_from_preview": self.name_from_preview,
+            "history_check": self.history_check,
         }
 
 
@@ -807,6 +821,11 @@ async def _composition_lines(
                 # come from the preview, and false for the placeholder, which came
                 # from nowhere.
                 name_from_preview=bool(fallback),
+                # The live findings for THIS row, rendered once on the server.
+                # Asked for rather than assumed: a manual member carries a proof
+                # of a different shape, with no first-visit history contract to
+                # report, and for that row the answer is honestly nothing.
+                history_check=history_check_view(getattr(member.proof, "history_facts", None)),
             )
         )
     return tuple(lines)

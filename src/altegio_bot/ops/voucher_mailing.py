@@ -2097,9 +2097,45 @@ function stateRowClass(person) {
   return "";
 }
 
+/* A number the read actually established, or the word for "we do not know".
+   Never a zero standing in for an unread history: that substitution is the whole
+   class of defect §47 exists to remove. */
+function historyCount(value) {
+  return (value === null || value === undefined) ? "неизвестно" : String(Number(value));
+}
+
+/* The counters behind the sentence, in the order an operator asks for them. */
+function historyCounters(facts) {
+  return "Визитов в периоде: " + escapeHtml(historyCount(facts.completed_visits_in_period)) +
+    " · После периода: " + escapeHtml(historyCount(facts.completed_visits_after_period)) +
+    " · До периода: " + escapeHtml(historyCount(facts.completed_visits_before_period)) +
+    " · Будущая запись: " + escapeHtml(String(facts.future_booking_text || "не проверено"));
+}
+
+/* WHY this row says what it says, from the live read of this person's own
+   history. The sentence is built on the server, once, and shown verbatim here:
+   three screens deriving it separately is three chances for one of them to
+   print "0 visits" about a history nobody managed to read.
+
+   Absent for a row no live read covered, and that is drawn as nothing at all
+   rather than as zeros. */
+function historyDetail(person) {
+  const facts = person.history_check;
+  if (!facts) return "";
+  let block = "<div class=\"small\">" + escapeHtml(String(facts.summary || "")) + "</div>";
+  block += "<div class=\"small text-muted\">" + historyCounters(facts) + "</div>";
+  if (facts.checked_at) {
+    /* This read's own moment. On an old preview the live answer may legitimately
+       differ from the facts the snapshot was published on, so the screen has to
+       say which moment it is showing. */
+    block += "<div class=\"small text-muted\">Проверено: " + escapeHtml(String(facts.checked_at)) + "</div>";
+  }
+  return block;
+}
+
 function stateCell(person) {
   if (person.state === "proven") {
-    return '<span class="text-success">Проверен</span>';
+    return '<span class="text-success">Проверен</span>' + historyDetail(person);
   }
   const label = person.state === "unchecked" ? "Не проверен" : "Не прошёл проверку";
   const reasons = person.reasons || [];
@@ -2113,7 +2149,7 @@ function stateCell(person) {
   if (!reasons.length && person.state === "unchecked") {
     detail = "<div class=\"small text-muted\">Проверка остановилась раньше этой строки.</div>";
   }
-  return "<b>" + escapeHtml(label) + "</b>" + detail;
+  return "<b>" + escapeHtml(label) + "</b>" + detail + historyDetail(person);
 }
 
 /* Where the name came from, when it did not come from a proof. Shown so nobody

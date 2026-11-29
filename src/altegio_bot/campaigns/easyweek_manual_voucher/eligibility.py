@@ -48,6 +48,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_campaign_period import canonical_campaign_period
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader
 from altegio_bot.campaigns.easyweek_manual_voucher.identity import (
     CUSTOMER_AMBIGUOUS,
@@ -317,6 +318,7 @@ async def prove_manual_recipient(
         return ManualRecipientProof(False, (CUSTOMER_NAME_MISSING,), checks=checks)
     checks["customer_live_proven"] = True
 
+    entitlement_start, entitlement_end = canonical_campaign_period(run.period_start, run.period_end)
     return ManualRecipientProof(
         proven=True,
         proven_at=now,
@@ -324,8 +326,12 @@ async def prove_manual_recipient(
         company_id=KARLSRUHE_COMPANY_ID,
         campaign_run_id=run.id,
         campaign_recipient_id=recipient.id,
-        campaign_period_start=run.period_start,
-        campaign_period_end=run.period_end,
+        # The entitlement identity of the campaign month, not the interval: these
+        # two values are this ledger's uniqueness key, and a key only works while
+        # every representation of one month maps onto one value. See
+        # `canonical_campaign_period`.
+        campaign_period_start=entitlement_start,
+        campaign_period_end=entitlement_end,
         destination_phone=destination,
         client_display_name=display_name,
         checks=checks,

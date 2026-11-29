@@ -210,6 +210,7 @@ def _candidate(
             provider=client.provider,
             company_id=client.company_id,
             altegio_client_id=client.altegio_client_id,
+            easyweek_customer_uuid=client.easyweek_customer_uuid,
             display_name=client.display_name,
             phone_e164=phone,
             wa_opted_out=client.wa_opted_out,

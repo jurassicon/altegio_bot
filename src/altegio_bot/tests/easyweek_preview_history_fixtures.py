@@ -188,6 +188,17 @@ def _not_found(operation: str) -> BaseException:
     return EasyWeekNotFoundError("synthetic", operation=operation, status_code=404)
 
 
+def patch_preview_sessions(monkeypatch: pytest.MonkeyPatch, session_maker: Any) -> None:
+    """Point the phase's own identity lookups at the test database.
+
+    §47 item 1 made the live check ask the local database who owns the booking
+    the provider just named. That lookup opens its own short read-only session
+    through the module's ``SessionLocal``, so a test has to say which database
+    that is — exactly as it already does for the segmenter and the runner.
+    """
+    monkeypatch.setattr(preview_history, "SessionLocal", session_maker)
+
+
 def patch_preview_reader(monkeypatch: pytest.MonkeyPatch, reader: Any) -> None:
     """Make the §47.1 live phase read *reader* instead of a real workspace.
 
@@ -242,6 +253,7 @@ __all__ = [
     "SyntheticEasyWeek",
     "customer_uuid_for",
     "patch_preview_reader",
+    "patch_preview_sessions",
     "refuse_preview_reader",
     "single_visit_world",
 ]

@@ -379,12 +379,51 @@ pagination contract. Clients are never joined by name or by a matching phone
 number. A reassigned booking or an ambiguous identity gives no right to include
 the row.
 
+**Whose history it is.** A booking is mutable: EasyWeek can move it to another
+customer after the delivery that proved the candidate was stored. So the
+customer the provider names **now** is held against the local card the row is
+about to be published for, before that customer's card and history are read at
+all — reading one person's booking list to decide another person's row would be
+both the wrong answer and a request nobody is entitled to make. The rule is
+§44.2's own and nothing weaker: a card carrying `easyweek_customer_uuid` states
+its identity outright; an older card is judged by the workspace-wide
+numeric↔UUID correspondence, and an observed UUID that our records already give
+to a different numeric customer identifies that customer rather than this one.
+Two reasons come out of this, and they are different facts:
+
+* `easyweek_campaign_source_booking_owner_changed` — the booking now belongs to
+  somebody else;
+* `easyweek_campaign_candidate_identity_ambiguous` — nothing proves the two are
+  the same person and nothing proves they are not, which is a refusal and not a
+  clearance.
+
+Neither is a statement about anybody's visits: no count is reported and no
+business exclusion is claimed.
+
 Then, as of one server moment:
 
-* exactly one completed, non-cancelled visit in the whole available history, and
-  it must be the source visit;
+* exactly one completed, non-cancelled visit **as of the cutoff** in the whole
+  available history, and it must be the source visit;
 * that source visit inside the selected branch's calendar period;
 * no active future booking.
+
+"As of the cutoff" is part of the rule, not a detail. A row whose visit has not
+started yet cannot be a visit that has happened, whatever flag it carries — the
+provider may answer a minute or an hour after the cutoff was taken, and by then
+a booking for tomorrow can already read as completed. Counting it would make the
+snapshot depend on how long the read queued, and two rows of one preview could
+be judged against two different "nows". Such a row is not lost: it still starts
+after the cutoff, so it is an active future booking and is reported as one.
+
+**One rule, at creation and at the re-check.** The §44.4 live guard applies the
+same classification as preview creation, from the same code: the same counting,
+the same cutoff handling, the same period boundaries, the same identity chain
+and the same order of refusals. Before this it counted completed visits over the
+whole history and asked neither whether the single visit was the source visit
+nor whether it fell inside the campaign's period — so a preview could refuse a
+row that the guard would then pass, and an operator had no way to tell which
+answer was real. The one difference is deliberate: the re-check's cutoff is its
+own moment, because §44.4 asks what is true now.
 
 Visits before the period, returns inside the month, and returns between the end
 of the month and the moment the preview is created all count — including at
@@ -395,17 +434,56 @@ proves nothing, and neither does a start time that has merely passed.
 `[period_start, period_end)` the run was created with, used as absolute
 instants — the same two values the local pre-selection matched `Record.starts_at`
 against, so the two phases cannot disagree about which month a visit belongs to.
-Nothing is re-derived from a wall clock or a branch offset, which is what makes
-a daylight-saving change harmless: an instant is on one side of an instant. One
-server moment, taken before anything is read, is the cutoff for the whole
+One server moment, taken before anything is read, is the cutoff for the whole
 preview; the moment each row's history was actually read is recorded separately,
 per row.
 
+Those two instants are now the branch's own month. The form sends the two
+calendar days an operator picked, and the server resolves them in the branch's
+zone (`EASYWEEK_BRANCH_TZ`, Europe/Berlin by default): local midnight of the
+first day, inclusive, to local midnight of the day after the last, exclusive.
+The browser cannot do this — the right offset is the branch's, not the
+operator's laptop's, and the two ends of a month that changes to winter time sit
+at different offsets. Before this the form sent `T00:00:00Z`…`T23:59:59Z`, which
+for a German branch is two in the morning on the first to one in the morning on
+the first of the next month: a visit at half past midnight on 1 November counted
+as an October first visit, and one at one in the morning on 1 October did not.
+Daylight saving needs no special case, because each boundary is resolved on its
+own date and everything downstream compares instants.
+
+A request that carries both representations and makes them disagree is refused
+rather than silently resolved one way. A request that carries only instants —
+every other consumer of the endpoint — keeps the contract it had.
+
+**The campaign month as an entitlement.** The voucher entitlement keys are the
+stored period columns, so correcting the interval would have changed the key and
+two rows that both mean "this person's October" would have stopped colliding —
+which is how the same person gets a second voucher. The interval and the
+identity are therefore two different things now. Each item row of a voucher
+batch, and the manual canary's ledger row, carry the campaign **month's**
+identity: one value per month, whatever bounds the run was created with. It is
+deliberately the shape already stored against existing rows, because old
+snapshots are not rewritten and a label that did not equal what is already there
+would protect nothing. The batch header keeps the run's real interval. A period
+that is not a whole month keeps its own bounds, exactly as the constraints
+compared them before.
+
 **Where the facts are.** The run meta carries `live_history_check` with the
-cutoff, the start and end of the live phase, and three counters that are
-deliberately not two: `history_verified_first_visit`,
-`history_proven_exclusions` and `history_unverified_candidates`. The last one is
-"we could not check", and it is never added to the second. Each row carries its
+cutoff, the start and end of the live phase, and counters that are deliberately
+not fewer: `history_candidates`, `history_checked_candidates`,
+`history_not_attempted`, `history_verified_first_visit`,
+`history_proven_exclusions` and `history_unverified_candidates`. "Checked" means
+a request went out and an answer came back for that row; a row the phase never
+reached — because it ran out of time, or because the branch had left the
+registry — is counted as not attempted and is never added to the checked ones.
+"Unverified" is "we read and could not conclude", and it is never added to the
+proven exclusions.
+
+The key is recorded for every new EasyWeek preview, including one with nobody to
+verify, which then says `history_candidates: 0`. That is why the key's absence
+means something on its own: a snapshot with no `live_history_check` at all was
+created before this check existed. A screen that collapsed the two would
+describe a historical snapshot as a verified empty audience. Each row carries its
 own PII-free facts — visit counts in, before and after the period, the
 future-booking state, the reason and the read moment — in the recipient's own
 snapshot, on excluded rows as well as published ones, so an exclusion can be
@@ -431,15 +509,67 @@ now runs through the voucher delivery proof: a refusal about the number of
 completed visits no longer carries `active_future_booking_present`, which was a
 reason derived from a default rather than from evidence.
 
+**«Проверить состав» says the same things.** The composition check in «Ваучеры»
+shows, per row, the sentence above plus the counters it rests on — visits inside
+the period, after it, before it — the three-valued future booking, and the
+moment of that read. It is the same server-side view the preview screens use, so
+one screen cannot say "proven" where another says "not verified". The cases an
+operator must be able to tell apart there are the same five: two visits in the
+chosen month; a return after the month; the source visit moved out of the period
+(for example a single October visit that the provider now places on 2 November,
+while the local record still says October — the row is refused as
+`easyweek_campaign_source_visit_outside_period`, with "0 in the period, 1 after
+it"); an active future booking; and a history that could not be read, which
+prints no number at all. A row no live read covered carries nothing rather than
+zeros. Historical approvals and digests are unaffected: these facts are shown to
+the operator and are not part of anything signed.
+
+**Labels mean what they say.** The local segmenter's durable proof is named as
+local evidence («локальное доказательство сегментатора») on every screen,
+because since this check it is no longer the whole answer — whether EasyWeek's
+own history agrees is a separate column. Four states stay distinct: local
+evidence recorded, a first visit confirmed by the live read, a proven exclusion,
+and a check that did not complete.
+
 **Reliability.** Every EasyWeek read happens outside the write transaction, with
-no lock held; the publication of the rows and the counters is one transaction.
-The phase is bounded in time, in pagination, in per-candidate time and in
-concurrency, with a process-wide gate so that two operators creating previews
-for two different branches share one workspace quota. `Retry-After` and the
-retry schedule belong to the client. A 429, a timeout, a 5xx, an incomplete
+no lock held — the identity lookup included, which opens its own short read-only
+session between requests. The publication of the rows and the counters is one
+transaction. The phase is bounded in time, in pagination, in per-candidate time
+and in concurrency, with a process-wide gate so that two operators creating
+previews for two different branches share one workspace quota. `Retry-After` and
+the retry schedule belong to the client. A 429, a timeout, a 5xx, an incomplete
 history, a changed identity or a database failure all withhold the row, each
 with its own stable reason; a proven business exclusion and a technical
 uncertainty are never reported as the same thing.
+
+**The read allowance.** EasyWeek allows 60 requests a minute per key, and the
+key is one workspace's: previews for two branches created at the same moment,
+the voucher stages and a webhook's own lookup all spend from the same 60.
+Concurrency does not bound that — two reads at a time, half a second each, is a
+hundred and twenty a minute — so a process-wide sliding-window limiter counts
+every GET that leaves this process, the client's own retries included, and keeps
+a margin below the documented ceiling (`WORKSPACE_READ_BUDGET_PER_MINUTE`). When
+the next permit is further away than the phase may wait, the row is withheld as
+`easyweek_campaign_api_quota_exhausted` — a temporary inability to read, never a
+malformed response and never a fact about the customer.
+
+**Logs.** Every URL this phase builds names a human: `/bookings/{uuid}`,
+`/customers/{uuid}`, `?customer_uuid=...`. The transport loggers are silenced
+and scrubbed before the HTTP client is constructed, not merely before the first
+request — a client can log while it connects — so no identifier reaches a
+container log on either a successful or a failed read.
+
+**A publication that cannot commit.** A refused flush, a lost connection or a
+cancelled task used to leave the run `running` for ever. The failure alone does
+not say what happened: a connection lost before `COMMIT` wrote nothing, one lost
+during it may have written everything. So the state is read rather than assumed.
+If the commit turns out to have landed, the snapshot is reported as published,
+because that is what the database holds. If it did not, the run is settled to
+`failed` with `campaign_preview_publication_rolled_back`. Only `running` is ever
+changed, and only to `failed`: a run another process has finished, failed or
+re-queued is left exactly as it is. Cancellation takes the same path, with the
+settlement shielded so the cancellation that reached the caller does not also
+abort the read that decides the status.
 
 **What this does not change.** The manual basis `operator_manual_selection`, the
 zero-counter diagnostic and its separate history check, the protection against
@@ -459,6 +589,12 @@ cabinet select, the loyalty-card type, the follow-up block, the Run button and
 the progress panel are removed, not hidden — together with the background reads
 that hung off them, so the page no longer asks for Altegio card types,
 templates or previous-period loyalty cards when it loads.
+
+The two period fields are calendar days, inclusive at both ends, and they are
+sent as days: the server resolves them in the branch's own zone, as described
+above. A preview opened from history prefills them from the branch-local days
+the server derived, not from the first ten characters of the stored instant —
+for a correctly bounded October that string is 30 September.
 
 A new Altegio mailing cannot be created from Ops through any path. The campaign
 list and the run detail page no longer offer Run, Run from preview or Run again,

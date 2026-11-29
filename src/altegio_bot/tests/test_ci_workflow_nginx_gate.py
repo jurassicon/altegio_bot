@@ -63,7 +63,12 @@ BROWSER_SUITE = "src/altegio_bot/tests/test_easyweek_voucher_mailing_browser.py"
 # browser job rather than growing a marker, and the rest shard subtracts it for
 # the same reason it subtracts the suite above.
 ZERO_VISIT_BROWSER_SUITE = "src/altegio_bot/tests/test_easyweek_zero_visit_browser.py"
-BROWSER_SUITES = (BROWSER_SUITE, ZERO_VISIT_BROWSER_SUITE)
+# §47.2's new-mailing form: picking the branch and the dates, the POST the page
+# itself makes, and the reason the table then shows. Only a browser can prove
+# that the sentence the server built is the sentence an operator reads, so it
+# joins this job for the same reasons as the two suites above.
+NEW_MAILING_BROWSER_SUITE = "src/altegio_bot/tests/test_easyweek_new_mailing_browser.py"
+BROWSER_SUITES = (BROWSER_SUITE, ZERO_VISIT_BROWSER_SUITE, NEW_MAILING_BROWSER_SUITE)
 # §43's migration cycle, under its own mandatory flag in the dedicated job.
 VOUCHER_MIGRATION_GATE_ENV = "ALTEGIO_REQUIRE_VOUCHER_MAILING_MIGTEST"
 VOUCHER_MIGRATION_SUITE = "src/altegio_bot/tests/test_easyweek_voucher_mailing_durability.py"

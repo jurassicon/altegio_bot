@@ -96,6 +96,13 @@ class RecipientProof:
     client_display_name: str | None = None
     # Per-check booleans, safe to print.
     checks: dict[str, bool] | None = None
+    # §47 item 3: the live history findings behind this verdict — the counters,
+    # the source visit's place in the period, the three-valued future-booking
+    # state and the moment of the read. PII-free, and deliberately NOT part of
+    # `as_safe_dict`: that dict is signed into the stage digest and has to hash
+    # identically when the same plan is rebuilt seconds later, which a read
+    # timestamp would make impossible. For the screen only.
+    history_facts: dict[str, Any] | None = None
 
     def as_safe_dict(self) -> dict[str, Any]:
         # Deliberately without ``proven_at``. This dict is signed into the stage
@@ -403,6 +410,7 @@ async def prove_recipient(
     checks["no_active_future_booking"] = result.no_active_future_booking
     checks["future_booking"] = result.future_booking.value
     checks["live_guard_ready"] = result.live_guard_ready
+    history_facts = result.history_facts
 
     reasons: list[str] = []
     if result.retryable_uncertainty:
@@ -427,7 +435,13 @@ async def prove_recipient(
     if not result.live_guard_ready and not reasons:
         reasons.append(LIVE_GUARD_UNCERTAIN)
     if reasons:
-        return RecipientProof(False, tuple(dict.fromkeys(reasons)), recipient_basis=basis, checks=checks)
+        return RecipientProof(
+            False,
+            tuple(dict.fromkeys(reasons)),
+            recipient_basis=basis,
+            checks=checks,
+            history_facts=history_facts,
+        )
 
     # -- which EasyWeek customer the voucher belongs to ---------------------
     booking_uuid = recipient.source_booking_uuid
@@ -441,7 +455,13 @@ async def prove_recipient(
     customer_uuid = _booking_customer_uuid(payload, expected_booking_uuid=booking_uuid)
     checks["customer_uuid_proven"] = customer_uuid is not None
     if customer_uuid is None:
-        return RecipientProof(False, (CUSTOMER_IDENTITY_NOT_CURRENT,), recipient_basis=basis, checks=checks)
+        return RecipientProof(
+            False,
+            (CUSTOMER_IDENTITY_NOT_CURRENT,),
+            recipient_basis=basis,
+            checks=checks,
+            history_facts=history_facts,
+        )
 
     return RecipientProof(
         proven=True,
@@ -454,6 +474,7 @@ async def prove_recipient(
         destination_phone=destination,
         client_display_name=(client.display_name or recipient.display_name or "").strip() or None,
         checks=checks,
+        history_facts=history_facts,
     )
 
 

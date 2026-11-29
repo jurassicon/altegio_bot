@@ -53,6 +53,7 @@ from typing import Any, Final
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from altegio_bot.campaigns.easyweek_campaign_period import canonical_campaign_period
 from altegio_bot.campaigns.easyweek_voucher_batch.identity import (
     BATCH_SCHEMA_VERSION,
     BATCH_SCOPE,
@@ -681,6 +682,9 @@ async def freeze_batch(
             session.add(header)
             await session.flush()
 
+            entitlement_start, entitlement_end = canonical_campaign_period(
+                identity.campaign_period_start, identity.campaign_period_end
+            )
             for entry in identity.items:
                 session.add(
                     EasyWeekVoucherSnapshotBatchItem(
@@ -694,8 +698,11 @@ async def freeze_batch(
                         campaign_run_id=identity.campaign_run_id,
                         campaign_recipient_id=entry.campaign_recipient_id,
                         easyweek_customer_uuid=uuid_module.UUID(entry.easyweek_customer_uuid),
-                        campaign_period_start=identity.campaign_period_start,
-                        campaign_period_end=identity.campaign_period_end,
+                        # The entitlement identity of the campaign month rather
+                        # than the interval, for the table-wide unique key. See
+                        # `canonical_campaign_period`.
+                        campaign_period_start=entitlement_start,
+                        campaign_period_end=entitlement_end,
                         voucher_value_minor=UNIT_PRICE_MINOR,
                         voucher_quantity=1,
                         reconciliation_marker=entry.reconciliation_marker,

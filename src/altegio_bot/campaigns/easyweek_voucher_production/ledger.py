@@ -80,6 +80,7 @@ from typing import Any, Final
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from altegio_bot.campaigns.easyweek_campaign_period import canonical_campaign_period
 from altegio_bot.campaigns.easyweek_voucher_delivery.binding import voucher_code_matches
 from altegio_bot.campaigns.easyweek_voucher_production import delivery_evidence
 from altegio_bot.campaigns.easyweek_voucher_production.composition import source_proof_digest
@@ -1135,6 +1136,9 @@ async def freeze_batch(
             session.add(header)
             await session.flush()
 
+            entitlement_start, entitlement_end = canonical_campaign_period(
+                identity.campaign_period_start, identity.campaign_period_end
+            )
             for entry in identity.items:
                 session.add(
                     EasyWeekVoucherProductionBatchItem(
@@ -1153,8 +1157,14 @@ async def freeze_batch(
                         campaign_run_id=identity.campaign_run_id,
                         campaign_recipient_id=entry.campaign_recipient_id,
                         easyweek_customer_uuid=uuid_module.UUID(entry.easyweek_customer_uuid),
-                        campaign_period_start=identity.campaign_period_start,
-                        campaign_period_end=identity.campaign_period_end,
+                        # The ENTITLEMENT identity of the campaign month, not the
+                        # interval. These two columns exist for one reason — the
+                        # table-wide unique key that makes "one voucher per person
+                        # per campaign period" true across batches — and a key only
+                        # works while every representation of one month maps onto
+                        # one value. The header keeps the run's real interval.
+                        campaign_period_start=entitlement_start,
+                        campaign_period_end=entitlement_end,
                         voucher_value_minor=identity.contract.face_value_minor,
                         voucher_quantity=1,
                         reconciliation_marker=entry.reconciliation_marker,

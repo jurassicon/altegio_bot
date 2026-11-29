@@ -29,7 +29,7 @@ import dataclasses
 import json
 import logging
 import uuid as uuid_module
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 from sqlalchemy import func, select, text
@@ -39,6 +39,7 @@ from altegio_bot.campaigns.configuration import (
     CAMPAIGN_EXECUTION_NOT_AUTHORIZED,
     resolve_campaign_readiness,
 )
+from altegio_bot.campaigns.easyweek_campaign_period import period_bounds_from_dates
 from altegio_bot.campaigns.easyweek_voucher_batch.ledger import VOUCHER_BATCH_DOMAIN
 from altegio_bot.campaigns.easyweek_voucher_delivery.binding import voucher_code_mac
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
@@ -983,6 +984,68 @@ async def test_the_same_person_in_two_previews_of_one_period_refuses(
     )
     assert not plan.ready
     assert ENTITLEMENT_ALREADY_EXISTS in plan.reasons
+
+
+async def test_one_month_written_two_ways_is_still_one_entitlement(
+    session_maker, production_configuration, binding_key
+):
+    """§47 item 4: fixing the calendar bounds must not hand out a second voucher.
+
+    ``PERIOD_START``/``PERIOD_END`` here are exactly what the old Ops form sent
+    for August — 1 August 00:00:00Z to 31 August 23:59:59Z — and that is what
+    every wave created through it already holds in the ledger. The fixed form
+    sends the branch's own month instead, which for a German salon begins at
+    22:00 on 31 July. Two different pairs of timestamps, one August, one person.
+
+    An entitlement key built on the raw bounds would let both commit.
+    """
+    await seed_template_and_sender(session_maker)
+    run_legacy, _ = await seed_production_preview(session_maker, count=2, offset=0)
+    fixed_start, fixed_end = period_bounds_from_dates(date(2026, 8, 1), date(2026, 8, 31))
+    assert (fixed_start, fixed_end) != (PERIOD_START, PERIOD_END)
+    run_fixed, _ = await seed_production_preview(
+        session_maker, count=2, offset=0, period_start=fixed_start, period_end=fixed_end
+    )
+    reader = FakeReader(count=2)
+
+    assert (await _freeze(session_maker, reader, production_request(run_id=run_legacy), count=2)).outcome == "frozen"
+
+    plan = await _plan(
+        session_maker,
+        reader,
+        stage=STAGE_FREEZE,
+        request=production_request(run_id=run_fixed),
+        approval=approval_for(2),
+    )
+    assert not plan.ready
+    assert ENTITLEMENT_ALREADY_EXISTS in plan.reasons
+
+
+async def test_the_frozen_items_carry_the_months_identity_not_its_bounds(
+    session_maker, production_configuration, binding_key
+):
+    """What makes the refusal above possible: one value per campaign month.
+
+    The header keeps the run's real interval — that is what the wave IS — and
+    the item rows, whose two period columns exist only for the table-wide unique
+    key, carry the month's identity. It is the legacy shape on purpose: old rows
+    are not rewritten, so a label that did not equal what is already stored
+    against them would protect nothing.
+    """
+    await seed_template_and_sender(session_maker)
+    fixed_start, fixed_end = period_bounds_from_dates(date(2026, 8, 1), date(2026, 8, 31))
+    run_id, _ = await seed_production_preview(
+        session_maker, count=1, offset=0, period_start=fixed_start, period_end=fixed_end
+    )
+    reader = FakeReader(count=1)
+
+    assert (await _freeze(session_maker, reader, production_request(run_id=run_id), count=1)).outcome == "frozen"
+
+    async with session_maker() as session:
+        item = (await session.execute(select(EasyWeekVoucherProductionBatchItem))).scalars().one()
+        header = (await session.execute(select(EasyWeekVoucherProductionBatch))).scalars().one()
+    assert (item.campaign_period_start, item.campaign_period_end) == (PERIOD_START, PERIOD_END)
+    assert (header.campaign_period_start, header.campaign_period_end) == (fixed_start, fixed_end)
 
 
 async def test_the_same_person_in_a_different_period_is_allowed(session_maker, production_configuration, binding_key):

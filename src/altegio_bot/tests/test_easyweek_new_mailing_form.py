@@ -30,8 +30,9 @@ captured payload appears anywhere in this file.
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 import pytest_asyncio
@@ -49,6 +50,7 @@ from altegio_bot.tests.easyweek_preview_history_fixtures import (
     SyntheticEasyWeek,
     customer_uuid_for,
     patch_preview_reader,
+    patch_preview_sessions,
     single_visit_world,
 )
 from altegio_bot.tests.easyweek_zero_visit_fixtures import (
@@ -76,6 +78,9 @@ SECOND_START = START + timedelta(days=1)
 # Which branch is which, for the parameterised walk through the whole registry.
 _BRANCHES = {COMPANY_ID: LOCATION_UUID, OTHER_COMPANY_ID: OTHER_LOCATION_UUID}
 
+# The branch calendar every EasyWeek wave is measured in.
+BERLIN = ZoneInfo("Europe/Berlin")
+
 
 @pytest.fixture(autouse=True)
 def _configuration(easyweek_zero_visit_configuration: None) -> None:
@@ -102,6 +107,32 @@ async def _form(http_client: AsyncClient, query: str = "") -> str:
 async def _browser(http_client: AsyncClient, query: str = "") -> str:
     page = await _form(http_client, query)
     return BROWSER + "\n" + _dom_seed(page) + "\n" + _page_script(page)
+
+
+async def _create_preview_for_days(
+    http_client: AsyncClient,
+    *,
+    company_id: int,
+    first_day: str = "2026-10-01",
+    last_day: str = "2026-10-31",
+) -> dict[str, Any]:
+    """Create a preview with exactly the payload the shipped form sends."""
+    response = await http_client.post(
+        "/ops/campaigns/new-clients/preview",
+        json={
+            "provider": "easyweek",
+            "company_id": company_id,
+            "location_id": None,
+            "card_type_id": None,
+            "period_first_day": first_day,
+            "period_last_day": last_day,
+            "period_start": first_day + "T00:00:00Z",
+            "period_end": last_day + "T23:59:59Z",
+            "followup_enabled": False,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
 async def _create_preview(http_client: AsyncClient, *, company_id: int) -> dict[str, Any]:
@@ -750,3 +781,156 @@ emit({table: el("recipients-table").innerHTML,
     assert "NEWER" in answer["table"]
     assert "OLDER" not in answer["table"]
     assert answer["loadingHidden"] is True
+
+
+# ===========================================================================
+# 8. The period the form actually describes
+# ===========================================================================
+#
+# The old form sent `T00:00:00Z`..`T23:59:59Z`. For a German branch that is two
+# in the morning on the first to one in the morning on the first of the next
+# month, so a visit just after midnight on 1 November counted as an October
+# first visit and one at one in the morning on 1 October did not. The browser
+# cannot fix that — the right offset is the branch's, and it differs between the
+# two ends of a month that changes to winter time — so the days are sent as days
+# and the server resolves them.
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_the_payload_sends_the_calendar_days_the_operator_picked(http_client) -> None:
+    driver = """
+await boot();
+el("f-ew-company").value = "%(company)s";
+el("f-period-start").value = "2026-10-01";
+el("f-period-end").value = "2026-10-31";
+emit({payload: buildPayload()});
+""" % {"company": str(COMPANY_ID)}
+    answer = _run_node(await _browser(http_client), driver)
+
+    payload = answer["payload"]
+    assert payload["period_first_day"] == "2026-10-01"
+    assert payload["period_last_day"] == "2026-10-31"
+
+
+@pytest.mark.asyncio
+async def test_the_stored_period_is_the_branches_own_month(http_client, session_maker) -> None:
+    """Local midnight to local midnight, with the two offsets October really has."""
+    summary = await _create_preview_for_days(http_client, company_id=COMPANY_ID)
+
+    assert summary["period_start"].startswith("2026-09-30T22:00:00")
+    assert summary["period_end"].startswith("2026-10-31T23:00:00")
+    # And the screen reads the month back as the month, not as 30 September.
+    assert summary["period_first_day"] == "2026-10-01"
+    assert summary["period_last_day"] == "2026-10-31"
+
+    async with session_maker() as session:
+        run = await session.get(CampaignRun, summary["id"])
+    assert run is not None
+    assert run.period_start == datetime(2026, 9, 30, 22, tzinfo=timezone.utc)
+    assert run.period_end == datetime(2026, 10, 31, 23, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_a_request_whose_two_representations_disagree_is_refused(http_client) -> None:
+    """One of them would have to be preferred silently, and neither may be."""
+    response = await http_client.post(
+        "/ops/campaigns/new-clients/preview",
+        json={
+            "provider": "easyweek",
+            "company_id": COMPANY_ID,
+            "location_id": None,
+            "card_type_id": None,
+            "period_first_day": "2026-10-01",
+            "period_last_day": "2026-10-31",
+            "period_start": "2026-09-01T00:00:00Z",
+            "period_end": "2026-09-30T23:59:59Z",
+            "followup_enabled": False,
+        },
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_the_days_keeps_the_contract_it_had(http_client, session_maker) -> None:
+    """Every other consumer of this endpoint sends instants, and still may."""
+    summary = await _create_preview(http_client, company_id=COMPANY_ID)
+
+    assert summary["period_start"].startswith("2026-10-01T00:00:00")
+    async with session_maker() as session:
+        run = await session.get(CampaignRun, summary["id"])
+    assert run is not None
+    assert run.period_start == PERIOD_START
+
+
+@pytest.mark.asyncio
+async def test_a_visit_just_after_midnight_on_the_first_of_november_is_not_october(
+    http_client, session_maker, monkeypatch
+) -> None:
+    """The boundary, through the ordinary form and the ordinary preview.
+
+    Two people, two visits half an hour either side of the branch's own month
+    boundary. Under the old bounds the November one was in the audience and the
+    October one was not; both answers are now the other way round.
+    """
+    inside = datetime(2026, 10, 1, 1, 0, tzinfo=BERLIN).astimezone(timezone.utc)
+    outside = datetime(2026, 11, 1, 0, 30, tzinfo=BERLIN).astimezone(timezone.utc)
+    early = await seed_person(session_maker, 1, visits_total=1, local_counter=1, local_stamp=STAMP, starts_at=inside)
+    late = await seed_person(session_maker, 2, visits_total=1, local_counter=1, local_stamp=STAMP, starts_at=outside)
+    api = SyntheticEasyWeek()
+    for person, start in ((early, inside), (late, outside)):
+        api.visit(
+            booking_uuid=person.booking_uuid,
+            customer_uuid=customer_uuid_for(person.index),
+            location_uuid=LOCATION_UUID,
+            start_time=start,
+        )
+    patch_preview_reader(monkeypatch, api)
+    patch_preview_sessions(monkeypatch, session_maker)
+
+    summary = await _create_preview_for_days(http_client, company_id=COMPANY_ID)
+
+    rows = (await http_client.get(f"/ops/campaigns/runs/{summary['id']}/recipients")).json()["items"]
+    by_client = {row["client_id"]: row for row in rows}
+    assert early.client_id in by_client
+    assert by_client[early.client_id]["excluded_reason"] is None
+    # The November visit is not this wave's: whatever row it leaves, it is not in
+    # the audience.
+    # Not merely absent from the audience: named as outside the period, which is
+    # the fact an operator needs and the one the old bounds got wrong.
+    assert by_client[late.client_id]["excluded_reason"] == "easyweek_campaign_outside_period"
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_the_form_prefills_an_old_runs_month_rather_than_the_day_before(http_client, session_maker) -> None:
+    """A preview stored with correct bounds still shows October in both fields.
+
+    The page used to cut the first ten characters off the stored instant, which
+    for a correctly bounded October is 30 September.
+    """
+    async with session_maker() as session:
+        async with session.begin():
+            run = CampaignRun(
+                provider="easyweek",
+                campaign_code="new_clients_monthly",
+                mode="preview",
+                company_ids=[COMPANY_ID],
+                period_start=datetime(2026, 9, 30, 22, tzinfo=timezone.utc),
+                period_end=datetime(2026, 10, 31, 23, tzinfo=timezone.utc),
+                status="completed",
+            )
+            session.add(run)
+            await session.flush()
+            run_id = run.id
+
+    driver = """
+await boot();
+await settle();
+emit({start: el("f-period-start").value, end: el("f-period-end").value});
+"""
+    answer = _run_node(await _browser(http_client, f"?from_preview={run_id}"), driver)
+
+    assert answer["start"] == "2026-10-01"
+    assert answer["end"] == "2026-10-31"

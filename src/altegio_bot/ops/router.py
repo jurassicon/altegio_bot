@@ -174,6 +174,12 @@ def _basis_badge(
     durable first-visit proof is actually recorded. `earned_first_visit` is the
     DEFAULT basis and is carried by the segmenter's excluded rows too, so the
     badge on its own must not be read as "a first visit was proven".
+
+    The note names the LOCAL evidence and says so. Since §47 that is no longer
+    the whole answer: the segmenter's proof is a claim built from a stored
+    delivery, and whether the provider's own history agrees is a separate fact
+    with its own column. The two wordings are the ones the inline preview uses,
+    so one screen cannot say "proven" where the other says "not verified".
     """
     basis = getattr(recipient, "recipient_basis", None) or RECIPIENT_BASIS_EARNED
     label, style = {
@@ -184,7 +190,7 @@ def _basis_badge(
     badge = f'<span class="badge {style}">{_esc(label)}</span>'
     if easyweek_proof_note and basis == RECIPIENT_BASIS_EARNED:
         proven = getattr(recipient, "source_easyweek_event_id", None) is not None
-        note = "первый визит доказан" if proven else "первый визит не доказан"
+        note = "локальное доказательство сегментатора" if proven else "локальное доказательство отсутствует"
         badge += f' <span class="text-muted small">{_esc(note)}</span>'
     overrode = getattr(recipient, "auto_excluded_reason", None)
     if overrode and not with_audit_column:
@@ -4132,11 +4138,14 @@ function hydrateFormFromRun(run) {{
   const branchSelect = document.getElementById("f-ew-company");
   branchSelect.value = companyId;
   loadEasyWeekTemplateStatus();
-  if (run.period_start) {{
-    document.getElementById("f-period-start").value = run.period_start.substring(0, 10);
+  // The branch-local days the server derived, not the first ten characters of
+  // an instant: a correctly bounded October starts at 22:00 on 30 September in
+  // UTC, and cutting that string showed the operator the wrong month.
+  if (run.period_first_day) {{
+    document.getElementById("f-period-start").value = run.period_first_day;
   }}
-  if (run.period_end) {{
-    document.getElementById("f-period-end").value = run.period_end.substring(0, 10);
+  if (run.period_last_day) {{
+    document.getElementById("f-period-end").value = run.period_last_day;
   }}
   // Shut, because they now describe a saved snapshot rather than a choice.
   branchSelect.disabled = true;
@@ -4600,11 +4609,23 @@ function buildPayload() {{
   // The provider is stated, not read off a control: there is no control.
   // EasyWeek has no numeric location id and no loyalty card, and follow-up is
   // a separate §46 decision, so none of those are sent.
+  //
+  // The period is sent as the two calendar DAYS the operator picked, because
+  // only the server knows the branch's zone and that the two ends of a month
+  // can sit at different offsets. The instants below are the same two days in
+  // the shape the endpoint has always accepted; the server resolves the days
+  // and refuses the request if the two disagree. What it must not do is take
+  // "T00:00:00Z".."T23:59:59Z" literally: for a German branch that period
+  // begins at two in the morning on the first and ends an hour into the first
+  // of the next month, so a visit just after midnight on 1 November counted as
+  // an October first visit.
   return {{
     provider: "easyweek",
     company_id: companyId,
     location_id: null,
     card_type_id: null,
+    period_first_day: periodStartDate,
+    period_last_day: periodEndDate,
     period_start: periodStartDate + "T00:00:00Z",
     period_end: periodEndDate + "T23:59:59Z",
     followup_enabled: false,

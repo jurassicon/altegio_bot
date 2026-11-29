@@ -2000,8 +2000,12 @@ async def test_the_recipients_page_shows_the_reason_and_no_proof_claim(
     page = (await ui_client.get(f"/ops/campaigns/{run_id}/recipients")).text
 
     assert ZERO_VISITS_REPORTED_TEXT in page
-    assert "первый визит не доказан" in page
-    assert "первый визит доказан" not in page.replace("первый визит не доказан", "")
+    # The row carries no local proof, and the label says exactly that. It also
+    # never claims a first visit: since §47 the segmenter's evidence is named as
+    # local, and whether EasyWeek's own history agrees is a separate column.
+    assert "локальное доказательство отсутствует" in page
+    assert "локальное доказательство сегментатора" not in page
+    assert "первый визит доказан" not in page
     assert f"checkZeroVisitHistory({run_id},{recipient_id})" in page
     assert str(CUSTOMER_UUID) not in page
     assert person.phone in page  # the operator's own list legitimately shows it
