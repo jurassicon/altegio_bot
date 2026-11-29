@@ -20,6 +20,10 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from altegio_bot.campaigns.easyweek_manual_voucher.ledger import preview_is_locked_by_manual_canary
+from altegio_bot.campaigns.easyweek_preview_history import (
+    PREVIEW_HISTORY_META_KEY,
+    history_check_view,
+)
 from altegio_bot.campaigns.easyweek_voucher_batch.ledger import preview_is_locked_by_voucher_batch
 from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     UNIT_PRICE_MINOR,
@@ -39,7 +43,6 @@ from altegio_bot.campaigns.preview_freeze import preview_is_locked_by_any_canary
 from altegio_bot.campaigns.reports import monthly_dashboard, run_report
 from altegio_bot.db import SessionLocal
 from altegio_bot.easyweek_locations import configured_easyweek_locations
-from altegio_bot.meta_templates import META_TEMPLATE_MAP
 from altegio_bot.models.models import (
     PROVIDER_EASYWEEK,
     RECIPIENT_BASIS_EARNED,
@@ -3177,21 +3180,13 @@ async def ops_campaigns_list(request: Request) -> str:
                 f'<span class="badge bg-warning text-dark">canary</span>'
             )
         elif run.mode == "preview" and run.status == "completed" and not is_used:
-            # Editable: Run / Discard / Delete / (can edit snapshot). EasyWeek
-            # gets no Run button: the ordinary send-real path is closed, and a
-            # button that answers 409 is worse than no button.
-            run_btn = (
-                ""
-                if run.provider == PROVIDER_EASYWEEK
-                else (
-                    f'<button class="btn btn-sm btn-success me-1" '
-                    f'onclick="runFromPreview({run.id})" title="Run campaign from this preview">'
-                    f"▶ Run</button>"
-                )
-            )
+            # §47.2: no Run button for either provider. EasyWeek never had one —
+            # its send path is closed and lives in «Ваучеры» — and Altegio's is
+            # gone with the form behind it: a new mailing is created through
+            # EasyWeek only, so this column offers reading and snapshot
+            # housekeeping and nothing that starts a send.
             actions = (
                 f'<a href="/ops/campaigns/{run.id}" class="btn btn-sm btn-outline-primary me-1">open</a>'
-                f"{run_btn}"
                 f'<button class="btn btn-sm btn-outline-warning me-1" '
                 f'onclick="discardPreview({run.id})" title="Discard this preview">'
                 f"⊘ Discard</button>"
@@ -3250,7 +3245,7 @@ async def ops_campaigns_list(request: Request) -> str:
 <div class="d-flex justify-content-between align-items-center mb-3">
   <h4>📣 Campaign Runs</h4>
   <div>
-    <a href="/ops/campaigns/new-clients" class="btn btn-sm btn-success me-2">🚀 New Clients Campaign</a>
+    <a href="/ops/campaigns/new-clients" class="btn btn-sm btn-success me-2">🚀 Новая рассылка (EasyWeek)</a>
     <a href="/ops/campaigns?provider=easyweek&amp;mode=preview"
        class="btn btn-sm btn-outline-primary me-2">👥 EasyWeek previews</a>
     <a href="/ops/campaigns/dashboard" class="btn btn-sm btn-outline-secondary me-2">📊 Dashboard</a>
@@ -3290,10 +3285,6 @@ async function deletePreview(runId) {{
   }}
 }}
 
-async function runFromPreview(previewRunId) {{
-  if (!confirm("Запустить send-real кампанию на основе preview #" + previewRunId + "?")) return;
-  window.location.href = "/ops/campaigns/new-clients?from_preview=" + previewRunId;
-}}
 </script>
 """
     return _page("Campaigns", body)
@@ -3413,26 +3404,12 @@ async def ops_campaigns_dashboard(request: Request) -> str:
 # Важно: этот route ДОЛЖЕН идти ДО /campaigns/{run_id}
 # ---------------------------------------------------------------------------
 
-# Данные о Meta-шаблоне кампании (только для отображения)
-_NC_META_TEMPLATE = "kitilash_ka_newsletter_new_clients_monthly_v1"
-_NC_TEMPLATE_LANGUAGE = "de"
-_NC_TEMPLATE_PARAMS = ["{{1}} — имя клиента", "{{2}} — ссылка для записи", "{{3}} — текст карты лояльности"]
-
-# Маппинг company_id → Meta template name для newsletter_new_clients_monthly
-_NC_JOB_TYPE = "newsletter_new_clients_monthly"
-_NC_COMPANY_TEMPLATES: dict[int, str] = {
-    cid: META_TEMPLATE_MAP[(cid, _NC_JOB_TYPE)] for cid in COMPANIES if (cid, _NC_JOB_TYPE) in META_TEMPLATE_MAP
-}
-
-# Follow-up шаблон по умолчанию (универсальный для обоих филиалов)
-_NC_FOLLOWUP_JOB_TYPE = "newsletter_new_clients_followup"
-_NC_FOLLOWUP_DEFAULT_TEMPLATE = "kitilash_ka_newsletter_new_clients_followup_v1"
-_NC_FOLLOWUP_PARAMS: list[str] = []  # static body — no template variables
-
-# Маппинг company_id → follow-up template name (сейчас универсальный)
-_NC_COMPANY_FOLLOWUP_TEMPLATES: dict[int, str] = {
-    cid: META_TEMPLATE_MAP.get((cid, _NC_FOLLOWUP_JOB_TYPE), _NC_FOLLOWUP_DEFAULT_TEMPLATE) for cid in COMPANIES
-}
+# §47.2: the Altegio template, follow-up template and loyalty-card constants
+# this page used are gone with the controls that showed them. The Meta template
+# rows, the mapping and every Altegio job type still exist for the paths that
+# own them — the planner, the workers and the existing campaign API — and are
+# untouched. Nothing here reads them any more because nothing here offers an
+# Altegio mailing to create.
 
 # Маппинг location_id → человекочитаемое название филиала
 LOCATIONS: dict[int, str] = {758285: "Karlsruhe", 1271200: "Rastatt"}
@@ -3811,7 +3788,29 @@ async def ops_voucher_production_mailing_page(batch_id: int | None = None) -> st
 
 @router.get("/campaigns/new-clients", response_class=HTMLResponse)
 async def ops_new_clients_campaign_page(request: Request) -> str:
-    """Страница запуска кампании новых клиентов из браузера."""
+    """§47.2: the new-mailing form, and it builds EasyWeek previews only.
+
+    What changed, and why it is a removal rather than a hidden field
+    ----------------------------------------------------------------
+    A new ``new_clients_monthly`` audience is proven from EasyWeek data: the
+    source event, the branch registry, the service contract and — since §47.1 —
+    a live read of each candidate's own booking history. Altegio has none of
+    that, and the Altegio side of this form could still create a real send-real
+    campaign from this screen. So the provider choice, the Altegio branch
+    select, the loyalty-card type, the follow-up block and the Run button are
+    GONE, not hidden: there is no control to re-enable and no request for
+    Altegio card types, templates or outstanding cards left to fire on load.
+    Hiding them would have left the page asking Altegio for data on every open.
+
+    What is kept
+    ------------
+    Everything that is about reading history. The campaign list and its provider
+    filter, the detail page, the recipients and report JSON, direct links and
+    every stored Altegio value are untouched, and an Altegio ``?from_preview=``
+    link still opens — as that run's own history, which is what it describes.
+    No path from this page creates a new Altegio campaign, and no path turns an
+    old Altegio snapshot into a new EasyWeek preview.
+    """
     now = datetime.now(timezone.utc)
 
     # Период по умолчанию — прошлый календарный месяц
@@ -3821,14 +3820,10 @@ async def ops_new_clients_campaign_page(request: Request) -> str:
     default_period_start = first_of_prev.strftime("%Y-%m-%d")
     default_period_end = last_day_prev.strftime("%Y-%m-%d")
 
-    # Если передан from_preview — предзаполнить previewRunId.
-    # Значение уходит в исполняемый script, поэтому сюда оно попадает уже
-    # разобранным в int, а в разметку — через JSON-сериализатор.
+    # `?from_preview=` reaches a <script> block, so it is parsed here and never
+    # forwarded as text.
     from_preview_id = _parse_from_preview(request.query_params.get("from_preview"))
     from_preview_js = json.dumps(from_preview_id)
-
-    # Компании для выбора (один dropdown — и компания, и location_id)
-    company_options = "".join(f'<option value="{cid}">{_esc(name)}</option>' for cid, name in COMPANIES.items())
 
     # The EasyWeek branches come from the server's own registry and nowhere
     # else. The browser picks among what is configured; it does not get to say
@@ -3846,95 +3841,24 @@ async def ops_new_clients_campaign_page(request: Request) -> str:
     if not ew_branches:
         easyweek_options = '<option value="">— registry не настроен —</option>'
 
-    # JavaScript-маппинг company_id → Meta template name для newsletter
-    company_templates_js = json.dumps({str(cid): tname for cid, tname in _NC_COMPANY_TEMPLATES.items()})
-
-    # JavaScript-маппинг company_id → follow-up template name
-    company_followup_templates_js = json.dumps(
-        {str(cid): tname for cid, tname in _NC_COMPANY_FOLLOWUP_TEMPLATES.items()}
-    )
-
-    # Параметры шаблона
-    template_params_html = "".join(f"<li><code>{_esc(p)}</code></li>" for p in _NC_TEMPLATE_PARAMS)
-    followup_params_html = (
-        "".join(f"<li><code>{_esc(p)}</code></li>" for p in _NC_FOLLOWUP_PARAMS)
-        if _NC_FOLLOWUP_PARAMS
-        else '<li><em class="text-muted">статическое тело — переменных нет</em></li>'
-    )
-
     body = f"""
 <div class="d-flex justify-content-between align-items-center mb-3">
-  <h4>🚀 New Clients Campaign</h4>
+  <h4>🚀 Новая рассылка новым клиентам (EasyWeek)</h4>
   <a href="/ops/campaigns" class="btn btn-sm btn-outline-secondary">← Campaign Runs</a>
-</div>
-
-<!-- ========== КАРТЫ ПРОШЛЫХ ПЕРИОДОВ ========== -->
-<div id="outstanding-delete-result" class="mb-2"></div>
-<div id="outstanding-cards-section" class="card mb-3 border-warning d-none">
-  <div class="card-header fw-bold d-flex justify-content-between align-items-center">
-    <span>🗑️ Карты лояльности прошлых периодов</span>
-    <span id="outstanding-count-badge" class="badge bg-warning text-dark"></span>
-  </div>
-  <div class="card-body">
-    <p class="text-muted small mb-2">
-      Карты выданы в предыдущих рассылках и не были удалены автоматически.
-      Выберите карты для удаления перед запуском новой рассылки.
-    </p>
-    <div id="outstanding-cards-table"></div>
-    <div class="mt-3 d-flex gap-2">
-      <button class="btn btn-sm btn-outline-secondary" onclick="outstandingSelectAll(true)">Выбрать все</button>
-      <button class="btn btn-sm btn-outline-secondary" onclick="outstandingSelectAll(false)">Снять все</button>
-      <button id="btn-delete-outstanding" class="btn btn-sm btn-danger ms-auto" disabled
-              onclick="deleteOutstandingCards()">
-        🗑️ Удалить выбранные
-      </button>
-    </div>
-  </div>
 </div>
 
 <!-- ========== ФОРМА ========== -->
 <div class="card mb-3">
-  <div class="card-header fw-bold">⚙️ Параметры кампании</div>
+  <div class="card-header fw-bold">⚙️ Параметры preview</div>
   <div class="card-body">
     <div class="row g-3">
 
       <div class="col-md-4">
-        <label class="form-label">Provider</label>
-        <select id="f-provider" class="form-select" onchange="onProviderChange()">
-          <option value="altegio">altegio</option>
-          <option value="easyweek">easyweek</option>
-        </select>
-        <div class="form-text">EasyWeek: preview и редактирование snapshot.
-          Ваучерная рассылка Karlsruhe — в разделе «Ваучеры».</div>
-      </div>
-
-      <div class="col-md-4 altegio-only">
-        <label class="form-label">Кабинет / филиал Altegio</label>
-        <select id="f-company" class="form-select">
-          {company_options}
-        </select>
-        <div class="form-text">Выбор филиала задаёт company_id и location_id одновременно.</div>
-      </div>
-
-      <div class="col-md-4 easyweek-only d-none">
         <label class="form-label">Филиал EasyWeek</label>
         <select id="f-ew-company" class="form-select">
           {easyweek_options}
         </select>
         <div class="form-text">{_esc(easyweek_registry_note)}</div>
-      </div>
-
-      <div class="col-md-4 altegio-only">
-        <label class="form-label">Тип карты лояльности</label>
-        <select id="f-card-type" class="form-select" disabled>
-          <option value="">— выберите филиал —</option>
-        </select>
-        <div id="card-load-status" class="form-text"></div>
-      </div>
-
-      <div class="col-md-4">
-        <label class="form-label">Attribution window (дней)</label>
-        <input type="number" id="f-attribution" class="form-control" value="30" min="1" max="365">
       </div>
 
       <div class="col-md-4">
@@ -3949,63 +3873,25 @@ async def ops_new_clients_campaign_page(request: Request) -> str:
 
     </div>
 
-    <!-- ========== EASYWEEK §37.1 ========== -->
-    <div class="easyweek-only d-none">
-      <hr class="my-3">
-      <div class="alert alert-warning mb-0">
-        <b>EasyWeek preview (§37.1).</b> Кампания <code>new_clients_monthly</code>,
-        новая рассылка: <code>new_client_voucher_10eur_v2</code>.
-        Ваучер 10 EUR, одноразовый, один календарный месяц с активации, а не с получения сообщения.
-        Здесь можно построить preview и вручную отредактировать список получателей.
-        Для Karlsruhe перейдите в <a href="/ops/voucher-mailings">«Ваучеры»</a>:
-        проверка состава и отдельные подтверждения FREEZE, CREATE, PAY, DELIVER.
-        Наличие preview не разрешает отправку. Generic send-real, MessageJob/Outbox и follow-up закрыты.
-      </div>
-    </div>
-
-    <!-- ========== FOLLOW-UP НАСТРОЙКИ ========== -->
-    <div class="altegio-only">
     <hr class="my-3">
-    <h6 class="fw-bold">📩 Follow-up настройки</h6>
-    <div class="row g-3">
-
-      <div class="col-md-3">
-        <div class="form-check mt-2">
-          <input type="checkbox" id="f-followup-enabled" class="form-check-input">
-          <label class="form-check-label" for="f-followup-enabled">Follow-up включён</label>
-        </div>
-      </div>
-
-      <div class="col-md-3">
-        <label class="form-label">Задержка (дней)</label>
-        <input type="number" id="f-followup-delay" class="form-control" value="3" min="1" max="90" disabled>
-      </div>
-
-      <div class="col-md-3">
-        <label class="form-label">Политика</label>
-        <select id="f-followup-policy" class="form-select" disabled>
-          <option value="unread_only">unread_only</option>
-          <option value="unread_or_not_booked">unread_or_not_booked</option>
-        </select>
-      </div>
-
-      <div class="col-md-3">
-        <label class="form-label">Шаблон follow-up</label>
-        <input type="text" id="f-followup-template" class="form-control" disabled>
-        <div class="form-text">Подставляется автоматически по умолчанию.</div>
-      </div>
-
+    <div class="alert alert-warning mb-0">
+      <b>Новая рассылка создаётся только через EasyWeek (§47.2).</b>
+      Кампания <code>new_clients_monthly</code>, рассылка <code>new_client_voucher_10eur_v2</code>.
+      Состав автоматической аудитории проверяется по живой истории визитов клиента на момент
+      создания preview (§47.1): ровно один завершённый и неотменённый визит за всю доступную
+      историю, и это должен быть исходный визит выбранного периода.
+      Возврат в периоде, возврат после периода до момента создания, визит в другом филиале того же
+      workspace и активная будущая запись исключают клиента с отдельной причиной.
+      Выдача ваучеров и отправка — в разделе <a href="/ops/voucher-mailings">«Ваучеры»</a>
+      с отдельными подтверждениями. Наличие preview не разрешает отправку.
+      Старые рассылки Altegio доступны для просмотра в <a href="/ops/campaigns">списке рассылок</a>;
+      создать новую рассылку Altegio из Ops нельзя.
     </div>
-
-    <!-- Follow-up template text (read-only preview) -->
-    <div id="followup-template-text-block" class="mt-3 d-none"></div>
-    </div>
-
   </div>
 </div>
 
 <!-- ========== БЛОК ШАБЛОНА: EASYWEEK ========== -->
-<div class="card mb-3 easyweek-only d-none">
+<div class="card mb-3">
   <div class="card-header fw-bold">📄 Шаблон EasyWeek (только для просмотра)</div>
   <div class="card-body">
     <dl class="row mb-2">
@@ -4019,53 +3905,6 @@ async def ops_new_clients_campaign_page(request: Request) -> str:
       <dd class="col-sm-9"><span id="ew-template-language">—</span></dd>
     </dl>
     <div id="ew-template-status" class="text-muted small">⏳ Проверка шаблона филиала…</div>
-    <div class="alert alert-warning small mt-2 mb-0">
-      Этот экран показывает шаблон и состав preview. Ваучерная рассылка Karlsruhe доступна
-      в <a href="/ops/voucher-mailings">разделе «Ваучеры»</a> после проверки состава,
-      конфигурации и отдельных подтверждений. Generic send-real, follow-up, jobs и Outbox остаются закрытыми.
-    </div>
-  </div>
-</div>
-
-<!-- ========== БЛОК ШАБЛОНА: ALTEGIO ========== -->
-<div class="card mb-3 altegio-only">
-  <div class="card-header fw-bold">📄 Текст рассылки (Meta WhatsApp — только для просмотра)</div>
-  <div class="card-body">
-    <dl class="row mb-2">
-      <dt class="col-sm-3">Meta-шаблон</dt>
-      <dd class="col-sm-9"><code id="template-name-display">{_esc(_NC_META_TEMPLATE)}</code></dd>
-      <dt class="col-sm-3">Язык</dt>
-      <dd class="col-sm-9"><strong>{_esc(_NC_TEMPLATE_LANGUAGE)}</strong> (немецкий)</dd>
-      <dt class="col-sm-3">Job type</dt>
-      <dd class="col-sm-9"><code>newsletter_new_clients_monthly</code></dd>
-      <dt class="col-sm-3">Переменные</dt>
-      <dd class="col-sm-9">
-        <ul class="mb-0 ps-3">
-          {template_params_html}
-        </ul>
-      </dd>
-    </dl>
-    <!-- Реальный текст шаблона (загружается из БД через AJAX) -->
-    <div id="template-text-block">
-      <div class="text-muted small">⏳ Загрузка текста шаблона из БД…</div>
-    </div>
-    <!-- Follow-up шаблон -->
-    <hr class="my-3">
-    <dl class="row mb-2">
-      <dt class="col-sm-3">Follow-up шаблон</dt>
-      <dd class="col-sm-9"><code id="followup-template-name-display">{_esc(_NC_FOLLOWUP_DEFAULT_TEMPLATE)}</code></dd>
-      <dt class="col-sm-3">Job type</dt>
-      <dd class="col-sm-9"><code>newsletter_new_clients_followup</code></dd>
-      <dt class="col-sm-3">Переменные</dt>
-      <dd class="col-sm-9">
-        <ul class="mb-0 ps-3">
-          {followup_params_html}
-        </ul>
-      </dd>
-    </dl>
-    <div id="followup-template-text-block-card">
-      <div class="text-muted small">⏳ Загрузка текста follow-up шаблона…</div>
-    </div>
   </div>
 </div>
 
@@ -4074,7 +3913,9 @@ async def ops_new_clients_campaign_page(request: Request) -> str:
   <button id="btn-preview" class="btn btn-primary">
     🔍 Create Preview
   </button>
-  <span id="preview-spinner" class="ms-2 text-muted d-none">Выполняется сегментация…</span>
+  <span id="preview-spinner" class="ms-2 text-muted d-none">
+    Сегментация и проверка истории визитов…
+  </span>
 </div>
 <div id="preview-alert" class="mb-3"></div>
 
@@ -4088,12 +3929,11 @@ async def ops_new_clients_campaign_page(request: Request) -> str:
     </div>
     <div class="card-body">
       <div id="preview-metrics" class="row g-2 mb-3"></div>
-      <!-- Excluded breakdown -->
+      <div id="history-summary" class="mb-3"></div>
       <div id="excluded-breakdown" class="mb-0"></div>
     </div>
   </div>
 
-  <!-- Recipients table -->
   <div class="card mb-3">
     <div class="card-header d-flex justify-content-between align-items-center">
       <span>👥 Получатели preview</span>
@@ -4112,71 +3952,32 @@ async def ops_new_clients_campaign_page(request: Request) -> str:
     </div>
   </div>
 
-  <!-- RUN кнопка -->
-  <div class="mb-3">
-    <button id="btn-run" class="btn btn-success btn-lg" disabled>
-      🚀 Run Campaign
-    </button>
-    <span class="text-muted ms-2 small altegio-only">Доступно после создания preview</span>
-    <div id="easyweek-send-closed" class="alert alert-secondary mt-2 mb-0 d-none">
-      Preview готов к редактированию. Для Karlsruhe подготовьте состав в
-      <a href="/ops/voucher-mailings">разделе «Ваучеры»</a>.
-      Там показаны readiness, administrative fence и executor. Каждая стадия требует отдельного подтверждения.
-      Generic campaign send-real, MessageJob/Outbox и follow-up остаются закрытыми.
-    </div>
+  <div class="alert alert-secondary mb-3">
+    Preview готов к редактированию состава. Для выдачи и отправки перейдите в
+    <a href="/ops/voucher-mailings">раздел «Ваучеры»</a>: там показаны readiness,
+    administrative fence и executor, и каждая стадия требует отдельного подтверждения.
+    Generic campaign send-real, MessageJob/Outbox и follow-up остаются закрытыми.
   </div>
-  <div id="run-alert" class="mb-3"></div>
 
-</div>
-
-<!-- ========== ПРОГРЕСС ========== -->
-<div id="progress-section" class="d-none">
-  <div class="card mb-3">
-    <div class="card-header fw-bold">⏳ Прогресс выполнения кампании</div>
-    <div class="card-body">
-      <div id="progress-bar-wrap" class="mb-3">
-        <div class="progress">
-          <div id="progress-bar" class="progress-bar progress-bar-striped progress-bar-animated bg-success"
-               role="progressbar" style="width:0%">0%</div>
-        </div>
-      </div>
-      <div id="progress-metrics" class="row g-2 mb-3"></div>
-      <div id="progress-status" class="text-muted small"></div>
-      <div id="progress-error" class="text-danger mt-2"></div>
-    </div>
-  </div>
 </div>
 
 <script>
 // ============================================================
 // Состояние страницы
 // ============================================================
-const COMPANY_TEMPLATES = {company_templates_js};
-const COMPANY_FOLLOWUP_TEMPLATES = {company_followup_templates_js};
 // Where the page STARTED, when opened as `?from_preview=37`. Read once and
-// never rewritten: it is not the preview currently on screen, and treating it
-// as mutable state is how the initial provider setup came to erase it.
+// never rewritten.
 const FROM_PREVIEW_ID = {from_preview_js};
 let previewRunId = null;
-// The provider the UI was last shaped for. `onProviderChange` runs once during
-// setup, and that first call is not a user switching anything.
-let LAST_PROVIDER = null;
 
 // ---------------------------------------------------------------------------
 // One clock for everything asynchronous on this page
 // ---------------------------------------------------------------------------
-// Preview, from-preview prefill, card types and recipients used to keep their
-// own counters, which meant they could disagree: an invalidation that revoked
-// a preview left a prefill running, and a prefill could finish over a preview
-// that had replaced it. They share one clock now.
-//
 // A request takes a ticket when it starts and may touch the screen only while
 // that ticket is still the current one. Anything that makes the screen mean
-// something else — a provider switch, a branch change, an edited snapshot
-// field, a new preview, an explicit invalidation — moves the clock forward,
-// and every older ticket stops being valid at that instant. Because the clock
-// only ever goes forward, coming back to where you started (Altegio → EasyWeek
-// → Altegio) does not revive anything that was asked for the first time round.
+// something else — a branch change, an edited period, a new preview, an
+// explicit invalidation — moves the clock forward, and every older ticket stops
+// being valid at that instant.
 let PAGE_EPOCH = 0;
 
 function beginOperation() {{
@@ -4184,99 +3985,43 @@ function beginOperation() {{
   return PAGE_EPOCH;
 }}
 
-// A ticket for work that rides along with whatever is current — card types,
-// template texts — rather than starting something new.
-function currentTicket() {{
-  return PAGE_EPOCH;
-}}
-
 function owns(ticket) {{
   return ticket === PAGE_EPOCH;
 }}
 
-// The preview or prefill request that currently owns the busy state, or null
-// when the page is idle. `signature` is what that request asked for; a prefill
-// has none, because what it will ask for is decided by the run it is fetching.
+// The preview or prefill request that currently owns the busy state, or null.
 let PREVIEW_IN_FLIGHT = null;
 
-// The live card-type list is a REFERENCE read, not part of a snapshot
-// operation, so it keeps its own generation. Revoking a preview or a prefill
-// must not permanently destroy the only list the operator can choose from —
-// which is exactly what happens when a reference read rides the page clock.
-//
-// `state` is one of: "idle" (nothing loaded), "loading", "loaded" (a live list
-// for `scope`), "empty" (the branch has no card types), "failed" (and may be
-// retried) and "snapshot" (frozen by a loaded preview). `scope` says who the
-// list belongs to, because a list loaded for another branch is not a list.
-let CARD_TYPES_GENERATION = 0;
-let CARD_TYPES_STATE = {{state: "idle", scope: null}};
-
-// ---------------------------------------------------------------------------
-// The scope a rendered preview belongs to
-// ---------------------------------------------------------------------------
-// Everything on screen describes ONE saved run. Which provider's schema to draw
-// it with is a property of that run, not of whatever the dropdown says now —
-// reading the dropdown is how an EasyWeek snapshot ends up rendered with
-// Altegio columns a second after somebody switches provider.
-//
-// Each load also carries a token, so an answer that arrives after the operator
-// has moved on is discarded instead of painting over the newer one.
+// Everything on screen describes ONE saved run, and which run that is comes
+// from the run itself rather than from whatever the form says now.
 let PREVIEW_CONTEXT = null;
 let RECIPIENTS_GENERATION = 0;
 
 // -- the decisions, as pure functions ---------------------------------------
-// No DOM and no fetch, so they can be executed directly rather than described
-// twice: once here and once in a test that re-implements them.
+// No DOM writes and no fetch, so a test can execute the rule instead of
+// re-implementing it.
 
 function currentScope() {{
-  const provider = document.getElementById("f-provider").value;
-  const companyEl = provider === "easyweek"
-    ? document.getElementById("f-ew-company")
-    : document.getElementById("f-company");
-  return {{provider: provider, companyId: String((companyEl && companyEl.value) || "")}};
+  const companyEl = document.getElementById("f-ew-company");
+  return {{provider: "easyweek", companyId: String((companyEl && companyEl.value) || "")}};
 }}
 
-// Everything that defines WHICH snapshot a preview is. Two previews with the
-// same provider and company but a different period are different previews, and
-// running one against the other's recipients is the mistake this prevents.
+// Everything that defines WHICH snapshot a preview is. Two previews of the same
+// branch over different periods are different previews.
 function snapshotSignature() {{
-  const provider = document.getElementById("f-provider").value;
-  const easyweek = provider === "easyweek";
-  const companyEl = easyweek
-    ? document.getElementById("f-ew-company")
-    : document.getElementById("f-company");
-  const companyId = String((companyEl && companyEl.value) || "");
   const value = function (id) {{
     const el = document.getElementById(id);
     return el ? String(el.value || "") : "";
   }};
-  const followupEnabled = easyweek
-    ? false
-    : !!(document.getElementById("f-followup-enabled") || {{}}).checked;
   return {{
-    provider: provider,
-    companyId: companyId,
-    // Altegio addresses a branch by a numeric id; EasyWeek resolves it from the
-    // company on the server, so there is none to compare.
-    locationId: easyweek ? "" : companyId,
+    provider: "easyweek",
+    companyId: currentScope().companyId,
     periodStart: value("f-period-start"),
     periodEnd: value("f-period-end"),
-    attributionWindowDays: value("f-attribution"),
-    // Altegio-only fields. They are empty for EasyWeek by construction, which
-    // is itself part of the signature: a snapshot that had one is not this one.
-    cardTypeId: easyweek ? "" : value("f-card-type"),
-    followupEnabled: followupEnabled,
-    followupDelayDays: followupEnabled ? value("f-followup-delay") : "",
-    followupPolicy: followupEnabled ? value("f-followup-policy") : "",
-    followupTemplateName: followupEnabled ? value("f-followup-template") : "",
   }};
 }}
 
-const SIGNATURE_FIELDS = [
-  "provider", "companyId", "locationId", "periodStart", "periodEnd",
-  "attributionWindowDays", "cardTypeId", "followupEnabled",
-  "followupDelayDays", "followupPolicy", "followupTemplateName",
-];
+const SIGNATURE_FIELDS = ["provider", "companyId", "periodStart", "periodEnd"];
 
 function signatureMatches(a, b) {{
   if (!a || !b) return false;
@@ -4297,125 +4042,48 @@ function mayRender(responseToken, currentToken, responseScope, current) {{
   return scopeMatches(responseScope, current);
 }}
 
-// May the Run button be offered at all? Only for a saved Altegio preview that
-// still matches the screen and that the SERVER said is runnable. EasyWeek never
-// qualifies: §37.1 opens the editor, not the sending.
-function mayRunFromPreview(context, current, signature) {{
-  if (!context || !context.runId) return false;
-  if (context.provider !== "altegio") return false;
-  if (!context.runnable) return false;
-  if (!scopeMatches(context, current)) return false;
-  // And the form must still describe the snapshot that was built. A changed
-  // period or card type means the operator is looking at different parameters
-  // than the recipients below them.
-  if (signature !== undefined && !signatureMatches(context.signature, signature)) return false;
-  // The campaign issues a loyalty card, so a snapshot with no card type has
-  // nothing to send. Refused here rather than discovered at confirm time.
-  if (signature !== undefined && !signature.cardTypeId) return false;
-  return true;
+// May this saved run be opened in this page at all? §47.2: only an EasyWeek
+// preview belongs here. An Altegio run is history — it opens as its own detail
+// page and is never turned into a new preview of either provider.
+//
+// Returns null to accept, or what to show instead.
+function prefillRejection(run, runId) {{
+  if (!run || Number(run.id) !== Number(runId)) {{
+    return {{level: "danger",
+      message: "Ответ сервера относится к другому run, а не к preview #" + runId + "."}};
+  }}
+  if (run.provider !== "easyweek") {{
+    return {{level: "warning",
+      message: "Рассылка #" + runId + " относится к Altegio. Новая рассылка создаётся только " +
+        "через EasyWeek, поэтому здесь она не открывается и заново не запускается. " +
+        'История этой рассылки: <a class="alert-link" href="/ops/campaigns/' + runId +
+        '">открыть #' + runId + "</a>."}};
+  }}
+  if (run.mode !== "preview" || run.status !== "completed") {{
+    return {{level: "danger",
+      message: "Run #" + runId + " имеет режим «" + (run.mode || "?") + "» и статус «" +
+        (run.status || "?") + "». Открыть можно только завершённый preview. " +
+        'История: <a class="alert-link" href="/ops/campaigns/' + runId + '">открыть #' + runId +
+        "</a>."}};
+  }}
+  const companies = run.company_ids || [];
+  if (companies.length !== 1) {{
+    return {{level: "danger",
+      message: "Preview #" + runId + " охватывает " + companies.length +
+        " филиал(ов). Этот экран работает с одним филиалом."}};
+  }}
+  if (!branchOptionExists(companies[0])) {{
+    return {{level: "danger",
+      message: "Филиал " + companies[0] + " из preview #" + runId +
+        " отсутствует в серверном реестре этого интерфейса."}};
+  }}
+  return null;
 }}
 
-// Which schema to draw a preview or a recipients page with.
-function schemaProvider(context) {{
-  return (context && context.provider) ? context.provider : "altegio";
-}}
-let runRunId = null;
-let progressInterval = null;
-
-// ============================================================
-// Инициализация
-// ============================================================
-document.addEventListener("DOMContentLoaded", function () {{
-  const companySelect = document.getElementById("f-company");
-
-  companySelect.addEventListener("change", function () {{
-    const cid = companySelect.value;
-    // Перезагрузить шаблоны для новой компании
-    loadTemplateText(cid);
-    setFollowupTemplateDefault(cid);
-    loadFollowupTemplateText(cid);
-    // A different branch: the table on screen no longer describes anything
-    // deletable, and any in-flight read for the previous one is now stale.
-    resetOutstandingPanel();
-    invalidatePreviewContext();
-    // Перезагрузить карты прошлых периодов для новой компании
-    loadOutstandingCards(cid);
-    // Автоматически загрузить типы карт для выбранного филиала
-    loadCardTypes();
-  }});
-
-  // Follow-up toggle
-  const fuCheckbox = document.getElementById("f-followup-enabled");
-  fuCheckbox.addEventListener("change", function () {{
-    const enabled = fuCheckbox.checked;
-    document.getElementById("f-followup-delay").disabled = !enabled;
-    document.getElementById("f-followup-policy").disabled = !enabled;
-    document.getElementById("f-followup-template").disabled = !enabled;
-    if (enabled) {{
-      const fuTemplateEl = document.getElementById("f-followup-template");
-      if (!fuTemplateEl.value) {{
-        setFollowupTemplateDefault(companySelect.value);
-      }}
-    }}
-  }});
-
-  // Changing anything that defines the snapshot revokes the preview on screen:
-  // the recipients below no longer describe what the form now asks for.
-  for (const fieldId of [
-    "f-period-start", "f-period-end", "f-attribution", "f-card-type",
-    "f-followup-enabled", "f-followup-delay", "f-followup-policy", "f-followup-template",
-  ]) {{
-    const el = document.getElementById(fieldId);
-    if (!el) continue;
-    el.addEventListener("change", onSnapshotFieldChange);
-  }}
-
-  document.getElementById("btn-preview").addEventListener("click", createPreview);
-  document.getElementById("btn-run").addEventListener("click", runCampaign);
-  onProviderChange();
-
-  // Загрузить тексты шаблонов, типы карт и карты прошлых периодов для company по умолчанию
-  const ewCompanySelect = document.getElementById("f-ew-company");
-  if (ewCompanySelect) {{
-    ewCompanySelect.addEventListener("change", function () {{
-      loadEasyWeekTemplateStatus();
-      // A different branch: the preview on screen is somebody else's snapshot.
-      invalidatePreviewContext();
-      // And any in-flight Altegio card read is now stale.
-      OUTSTANDING_GENERATION += 1;
-      OUTSTANDING_SCOPE = null;
-    }});
-  }}
-
-  loadTemplateText(companySelect.value);
-  loadFollowupTemplateText(companySelect.value);
-  setFollowupTemplateDefault(companySelect.value);
-
-  // Если открыта со страницы history (from_preview), подгрузить параметры preview.
-  // Read from the immutable id, not from the mutable current-preview state:
-  // shaping the form above must not be able to erase where the page started.
-  if (FROM_PREVIEW_ID) {{
-    // Deliberately NOT loading live card types or outstanding cards here. Both
-    // would be requested for the branch the page happens to open on, while the
-    // run about to load may belong to another one — and an answer for the
-    // default branch arriving afterwards is exactly the race this avoids. The
-    // prefill reads both for the run's own branch once the run is accepted, and
-    // a refused prefill hands the page back as an ordinary one that reads them
-    // for the branch on screen.
-    loadPreviewAndPrefill(FROM_PREVIEW_ID);
-  }} else {{
-    loadCardTypes();
-    loadOutstandingCards(companySelect.value);
-  }}
-}});
-
-// ============================================================
-// Предзаполнение формы из preview run (from_preview=ID)
-// ============================================================
-// Does this UI know the branch the saved run was built for? The company select
-// is rendered from the server's own list, so an option existing IS the check.
-function companyOptionExists(companyId) {{
-  const select = document.getElementById("f-company");
+// Does this UI know the branch the saved run was built for? The select is
+// rendered from the server's own registry, so an option existing IS the check.
+function branchOptionExists(companyId) {{
+  const select = document.getElementById("f-ew-company");
   if (!select) return false;
   for (const option of select.options) {{
     if (String(option.value) === String(companyId)) return true;
@@ -4423,144 +4091,71 @@ function companyOptionExists(companyId) {{
   return false;
 }}
 
-// May this saved run be loaded into the editor? Decided before a single field
-// is touched, so a rejection can never leave a half-filled, half-frozen form.
-// Returns null to accept, or the message to show.
-//
-// Note what is NOT checked here: which branch the form happened to be showing
-// when the page opened. The run decides the branch — comparing it against the
-// default is what made every preview of a non-default branch unopenable.
-function prefillRejection(run, runId) {{
-  if (!run || Number(run.id) !== Number(runId)) {{
-    return {{level: "danger",
-      message: "Ответ сервера относится к другому run, а не к preview #" + runId + "."}};
+// ============================================================
+// Инициализация
+// ============================================================
+document.addEventListener("DOMContentLoaded", function () {{
+  const branchSelect = document.getElementById("f-ew-company");
+  if (branchSelect) {{
+    branchSelect.addEventListener("change", function () {{
+      // A different branch: the preview on screen is somebody else's snapshot.
+      invalidatePreviewContext();
+      loadEasyWeekTemplateStatus();
+    }});
   }}
-  if (run.mode !== "preview" || run.status !== "completed") {{
-    return {{level: "danger",
-      message: "Preview #" + runId + " имеет режим «" + (run.mode || "?") + "» и статус «" +
-        (run.status || "?") + "». Запускать можно только завершённые preview."}};
-  }}
-  if (run.provider !== "altegio") {{
-    // An EasyWeek preview opens in the editor, never in the runner: §37.1
-    // opens editing and nothing else.
-    return {{level: "warning",
-      message: "Preview #" + runId + " относится к EasyWeek. " +
-        "Ваучерная рассылка Karlsruhe доступна в разделе «Ваучеры»; " +
-        "доступен только просмотр и редактирование snapshot."}};
-  }}
-  const companies = run.company_ids || [];
-  if (companies.length !== 1) {{
-    return {{level: "danger",
-      message: "Preview #" + runId + " охватывает " + companies.length +
-        " филиал(ов). Редактор работает с одним филиалом."}};
-  }}
-  if (!companyOptionExists(companies[0])) {{
-    return {{level: "danger",
-      message: "Филиал " + companies[0] + " из preview #" + runId +
-        " недоступен в этом интерфейсе."}};
-  }}
-  return null;
-}}
 
-// Fill the form from the saved run and freeze what the snapshot fixed. Called
-// only after `prefillRejection` has accepted the run, and every value it writes
-// is the run's own — this is the page programmatically describing the snapshot,
-// not the operator choosing anything.
+  for (const fieldId of ["f-period-start", "f-period-end"]) {{
+    const el = document.getElementById(fieldId);
+    if (el) el.addEventListener("change", onSnapshotFieldChange);
+  }}
+
+  document.getElementById("btn-preview").addEventListener("click", createPreview);
+
+  // The branch template status is the only read this page makes on load, and it
+  // is EasyWeek's own. No Altegio card types, templates or outstanding cards.
+  loadEasyWeekTemplateStatus();
+
+  if (FROM_PREVIEW_ID) {{
+    loadPreviewAndPrefill(FROM_PREVIEW_ID);
+  }}
+}});
+
+// ============================================================
+// Открытие сохранённого preview (from_preview=ID)
+// ============================================================
+// Reading only. It fills the branch and the period from the run, shows that
+// run's stored rows, and starts NO new check: §47.1's live read belongs to
+// creating a preview, and opening a historical snapshot must show what it was
+// published on.
 function hydrateFormFromRun(run) {{
   const companyId = String((run.company_ids || [])[0]);
-  const companySelect = document.getElementById("f-company");
-  companySelect.value = companyId;
-  loadTemplateText(companyId);
-  setFollowupTemplateDefault(companyId);
-  loadFollowupTemplateText(companyId);
-
-  // Selecting a branch from JavaScript fires no `change`, so nothing else will
-  // do this: revoke whatever the panel was showing or waiting for, then read
-  // the cards of the branch this run actually belongs to. Without it the page
-  // keeps the default branch's outstanding cards under another branch's
-  // preview, and Delete would act on the wrong list.
-  resetOutstandingPanel();
-  loadOutstandingCards(companyId);
-
+  const branchSelect = document.getElementById("f-ew-company");
+  branchSelect.value = companyId;
+  loadEasyWeekTemplateStatus();
   if (run.period_start) {{
     document.getElementById("f-period-start").value = run.period_start.substring(0, 10);
   }}
   if (run.period_end) {{
     document.getElementById("f-period-end").value = run.period_end.substring(0, 10);
   }}
-
-  // The attribution window is part of the snapshot signature, so it has to
-  // come back from the run like every other locked parameter — otherwise the
-  // form would describe a different window than the recipients below it.
-  if (run.attribution_window_days) {{
-    document.getElementById("f-attribution").value = String(run.attribution_window_days);
-  }}
-  document.getElementById("f-attribution").disabled = true;
-
-  // Предзаполнить и зафиксировать card_type_id из снимка. The option may not be
-  // in the list — the branch's live card types are not loaded for a from-preview
-  // page precisely so that they cannot race this — so it is added when missing.
-  if (run.card_type_id) {{
-    const cardEl = document.getElementById("f-card-type");
-    let found = false;
-    for (let opt of cardEl.options) {{ if (opt.value === String(run.card_type_id)) {{ found = true; break; }} }}
-    if (!found) {{
-      const opt = document.createElement("option");
-      opt.value = String(run.card_type_id);
-      opt.text = "Card " + run.card_type_id + " (из preview)";
-      cardEl.appendChild(opt);
-    }}
-    cardEl.value = String(run.card_type_id);
-  }}
-  // Shut either way: a snapshot without a card type is not one to pick a card
-  // type for. The select now belongs to the snapshot, not to any live list.
-  document.getElementById("f-card-type").disabled = true;
-  CARD_TYPES_STATE = {{state: "snapshot", scope: {{provider: "altegio", companyId: companyId}}}};
-
-  // Предзаполнить и зафиксировать followup-параметры из снимка
-  const fuCheckbox = document.getElementById("f-followup-enabled");
-  fuCheckbox.checked = !!run.followup_enabled;
-  fuCheckbox.disabled = true;
-
-  const fuDelay = document.getElementById("f-followup-delay");
-  const fuPolicy = document.getElementById("f-followup-policy");
-  const fuTemplate = document.getElementById("f-followup-template");
-
-  if (run.followup_enabled) {{
-    fuDelay.value = run.followup_delay_days || "";
-    fuPolicy.value = run.followup_policy || "";
-    fuTemplate.value = run.followup_template_name || "";
-  }}
-  fuDelay.disabled = true;
-  fuPolicy.disabled = true;
-  fuTemplate.disabled = true;
-
-  // Заблокировать ключевые поля — они должны совпадать с preview
-  companySelect.disabled = true;
+  // Shut, because they now describe a saved snapshot rather than a choice.
+  branchSelect.disabled = true;
   document.getElementById("f-period-start").disabled = true;
   document.getElementById("f-period-end").disabled = true;
 }}
 
 async function loadPreviewAndPrefill(runId) {{
-  // On the same clock as everything else: a ticket, checked before the answer
-  // is allowed to touch anything. An operator who switches provider or branch
-  // while this is in flight must not have the form filled in behind them — and
-  // because the clock only moves forward, going away and coming back to the
-  // same provider and branch does not make this answer welcome again.
   const ticket = beginOperation();
   PREVIEW_IN_FLIGHT = {{ticket: ticket, scope: currentScope(), signature: null}};
   setPreviewBusy(true);
   try {{
     const resp = await fetch("/ops/campaigns/runs/" + runId);
-    // Ownership is the whole check. The branch on screen is deliberately NOT
-    // compared: what the run says is about to become the branch on screen.
     if (!owns(ticket)) return;
     if (!resp.ok) {{
       setAlert("preview-alert", "warning",
-        "Не удалось загрузить параметры preview #" + runId +
-        ". Проверьте ID. Страница работает как обычно.");
+        "Не удалось загрузить preview #" + runId +
+        ". Проверьте ссылку. Страница работает как обычно.");
       resetPreviewSurface();
-      returnToOrdinaryAltegioPage();
       return;
     }}
     const run = await resp.json();
@@ -4568,53 +4163,33 @@ async function loadPreviewAndPrefill(runId) {{
 
     const rejection = prefillRejection(run, runId);
     if (rejection) {{
-      // The surface comes down but the message stays: `invalidatePreviewContext`
-      // would clear the very alert that explains the refusal.
+      // The surface comes down but the message stays: it is the explanation.
       setAlert("preview-alert", rejection.level, rejection.message);
       resetPreviewSurface();
-      // A refused link must not leave a page that can no longer do anything:
-      // the live card list and this branch's outstanding cards come back.
-      returnToOrdinaryAltegioPage();
       return;
     }}
 
     hydrateFormFromRun(run);
-    // Filling the form ran no `await`, so nothing could have moved underneath
-    // it — but the context is only ever built on a ticket that is still current.
     if (!owns(ticket)) return;
 
-    // A full context, built from the SAVED RUN — including the server's own
-    // verdict about whether it may be run from. The signature is read back off
-    // the form that was just filled from that run, so the two cannot disagree.
-    // Availability is never decided here: `applyRunAvailability` owns that, and
-    // it refuses anything the server did not mark runnable.
     PREVIEW_CONTEXT = {{
       runId: run.id,
       provider: run.provider,
       companyId: String((run.company_ids || [])[0] || ""),
-      runnable: run.is_runnable_from_preview === true,
       signature: snapshotSignature(),
     }};
     previewRunId = run.id;
-
+    renderPreviewSummary(run);
     document.getElementById("preview-results").classList.remove("d-none");
-    applyRunAvailability();
     loadRecipients(true);
     setAlert("preview-alert", "info",
-      "🔒 Параметры зафиксированы по preview #" + runId +
-      " (компания, период, тип карты, follow-up)." +
-      (!run.card_type_id
-        ? " В снимке не сохранён тип карты лояльности, поэтому запуск недоступен: "
-          + "постройте preview заново с выбранным типом карты."
-        : PREVIEW_CONTEXT.runnable
-          ? " Нажмите «Run Campaign» для запуска."
-          : " Сервер не разрешает запуск из этого preview."));
-
+      "🔒 Открыт сохранённый preview #" + runId +
+      " (филиал и период зафиксированы снимком). Показаны данные этого снимка; " +
+      "новая проверка истории не выполнялась. Свежая проверка состава — в разделе «Ваучеры».");
   }} catch (e) {{
     if (!owns(ticket)) return;
     setAlert("preview-alert", "danger", "Ошибка загрузки preview: " + e.message);
     resetPreviewSurface();
-    returnToOrdinaryAltegioPage();
   }} finally {{
     if (owns(ticket)) {{
       PREVIEW_IN_FLIGHT = null;
@@ -4624,243 +4199,15 @@ async function loadPreviewAndPrefill(runId) {{
 }}
 
 // ============================================================
-// Загрузка текста Meta-шаблона из БД
-// ============================================================
-async function _fetchTemplateText(templateName, companyId) {{
-  const url = "/ops/campaigns/new-clients/template-text" +
-    "?template_name=" + encodeURIComponent(templateName) +
-    "&company_id=" + encodeURIComponent(companyId);
-  const resp = await fetch(url);
-  if (!resp.ok) return null;
-  return await resp.json();
-}}
-
-function _renderTemplateBlock(data, templateName) {{
-  if (!data) {{
-    return '<div class="alert alert-warning mb-0">' +
-      '<strong>⚠️ Не удалось загрузить текст шаблона из Meta</strong><br>' +
-      '<small>Шаблон <code>' + escHtml(templateName) + '</code> не найден в локальной БД. ' +
-      'Запустите <code>sync_meta_templates.py</code> для синхронизации.</small></div>';
-  }}
-  const bodyText = data.body || "(пусто)";
-  return '<div class="border rounded p-3 bg-light">' +
-    '<div class="mb-2"><strong>📝 Текст шаблона</strong>' +
-    (data.language ? ' <span class="badge bg-secondary">' + escHtml(data.language) + '</span>' : '') +
-    '</div>' +
-    '<pre class="mb-0" style="white-space:pre-wrap;font-size:0.9em;">' +
-    escHtml(bodyText) + '</pre></div>';
-}}
-
-async function loadTemplateText(companyId) {{
-  const block = document.getElementById("template-text-block");
-  const nameDisplay = document.getElementById("template-name-display");
-  const templateName = COMPANY_TEMPLATES[String(companyId)] || "";
-
-  if (nameDisplay) {{ nameDisplay.textContent = templateName || "—"; }}
-
-  if (!templateName) {{
-    block.innerHTML =
-      '<div class="alert alert-warning mb-0">' +
-      '<strong>⚠️ Не удалось загрузить текст шаблона из Meta</strong><br>' +
-      '<small>Шаблон для компании ' + escHtml(String(companyId)) +
-      ' не найден в маппинге.</small></div>';
-    return;
-  }}
-
-  block.innerHTML = '<div class="text-muted small">⏳ Загрузка текста шаблона из БД…</div>';
-  try {{
-    const data = await _fetchTemplateText(templateName, companyId);
-    block.innerHTML = _renderTemplateBlock(data, templateName);
-  }} catch (e) {{
-    block.innerHTML =
-      '<div class="alert alert-warning mb-0">' +
-      '<strong>⚠️ Не удалось загрузить текст шаблона из Meta</strong><br>' +
-      '<small>Ошибка сети: ' + escHtml(e.message) + '</small></div>';
-  }}
-}}
-
-function setFollowupTemplateDefault(companyId) {{
-  const fuTemplateEl = document.getElementById("f-followup-template");
-  const nameDisplay = document.getElementById("followup-template-name-display");
-  const templateName = COMPANY_FOLLOWUP_TEMPLATES[String(companyId)] || "";
-  if (fuTemplateEl) {{ fuTemplateEl.value = templateName; }}
-  if (nameDisplay) {{ nameDisplay.textContent = templateName || "—"; }}
-}}
-
-async function loadFollowupTemplateText(companyId) {{
-  const block = document.getElementById("followup-template-text-block-card");
-  const templateName = COMPANY_FOLLOWUP_TEMPLATES[String(companyId)] || "";
-  if (!block) return;
-  if (!templateName) {{
-    block.innerHTML = '<div class="text-muted small">Follow-up шаблон не задан.</div>';
-    return;
-  }}
-  block.innerHTML = '<div class="text-muted small">⏳ Загрузка follow-up шаблона…</div>';
-  try {{
-    const data = await _fetchTemplateText(templateName, companyId);
-    block.innerHTML = _renderTemplateBlock(data, templateName);
-  }} catch (e) {{
-    block.innerHTML = '<div class="text-muted small">Ошибка загрузки: ' + escHtml(e.message) + '</div>';
-  }}
-}}
-
-// ============================================================
-// Загрузка типов карт
-// ============================================================
-async function loadCardTypes() {{
-  // A reference read on its own generation, scoped to the provider and branch
-  // it was asked for. Two things can make an answer unusable: a newer read, or
-  // the selection moving underneath it — and neither is the page clock, which
-  // is why this does not ride it.
-  const scope = currentScope();
-  // Already on its way for this very branch — a branch change both recovers the
-  // list and reloads it — so a second read would ask the same question. Checked
-  // BEFORE taking a generation: taking one would revoke the read in flight and
-  // then return, leaving the select loading forever.
-  if (CARD_TYPES_STATE.state === "loading"
-      && CARD_TYPES_STATE.scope
-      && scopeMatches(CARD_TYPES_STATE.scope, scope)) {{
-    return;
-  }}
-
-  const generation = ++CARD_TYPES_GENERATION;
-  const statusEl = document.getElementById("card-load-status");
-  const cardSelect = document.getElementById("f-card-type");
-
-  // Loyalty cards are an Altegio concept; EasyWeek has none to load.
-  if (isEasyWeek()) {{
-    CARD_TYPES_STATE = {{state: "idle", scope: null}};
-    return;
-  }}
-  // A loaded snapshot fixed its card type, and the select is shut. A live list
-  // has nothing to contribute to it and everything to break, so it steps aside
-  // — checked here and again after the answer, because a snapshot can finish
-  // loading while this request is in flight.
-  if (PREVIEW_CONTEXT) return;
-
-  // location_id == company_id (один dropdown для обоих)
-  const locationId = String(scope.companyId || "").trim();
-  if (!locationId) {{
-    cardSelect.innerHTML = '<option value="">— выберите филиал —</option>';
-    cardSelect.disabled = true;
-    statusEl.textContent = "";
-    CARD_TYPES_STATE = {{state: "idle", scope: null}};
-    return;
-  }}
-
-  CARD_TYPES_STATE = {{state: "loading", scope: scope}};
-  statusEl.textContent = "Загрузка типов карт...";
-  cardSelect.innerHTML = '<option value="">— загрузка… —</option>';
-  cardSelect.disabled = true;
-
-  // Still ours to paint? A newer read, a moved selection, a provider switch or
-  // a snapshot that loaded meanwhile all say no.
-  const mine = function () {{
-    return generation === CARD_TYPES_GENERATION
-      && !PREVIEW_CONTEXT
-      && !isEasyWeek()
-      && scopeMatches(scope, currentScope());
-  }};
-
-  try {{
-    const resp = await fetch(
-      "/ops/campaigns/new-clients/card-types?location_id=" + encodeURIComponent(locationId)
-    );
-    if (!mine()) return;
-    if (!resp.ok) {{
-      const err = await resp.json().catch(() => ({{detail: resp.statusText}}));
-      if (!mine()) return;
-      CARD_TYPES_STATE = {{state: "failed", scope: scope}};
-      statusEl.textContent = "Не удалось загрузить типы карт. " + (err.detail || resp.statusText)
-        + " Выберите филиал заново, чтобы повторить.";
-      cardSelect.innerHTML = '<option value="">— ошибка загрузки —</option>';
-      cardSelect.disabled = true;
-      return;
-    }}
-    const types = await resp.json();
-    if (!mine()) return;
-    if (!Array.isArray(types) || types.length === 0) {{
-      CARD_TYPES_STATE = {{state: "empty", scope: scope}};
-      statusEl.textContent = "Нет доступных типов карт.";
-      cardSelect.innerHTML = '<option value="">— нет доступных типов карт —</option>';
-      cardSelect.disabled = true;
-      return;
-    }}
-    cardSelect.innerHTML = types.map(function(t) {{
-      const id = t.id || t.loyalty_card_type_id || "";
-      const title = t.title || t.name || String(id);
-      return '<option value="' + escHtml(String(id)) + '">' + escHtml(title) + '</option>';
-    }}).join("");
-    cardSelect.disabled = false;
-    CARD_TYPES_STATE = {{state: "loaded", scope: scope}};
-    statusEl.textContent = "Загружено " + types.length + " тип(ов) карт.";
-    // The list is what Run availability was waiting for.
-    applyRunAvailability();
-  }} catch (e) {{
-    if (!mine()) return;
-    CARD_TYPES_STATE = {{state: "failed", scope: scope}};
-    statusEl.textContent = "Не удалось загрузить типы карт. " + e.message
-      + " Выберите филиал заново, чтобы повторить.";
-    cardSelect.innerHTML = '<option value="">— ошибка загрузки —</option>';
-    cardSelect.disabled = true;
-  }}
-}}
-
-// ============================================================
 // Создать Preview
 // ============================================================
 async function createPreview() {{
-  // A preview is a snapshot of who gets which loyalty card. Asking for one
-  // before the branch's card types have loaded would send card_type_id=null and
-  // save a snapshot that can never be run.
-  if (!isEasyWeek()) {{
-    const status = cardTypesStatus();
-    if (status === "loading") {{
-      setAlert("preview-alert", "warning",
-        "Типы карт ещё загружаются. Дождитесь списка и выберите тип карты.");
-      return;
-    }}
-    if (status === "failed" || status === "empty") {{
-      setAlert("preview-alert", "danger",
-        "Типы карт для этого филиала недоступны, preview не может быть построен. "
-        + "Выберите филиал заново, чтобы повторить загрузку.");
-      return;
-    }}
-    if (status === "stale") {{
-      setAlert("preview-alert", "warning",
-        "Список типов карт относится к другому филиалу. Загружаем актуальный — "
-        + "повторите попытку.");
-      loadCardTypes();
-      return;
-    }}
-    if (!document.getElementById("f-card-type").value) {{
-      setAlert("preview-alert", "danger",
-        "Выберите тип карты лояльности перед построением preview.");
-      return;
-    }}
-  }}
-
-  // Everything this request is about, read in one go BEFORE anything is
-  // revoked, reloaded or redrawn: what is being asked for, which provider and
-  // branch it belongs to, the full snapshot signature, and whether the card
-  // type in both of those came from a snapshot's frozen select rather than a
-  // live list. Reading any of it after the takedown is what let the payload and
-  // the signature disagree about the card.
-  const captured = {{
-    payload: buildPayload(),
-    scope: currentScope(),
-    signature: snapshotSignature(),
-    fromFrozenSnapshot: !isEasyWeek() && CARD_TYPES_STATE.state === "snapshot"
-      && cardTypesStatus() === "ready",
-  }};
+  const captured = {{payload: buildPayload(), scope: currentScope(), signature: snapshotSignature()}};
   if (!captured.payload) return;
 
-  // Starting B revokes A here, BEFORE the request goes out. Anything that
-  // arrives for A afterwards has nothing to restore, and a failure of B leaves
-  // no stale predecessor behind either.
-  revokePreviewFor(captured);
+  // Starting B revokes A here, BEFORE the request goes out.
+  invalidatePreviewContext();
 
-  // This request owns the busy state from here until it loses the ticket.
   const ticket = beginOperation();
   const asked = captured.scope;
   const askedSignature = captured.signature;
@@ -4874,48 +4221,28 @@ async function createPreview() {{
       body: JSON.stringify(captured.payload),
     }});
     const data = await resp.json();
-    // Four things have to agree before a single pixel changes: this request is
-    // still the current one, the provider and branch are still the ones it was
-    // asked for, and the form still describes the snapshot it asked for. Any
-    // of them having moved makes this answer a description of a screen that no
-    // longer exists — including a Detail link to a snapshot built from
-    // parameters the operator has since edited away.
     if (!owns(ticket)) return;
     if (!scopeMatches(asked, currentScope())) return;
     if (!signatureMatches(askedSignature, snapshotSignature())) return;
     if (!resp.ok) {{
       setAlert("preview-alert", "danger", "Preview ошибка: " + (data.detail || JSON.stringify(data)));
-      // Nothing to go back to: the previous preview was revoked before this
-      // request left. What remains is an ordinary editable page — except that
-      // its select may still hold a frozen card with no snapshot behind it.
-      recoverLiveCardTypes();
       return;
     }}
-    // The context comes from the RUN, not from the dropdown, and carries the
-    // server's own verdict about whether it may be run from.
     PREVIEW_CONTEXT = {{
       runId: data.id,
       provider: data.provider || asked.provider,
       companyId: String((data.company_ids && data.company_ids[0]) || asked.companyId),
-      runnable: data.is_runnable_from_preview === true,
-      // The parameters this snapshot was built from, frozen with it.
       signature: askedSignature,
     }};
     previewRunId = data.id;
     renderPreviewSummary(data);
     document.getElementById("preview-results").classList.remove("d-none");
-    applyRunAvailability();
     loadRecipients(true);
     setAlert("preview-alert", "success", "Preview готов! Run ID: " + previewRunId);
   }} catch (e) {{
     if (!owns(ticket)) return;
     setAlert("preview-alert", "danger", "Ошибка сети: " + e.message);
-    recoverLiveCardTypes();
   }} finally {{
-    // Even the cleanup belongs to whoever owns the page now. An old request
-    // finishing here would hide a running spinner and re-enable a button
-    // mid-flight; a revoked one has already been cleaned up by the invalidation
-    // that revoked it.
     if (owns(ticket)) {{
       PREVIEW_IN_FLIGHT = null;
       setPreviewBusy(false);
@@ -4928,10 +4255,6 @@ async function createPreview() {{
 // ============================================================
 function renderPreviewSummary(data) {{
   const runId = data.id;
-  // The run's own provider, so a summary cannot be redrawn under another
-  // provider's schema after the dropdown moves.
-  const summaryProvider = data.provider || schemaProvider(PREVIEW_CONTEXT);
-  // Метрики
   const metrics = [
     ["Всего найдено", data.total_clients_seen || 0, "secondary"],
     ["Eligible (candidates)", data.candidates_count || 0, "success"],
@@ -4945,49 +4268,47 @@ function renderPreviewSummary(data) {{
       '</div></div></div>';
   }}).join("");
 
-  // Excluded breakdown
+  // §47.1's own totals, served by the run: how many candidates the live read
+  // verified, how many it proved out, and how many it could NOT check. The
+  // third number is printed separately and on purpose — an unchecked row is
+  // not an excluded row, and the two must never be added together.
+  const check = (data.meta_live_history_check || null);
+  const block = document.getElementById("history-summary");
+  if (block) {{
+    if (!check) {{
+      block.innerHTML = '<div class="text-muted small">Проверка истории визитов по этому снимку ' +
+        'не выполнялась (нет предварительных автоматических кандидатов).</div>';
+    }} else {{
+      const cov = check.coverage || {{}};
+      block.innerHTML = '<div class="border rounded p-2 bg-light small">' +
+        '<b>Проверка истории визитов (§47.1).</b> ' +
+        'Проверено кандидатов: ' + escHtml(String(cov.history_checked_candidates || 0)) + '. ' +
+        'Подтверждён первый визит: ' + escHtml(String(cov.history_verified_first_visit || 0)) + '. ' +
+        'Доказанные исключения: ' + escHtml(String(cov.history_proven_exclusions || 0)) + '. ' +
+        'Не удалось проверить: ' + escHtml(String(cov.history_unverified_candidates || 0)) + '.' +
+        '<div class="text-muted">Момент создания (отсечение): ' + escHtml(String(check.cutoff || "—")) +
+        '. Чтение истории: ' + escHtml(String(check.started_at || "—")) + ' — ' +
+        escHtml(String(check.finished_at || "—")) + '.</div></div>';
+    }}
+  }}
+
   const exc = data.excluded || {{}};
-  const reasons = [
-    ["opted_out", "Opted out (отписались)"],
-    ["no_phone", "Нет телефона"],
-    ["invalid_phone", "Невалидный телефон"],
-    ["no_whatsapp", "Нет WhatsApp"],
-    ["has_records_before_period", "Есть записи до периода (CRM)"],
-    ["crm_history_unavailable", "⚠️ CRM недоступен при проверке"],
-    ["no_lash_record_in_period", "Нет ресничных записей в периоде"],
-    ["no_confirmed_lash_record_in_period", "Нет подтв. ресничной записи"],
-    ["multiple_lash_records_in_period", "Несколько lash-записей в периоде"],
-    ["multiple_records_in_period", "Несколько записей (устар.)"],
-    ["no_confirmed_record_in_period", "Нет подтв. записи (устар.)"],
-  ];
   let breakdownHtml = '<h6 class="fw-bold mt-2">🔍 Причины исключения (breakdown)</h6>';
-  breakdownHtml += '<table class="table table-sm table-bordered mb-0" style="max-width:500px">';
+  breakdownHtml += '<table class="table table-sm table-bordered mb-0" style="max-width:640px">';
   breakdownHtml += '<thead class="table-light"><tr><th>Причина</th>';
   breakdownHtml += '<th class="text-end">Кол-во</th></tr></thead><tbody>';
-  if (summaryProvider === "easyweek") {{
-    // EasyWeek has its own reason vocabulary, and it will grow. Rendering the
-    // Altegio list here printed a column of zeros against reasons that do not
-    // exist and hid the ones that do — so show what the run actually reported,
-    // including codes this page has never heard of.
-    const byReason = exc.by_reason || {{}};
-    const keys = Object.keys(byReason).sort();
-    if (keys.length === 0) {{
-      breakdownHtml += '<tr><td colspan="2" class="text-muted">Исключённых получателей нет.</td></tr>';
-    }}
-    keys.forEach(function(key) {{
-      breakdownHtml += '<tr><td><code>' + escHtml(key) + '</code></td>'
-        + '<td class="text-end">' + escHtml(String(byReason[key])) + '</td></tr>';
-    }});
-  }} else {{
-    reasons.forEach(function(r) {{
-      const val = exc[r[0]] != null ? exc[r[0]] : 0;
-      breakdownHtml += '<tr><td>' + escHtml(r[1]) + '</td><td class="text-end">' + val + '</td></tr>';
-    }});
+  const byReason = exc.by_reason || {{}};
+  const keys = Object.keys(byReason).sort();
+  if (keys.length === 0) {{
+    breakdownHtml += '<tr><td colspan="2" class="text-muted">Исключённых получателей нет.</td></tr>';
   }}
+  keys.forEach(function(key) {{
+    breakdownHtml += '<tr><td><code>' + escHtml(key) + '</code></td>'
+      + '<td class="text-end">' + escHtml(String(byReason[key])) + '</td></tr>';
+  }});
   breakdownHtml += '</tbody></table>';
   document.getElementById("excluded-breakdown").innerHTML = breakdownHtml;
 
-  // Ссылки
   const btnCls = "btn btn-sm btn-outline-secondary";
   document.getElementById("preview-links").innerHTML =
     '<a href="/ops/campaigns/' + runId + '" class="' + btnCls + ' me-1" target="_blank">Detail</a>' +
@@ -5001,8 +4322,6 @@ function renderPreviewSummary(data) {{
 // Загрузить получателей preview
 // ============================================================
 async function loadRecipients(eligibleOnly) {{
-  // The run this read is about, captured now. `previewRunId` is page state and
-  // can be another run — or none — by the time the answer lands.
   const runId = previewRunId;
   if (!runId) return;
   document.getElementById("btn-eligible").className =
@@ -5021,10 +4340,6 @@ async function loadRecipients(eligibleOnly) {{
   const asked = PREVIEW_CONTEXT ? {{provider: PREVIEW_CONTEXT.provider, companyId: PREVIEW_CONTEXT.companyId}}
                                 : currentScope();
 
-  // Three things, not one: two filter clicks in a row finish in whatever order
-  // the network decides, the preview underneath can be replaced, and the
-  // provider or branch can move. Every outcome below — the table, an error, the
-  // spinner — is only this request's to write while all three still hold.
   const mine = function () {{
     return token === RECIPIENTS_GENERATION
       && runId === previewRunId
@@ -5049,51 +4364,64 @@ async function loadRecipients(eligibleOnly) {{
         '<div class="alert alert-danger m-3">Ошибка загрузки получателей</div>';
       return;
     }}
-    // The provider of the RUN — served at the top level of the response —
-    // chooses the schema. Not the dropdown, which may have moved.
-    renderRecipientsTable(data.items || [], data.total || 0, data.provider || schemaProvider(PREVIEW_CONTEXT));
+    renderRecipientsTable(data.items || [], data.total || 0);
   }} catch (e) {{
     if (!mine()) return;
     table.innerHTML =
       '<div class="alert alert-danger m-3">Ошибка сети: ' + escHtml(e.message) + '</div>';
   }} finally {{
-    // A stale request must not put out a spinner that belongs to the read which
-    // replaced it. Invalidation clears the state itself.
     if (mine()) setRecipientsLoading(false);
   }}
 }}
 
-function renderRecipientsTable(items, total, provider) {{
+// The sentence for one row's live history check comes from the SERVER, in
+// `history_check.summary`, and is printed as given. Deriving it here would be a
+// second definition of the rule, and the one thing §47 must never do is let a
+// screen say "0 визитов" about a history nobody managed to read.
+function historyCell(check) {{
+  if (!check) {{
+    return '<span class="text-muted">не проверялась</span>';
+  }}
+  const badge = check.verified
+    ? '<span class="badge bg-success">подтверждено</span>'
+    : (check.proven_exclusion
+        ? '<span class="badge bg-warning text-dark">исключено</span>'
+        : '<span class="badge bg-secondary">не проверено</span>');
+  const code = check.reason ? '<div class="text-muted"><code>' + escHtml(check.reason) + '</code></div>' : "";
+  const at = check.checked_at
+    ? '<div class="text-muted">прочитано: ' + escHtml(String(check.checked_at)) + '</div>'
+    : "";
+  return badge + '<div>' + escHtml(String(check.summary || "")) + '</div>' + code + at;
+}}
+
+function historyCount(value) {{
+  // `null` is "not known", and it is printed as such. Never as zero.
+  return (value === null || value === undefined)
+    ? '<span class="text-muted">—</span>'
+    : escHtml(String(value));
+}}
+
+function renderRecipientsTable(items, total) {{
   if (items.length === 0) {{
     document.getElementById("recipients-table").innerHTML =
       '<p class="text-muted p-3">Нет записей по заданному фильтру.</p>';
     return;
   }}
-  // EasyWeek has no lash records, no Altegio CRM history and no card types, so
-  // those columns showed em-dashes where an operator needed the things that DO
-  // exist here: on what grounds each row is in the snapshot, and what a manual
-  // inclusion overrode.
-  const easyweek = (provider || schemaProvider(PREVIEW_CONTEXT)) === "easyweek";
-  const cols = easyweek
-    ? ["Имя", "Телефон", "Статус", "Основание", "Причина исключения",
-       "Было исключено автоматически", "EasyWeek customer", "Лок. клиент"]
-    : ["Имя", "Телефон", "Статус", "Причина исключения",
-       "Ресничных", "Подтверждённых лаш", "До периода (CRM)",
-       "Услуги в периоде", "Лок. клиент"];
+  const cols = ["Имя", "Телефон", "Статус", "Основание", "Причина исключения",
+    "Было исключено автоматически", "Проверка истории", "Визитов в периоде",
+    "После периода", "До периода", "Будущая запись", "EasyWeek customer", "Лок. клиент"];
   const header = '<tr>' + cols.map(function(c) {{
     return '<th>' + escHtml(c) + '</th>';
   }}).join("") + '</tr>';
   const BASIS_LABELS = {{
-    // `earned_first_visit` is the DEFAULT basis, not a proof: the segmenter's
-    // excluded rows carry it too. So the sub-label for it is chosen by whether
-    // the durable source proof is actually recorded on the row.
     "earned_first_visit": ['<span class="badge bg-secondary">auto</span>', ""],
     "operator_manual_selection": ['<span class="badge bg-primary">manual</span>', "решение оператора (§37.1)"],
     "owner_test_account": ['<span class="badge bg-warning text-dark">test</span>', "тестовый аккаунт canary (§36.11)"],
   }};
-  const AUTO_PROOF_LABELS = ["первый визит не доказан", "первый визит доказан сегментатором"];
-  const rows = easyweek ? items.map(function(r) {{
+  const AUTO_PROOF_LABELS = ["локальное доказательство отсутствует", "локальное доказательство сегментатора"];
+  const rows = items.map(function(r) {{
     const seg = r.segment || {{}};
+    const check = r.history_check || null;
     const statusColor = r.status === "candidate" ? "success" : "secondary";
     const basis = BASIS_LABELS[r.recipient_basis] || ['<span class="badge bg-light text-dark">'
       + escHtml(String(r.recipient_basis || "—")) + '</span>', ""];
@@ -5109,25 +4437,14 @@ function renderRecipientsTable(items, total, provider) {{
       '<td>' + basis[0] + '<div class="text-muted small">' + escHtml(basisNote) + '</div></td>' +
       '<td><small>' + escHtml(r.excluded_reason || "—") + '</small></td>' +
       '<td><small>' + escHtml(r.auto_excluded_reason || "—") + '</small></td>' +
+      '<td><small>' + historyCell(check) + '</small></td>' +
+      '<td>' + historyCount(check ? check.completed_visits_in_period : null) + '</td>' +
+      '<td>' + historyCount(check ? check.completed_visits_after_period : null) + '</td>' +
+      '<td>' + historyCount(check ? check.completed_visits_before_period : null) + '</td>' +
+      '<td><small>' + (check ? escHtml(String(check.future_booking_text)) :
+        '<span class="text-muted">не проверено</span>') + '</small></td>' +
       '<td>' + bound + '</td>' +
       '<td>' + (seg.local_client_found ? "✓" : "—") + '</td>' +
-      '</tr>';
-  }}).join("") : items.map(function(r) {{
-    const seg = r.segment || {{}};
-    const statusColor = r.status === "candidate" ? "success" : "secondary";
-    const titles = (seg.service_titles_in_period || []).join(", ") || "—";
-    const localFound = seg.local_client_found ? "✓" : "—";
-    const beforeCrm = seg.total_records_before_period_any ?? seg.records_before_period ?? "?";
-    return '<tr>' +
-      '<td>' + escHtml(r.display_name || "") + '</td>' +
-      '<td>' + escHtml(r.phone_e164 || "") + '</td>' +
-      '<td><span class="badge bg-' + statusColor + '">' + escHtml(r.status || "") + '</span></td>' +
-      '<td><small>' + escHtml(r.excluded_reason || "") + '</small></td>' +
-      '<td>' + escHtml(String(seg.lash_records_in_period ?? "—")) + '</td>' +
-      '<td>' + escHtml(String(seg.confirmed_lash_records_in_period ?? "—")) + '</td>' +
-      '<td>' + escHtml(String(beforeCrm)) + '</td>' +
-      '<td><small>' + escHtml(titles) + '</small></td>' +
-      '<td>' + localFound + '</td>' +
       '</tr>';
   }}).join("");
   document.getElementById("recipients-table").innerHTML =
@@ -5141,195 +4458,10 @@ function renderRecipientsTable(items, total, provider) {{
 }}
 
 // ============================================================
-// Запуск кампании
+// Шаблон филиала EasyWeek
 // ============================================================
-async function runCampaign() {{
-  // Re-checked immediately before the confirm and the POST, not only when the
-  // button was drawn. Between those two moments the operator can change the
-  // period, the card type or the branch, and the recipients on screen would
-  // then belong to a different snapshot than the parameters being sent.
-  if (!PREVIEW_CONTEXT || !previewRunId || PREVIEW_CONTEXT.runId !== previewRunId) {{
-    setAlert("run-alert", "danger", "Сначала создайте preview.");
-    invalidatePreviewContext();
-    return;
-  }}
-  if (!mayRunFromPreview(PREVIEW_CONTEXT, currentScope(), snapshotSignature())) {{
-    setAlert("run-alert", "danger",
-      "Параметры формы больше не совпадают с построенным preview — запуск отменён. "
-      + "Постройте preview заново с текущими параметрами.");
-    invalidatePreviewContext();
-    return;
-  }}
-  // Явная проверка выбора типа карты лояльности — до confirm.
-  // Backend всё равно вернёт 422, но UX-слой должен помочь оператору раньше.
-  const cardTypeId = document.getElementById("f-card-type").value;
-  if (!cardTypeId) {{
-    setAlert("run-alert", "danger", "Выберите тип карты лояльности перед запуском кампании.");
-    return;
-  }}
-  if (!confirm("Запустить реальную рассылку? Это отправит WhatsApp-сообщения клиентам.")) return;
-
-  const payload = buildPayload();
-  if (!payload) return;
-  // One last look: `confirm` is modal, and the form cannot change while it is
-  // up — but the check costs nothing and the backend is not the only place
-  // that should refuse a mismatch.
-  if (!mayRunFromPreview(PREVIEW_CONTEXT, currentScope(), snapshotSignature())) {{
-    setAlert("run-alert", "danger", "Параметры изменились — запуск отменён.");
-    invalidatePreviewContext();
-    return;
-  }}
-  payload.source_preview_run_id = PREVIEW_CONTEXT.runId;
-
-  setAlert("run-alert", "", "");
-  document.getElementById("btn-run").disabled = true;
-
-  try {{
-    const resp = await fetch("/ops/campaigns/new-clients/run", {{
-      method: "POST",
-      headers: {{"Content-Type": "application/json"}},
-      body: JSON.stringify(payload),
-    }});
-    const data = await resp.json();
-    if (!resp.ok) {{
-      setAlert("run-alert", "danger", "Ошибка запуска: " + (data.detail || JSON.stringify(data)));
-      document.getElementById("btn-run").disabled = false;
-      return;
-    }}
-    runRunId = data.id;
-    setAlert("run-alert", "success",
-      "✅ Кампания принята в очередь! Run ID: " + runRunId +
-      ' <a href="/ops/campaigns/' + runRunId + '" target="_blank" class="alert-link">Открыть detail</a>');
-    startProgressPolling(runRunId);
-    document.getElementById("progress-section").classList.remove("d-none");
-  }} catch (e) {{
-    setAlert("run-alert", "danger", "Ошибка сети: " + e.message);
-    document.getElementById("btn-run").disabled = false;
-  }}
-}}
-
-// ============================================================
-// Progress polling
-// ============================================================
-function startProgressPolling(runId) {{
-  if (progressInterval) clearInterval(progressInterval);
-  pollProgress(runId);
-  progressInterval = setInterval(function () {{ pollProgress(runId); }}, 3000);
-}}
-
-async function pollProgress(runId) {{
-  try {{
-    const resp = await fetch("/ops/campaigns/runs/" + runId + "/progress");
-    if (!resp.ok) return;
-    const data = await resp.json();
-    renderProgress(data);
-    // Остановить polling при завершении
-    const done = data.status === "completed" || data.status === "failed";
-    if (done && progressInterval) {{
-      clearInterval(progressInterval);
-      progressInterval = null;
-    }}
-  }} catch (_) {{}}
-}}
-
-function renderProgress(data) {{
-  const p = data.progress || {{}};
-  const pct = Math.round((p.progress_pct || 0) * 100);
-  const bar = document.getElementById("progress-bar");
-  bar.style.width = pct + "%";
-  bar.textContent = pct + "%";
-  if (data.status === "completed") {{
-    bar.className = "progress-bar bg-success";
-  }} else if (data.status === "failed") {{
-    bar.className = "progress-bar bg-danger";
-  }}
-
-  const metrics = [
-    ["Всего", p.recipients_total || 0, "secondary"],
-    ["Done", p.recipients_done || 0, "success"],
-    ["In progress", p.recipients_in_progress || 0, "primary"],
-    ["Queued", p.recipients_queued || 0, "info"],
-    ["Failed pending", p.recipients_queue_failed_pending || 0, "warning"],
-    ["Cleanup failed", p.recipients_cleanup_failed || 0, "danger"],
-  ];
-  document.getElementById("progress-metrics").innerHTML = metrics.map(function(m) {{
-    return '<div class="col-auto"><div class="card border-' + m[2] +
-      ' text-center" style="min-width:100px"><div class="card-body p-2">' +
-      '<div class="fs-5 fw-bold text-' + m[2] + '">' + m[1] + '</div>' +
-      '<div class="small text-muted">' + escHtml(m[0]) + '</div>' +
-      '</div></div></div>';
-  }}).join("");
-
-  const isDone = data.status === "completed" || data.status === "failed";
-  document.getElementById("progress-status").textContent =
-    "Статус: " + (data.status || "") + (isDone ? " — polling остановлен" : " — обновление каждые 3 сек");
-
-  const err = (data.last_error || "") || ((data.execution_job || {{}}).last_error || "");
-  document.getElementById("progress-error").textContent = err ? ("Ошибка: " + err) : "";
-}}
-
-// ============================================================
-// Утилиты
-// ============================================================
-function isEasyWeek() {{
-  return document.getElementById("f-provider").value === "easyweek";
-}}
-
-// Show exactly the controls the chosen provider actually uses. The Altegio-only
-// ones are not merely irrelevant for EasyWeek — a loyalty card type or an
-// Altegio client id has no meaning there, and a field that does nothing invites
-// a wrong value.
-function onProviderChange() {{
-  const easyweek = isEasyWeek();
-  const provider = easyweek ? "easyweek" : "altegio";
-  // The first call happens during setup, to shape the form. Nothing changed,
-  // so nothing is invalidated — and in particular the `from_preview` the page
-  // was opened with survives to be loaded.
-  const switched = LAST_PROVIDER !== null && LAST_PROVIDER !== provider;
-  LAST_PROVIDER = provider;
-  document.querySelectorAll(".altegio-only").forEach(function(el) {{
-    el.classList.toggle("d-none", easyweek);
-  }});
-  document.querySelectorAll(".easyweek-only").forEach(function(el) {{
-    el.classList.toggle("d-none", !easyweek);
-  }});
-  // The preview on screen belongs to the provider it was built under, so a
-  // real switch stops it from describing anything. The saved run is untouched.
-  if (switched) invalidatePreviewContext();
-  applyRunAvailability();
-  const runNote = document.getElementById("easyweek-send-closed");
-  if (runNote) {{
-    runNote.classList.toggle("d-none", !easyweek);
-  }}
-
-  // Invalidate any in-flight outstanding-cards read, then hide and empty the
-  // panel at once rather than waiting for a response that may never come.
-  resetOutstandingPanel();
-
-  if (easyweek) {{
-    // Going out: the Altegio card list belongs to a provider that is no longer
-    // on screen, and a newer generation makes sure its answer cannot land.
-    CARD_TYPES_GENERATION += 1;
-    CARD_TYPES_STATE = {{state: "idle", scope: null}};
-    loadEasyWeekTemplateStatus();
-  }} else if (switched) {{
-    // Coming back from EasyWeek: both Altegio panels were cleared on the way
-    // out, so both are read again for whichever branch is selected now. On the
-    // initial call the ordinary setup below already does it.
-    const altegioCompany = document.getElementById("f-company");
-    if (altegioCompany && altegioCompany.value) loadOutstandingCards(altegioCompany.value);
-    loadCardTypes();
-  }}
-}}
-
-// Does THIS branch have the exact EasyWeek template row? Asked with
-// provider=easyweek and the branch's own company id, so a missing row is
-// reported as missing rather than answered with an Altegio one — the endpoint
-// refuses the cross-provider fallback, and this says so plainly.
 let TEMPLATE_GENERATION = 0;
 
-// Reasons the server can give, as sentences. The codes are stable; an operator
-// should not have to read them.
 const EW_TEMPLATE_REASONS = {{
   "branch_not_in_registry": "Филиал не настроен на сервере.",
   "branch_contract_not_approved":
@@ -5346,9 +4478,8 @@ async function loadEasyWeekTemplateStatus() {{
   const el = document.getElementById("ew-template-status");
   const nameEl = document.getElementById("ew-template-name");
   const langEl = document.getElementById("ew-template-language");
-  if (!el || !isEasyWeek()) return;
-  const companyEl = document.getElementById("f-ew-company");
-  const companyId = companyEl ? companyEl.value : "";
+  if (!el) return;
+  const companyId = currentScope().companyId;
   if (nameEl) nameEl.innerHTML = "—";
   if (langEl) langEl.innerHTML = "—";
   if (!companyId) {{
@@ -5357,8 +4488,6 @@ async function loadEasyWeekTemplateStatus() {{
   }}
   el.textContent = "⏳ Проверка шаблона филиала…";
 
-  // Its own token and its own scope: an answer for the branch the operator has
-  // just left must not describe the one they are looking at now.
   const token = ++TEMPLATE_GENERATION;
   const asked = {{provider: "easyweek", companyId: String(companyId)}};
 
@@ -5381,11 +4510,10 @@ async function loadEasyWeekTemplateStatus() {{
   if (data.configured !== true) {{
     const sentence = EW_TEMPLATE_REASONS[data.reason] || "Шаблон для этого филиала не настроен.";
     el.innerHTML = '<span class="text-danger">' + escHtml(sentence) + '</span>'
-      + '<div class="text-muted small">Отправка и так закрыта в §37.1; строку добавляет отдельный '
-      + 'reconciler после live-проверки Meta.</div>';
+      + '<div class="text-muted small">Отправка и так закрыта на этом экране; строку добавляет '
+      + 'отдельный reconciler после live-проверки Meta.</div>';
     return;
   }}
-  // Only a proven row gets to put a name on the screen.
   if (nameEl) nameEl.innerHTML = '<code>' + escHtml(String(data.meta_template_name)) + '</code>';
   if (langEl) langEl.innerHTML = '<code>' + escHtml(String(data.language)) + '</code>';
   el.innerHTML = '<span class="text-success">Шаблон филиала доказан:</span> <code>'
@@ -5393,107 +4521,23 @@ async function loadEasyWeekTemplateStatus() {{
     + escHtml(String(data.provider)) + '</code>';
 }}
 
-// May an Altegio preview be built right now? The card type has to be a real,
-// chosen one: the campaign issues a loyalty card, and "none" is not a card.
-//
-//   "ready"          — a live list for this very branch, or a loaded snapshot's
-//                      own frozen card
-//   "loading"        — the list is still on its way; asking now would send null
-//   "failed"/"empty" — nothing to choose from, and the operator must be told
-//   "stale"          — the list belongs to another branch or to a preview that
-//                      has since been thrown away, so it proves nothing
-//
-// The last one is the subtle case: the synthetic «из preview» option a prefill
-// adds looks like a loaded list, but once its PREVIEW_CONTEXT is gone it is a
-// leftover, not a choice.
-function cardTypesStatus() {{
-  if (isEasyWeek()) return "not-applicable";
-  const here = currentScope();
-  const scope = CARD_TYPES_STATE.scope;
-  const sameScope = !!scope && scope.provider === here.provider
-    && String(scope.companyId) === String(here.companyId);
-  if (CARD_TYPES_STATE.state === "snapshot") {{
-    return (PREVIEW_CONTEXT && sameScope) ? "ready" : "stale";
-  }}
-  if (!sameScope) return "stale";
-  if (CARD_TYPES_STATE.state === "loaded") return "ready";
-  if (CARD_TYPES_STATE.state === "loading") return "loading";
-  if (CARD_TYPES_STATE.state === "failed") return "failed";
-  if (CARD_TYPES_STATE.state === "empty") return "empty";
-  return "stale";
-}}
-
-// The recipients spinner, owned by one place so that invalidation can put it
-// out. Forbidding a stale request to hide it is only half the rule: without
-// this the spinner would be left running forever by the very invalidation that
-// revoked the request underneath it.
+// ============================================================
+// Утилиты
+// ============================================================
 function setRecipientsLoading(busy) {{
   const loading = document.getElementById("recipients-loading");
   if (loading) loading.classList.toggle("d-none", !busy);
 }}
 
-// The outstanding-cards panel, taken down and revoked. The three places that
-// used to repeat these lines — provider switch, branch switch, and now the
-// prefill that selects the run's own branch — mean the same thing by them.
-function resetOutstandingPanel() {{
-  OUTSTANDING_GENERATION += 1;
-  OUTSTANDING_SCOPE = null;
-  const section = document.getElementById("outstanding-cards-section");
-  if (section) section.classList.add("d-none");
-  const table = document.getElementById("outstanding-cards-table");
-  if (table) table.innerHTML = "";
-  const badge = document.getElementById("outstanding-count-badge");
-  if (badge) badge.textContent = "";
-  const deleteResult = document.getElementById("outstanding-delete-result");
-  if (deleteResult) deleteResult.innerHTML = "";
-  // Disabled until a list for THIS branch has actually loaded and set a scope.
-  // An enabled button over an empty or stale table is the dangerous state.
-  const deleteBtn = document.getElementById("btn-delete-outstanding");
-  if (deleteBtn) deleteBtn.disabled = true;
-}}
-
-// Back to being an ordinary Altegio page: no snapshot, a live card list and the
-// current branch's outstanding cards. Used when a from-preview load is refused,
-// so a rejected link does not leave a page that can no longer do anything.
-function returnToOrdinaryAltegioPage() {{
-  if (isEasyWeek()) return;
-  const companyId = document.getElementById("f-company").value;
-  CARD_TYPES_STATE = {{state: "idle", scope: null}};
-  loadCardTypes();
-  resetOutstandingPanel();
-  loadOutstandingCards(companyId);
-}}
-
-// An edited snapshot parameter. What is on screen was built from the old one,
-// and what is in flight was asked for the old one, so both go — and the
-// decision deliberately does not depend on a PREVIEW_CONTEXT existing, because
-// the dangerous moment is exactly the one where a request is still running and
-// there is no context yet.
 function onSnapshotFieldChange() {{
   const now = snapshotSignature();
   const inFlightStale = PREVIEW_IN_FLIGHT !== null &&
     !(PREVIEW_IN_FLIGHT.signature && signatureMatches(PREVIEW_IN_FLIGHT.signature, now));
   const shownStale = PREVIEW_CONTEXT !== null &&
     !signatureMatches(PREVIEW_CONTEXT.signature, now);
-  if (inFlightStale || shownStale) {{
-    invalidatePreviewContext();
-  }} else {{
-    applyRunAvailability();
-  }}
+  if (inFlightStale || shownStale) invalidatePreviewContext();
 }}
 
-// The Run button, offered from exactly one place so the rule cannot drift.
-function applyRunAvailability() {{
-  const btn = document.getElementById("btn-run");
-  if (!btn) return;
-  const allowed = mayRunFromPreview(PREVIEW_CONTEXT, currentScope(), snapshotSignature());
-  btn.disabled = !allowed;
-  // EasyWeek never gets the button at all: the path behind it is closed.
-  btn.classList.toggle("d-none", currentScope().provider === "easyweek");
-}}
-
-// Is the page waiting for a preview? The spinner and the Create button say so,
-// and exactly one place decides it.
 function setPreviewBusy(busy) {{
   const spinner = document.getElementById("preview-spinner");
   if (spinner) spinner.classList.toggle("d-none", !busy);
@@ -5501,36 +4545,15 @@ function setPreviewBusy(busy) {{
   if (button) button.disabled = busy;
 }}
 
-// The from-preview prefill freezes the fields the loaded snapshot fixed.
-// Anything that takes that preview away has to give them back, or the operator
-// is left with a form they cannot edit and nothing on screen to explain why.
-// Each field returns to the state it would have had on a fresh page, which is
-// not simply "enabled": follow-up details follow their checkbox, and the card
-// type stays shut until a branch's types have actually loaded.
+// The fields a loaded snapshot froze come back when it goes away, or the
+// operator is left with a form they cannot edit and nothing to explain why.
 function unlockSnapshotFields() {{
-  for (const id of ["f-company", "f-period-start", "f-period-end", "f-attribution"]) {{
+  for (const id of ["f-ew-company", "f-period-start", "f-period-end"]) {{
     const el = document.getElementById(id);
     if (el) el.disabled = false;
   }}
-  const followupEnabled = document.getElementById("f-followup-enabled");
-  if (followupEnabled) followupEnabled.disabled = false;
-  const enabled = !!(followupEnabled && followupEnabled.checked);
-  for (const id of ["f-followup-delay", "f-followup-policy", "f-followup-template"]) {{
-    const el = document.getElementById(id);
-    if (el) el.disabled = !enabled;
-  }}
-  const cardSelect = document.getElementById("f-card-type");
-  if (cardSelect) {{
-    // Not "does an option happen to be there": the «из preview» option a
-    // prefill synthesises would pass that test and hand the operator a select
-    // holding one card that no longer belongs to anything.
-    cardSelect.disabled = cardTypesStatus() !== "ready";
-  }}
 }}
 
-// Take the preview off the screen. Kept apart from `invalidatePreviewContext`
-// because a rejected prefill needs exactly this WITHOUT losing the alert that
-// explains the rejection.
 function resetPreviewSurface() {{
   PREVIEW_CONTEXT = null;
   previewRunId = null;
@@ -5543,122 +4566,48 @@ function resetPreviewSurface() {{
   if (links) links.innerHTML = "";
   const breakdown = document.getElementById("excluded-breakdown");
   if (breakdown) breakdown.innerHTML = "";
+  const history = document.getElementById("history-summary");
+  if (history) history.innerHTML = "";
   unlockSnapshotFields();
-  // Whatever was in flight no longer owns anything, so the page is idle. A new
-  // request that starts right after this raises the spinner again itself.
   setPreviewBusy(false);
-  // Recipients belong to the preview that is going away. Revoke the read AND
-  // put its spinner out: refusing to let the old request hide it would leave it
-  // running forever.
   RECIPIENTS_GENERATION += 1;
   setRecipientsLoading(false);
-  applyRunAvailability();
 }}
 
-// Forget the preview on screen without touching the saved run. Called whenever
-// the screen stops describing it: another provider, another branch, an edited
-// snapshot field, a new preview. The CampaignRun itself stays in the database.
-function takeDownPreview() {{
-  // Moving the clock revokes everything in flight at once — preview, prefill,
-  // card types, recipients — so none of them can come back and paint over a
-  // page that has moved on. What the card select means afterwards is NOT
-  // decided here: that is the difference between the two callers below, and it
-  // is the whole reason they are two functions.
+// Forget the preview on screen without touching the saved run.
+function invalidatePreviewContext() {{
   PAGE_EPOCH += 1;
   resetPreviewSurface();
   setAlert("preview-alert", "", "");
 }}
 
-// The select is showing a card that a snapshot froze, and that snapshot is
-// gone. The card is a leftover, not a list to choose from, so a real one is
-// fetched. A page whose list was already live keeps it: this is a recovery, not
-// a reload after every takedown.
-function recoverLiveCardTypes() {{
-  if (isEasyWeek()) return;
-  if (CARD_TYPES_STATE.state !== "snapshot") return;
-  CARD_TYPES_STATE = {{state: "idle", scope: null}};
-  loadCardTypes();
-}}
-
-// Discard the preview on screen with nothing replacing it: a provider switch, a
-// branch change, an edited parameter, a refused run.
-function invalidatePreviewContext() {{
-  takeDownPreview();
-  recoverLiveCardTypes();
-}}
-
-// Discard the preview on screen because a NEW request is replacing it. The same
-// takedown, with one deliberate difference: when the card in the outgoing
-// request came from a snapshot's frozen select, that card is carried over
-// rather than discarded and re-fetched.
-//
-// Fetching here is what broke repeat previews from an open `?from_preview=`.
-// The reload blanked the select synchronously, between the payload being built
-// and the signature being read — so the POST carried the frozen card while the
-// signature carried none, and the answer was either thrown away or accepted as
-// a preview whose Run could never be offered.
-function revokePreviewFor(captured) {{
-  takeDownPreview();
-  if (captured.fromFrozenSnapshot) {{
-    // The replacement already holds this card, in its payload and in its
-    // signature. The select keeps showing it, and no list is fetched.
-    CARD_TYPES_STATE = {{state: "snapshot", scope: captured.scope}};
-    return;
-  }}
-  recoverLiveCardTypes();
-}}
-
 function buildPayload() {{
-  // ВАЖНО: эта функция читает значения полей через JS .value — включая disabled элементы.
-  // HTML form submit НЕ используется. Disabled поля не теряются из payload.
-  // Это позволяет lock-логике prefill блокировать UI, но включать зафиксированные
-  // значения из preview-снимка в JSON-запрос к backend.
-  const easyweek = isEasyWeek();
-  const companyId = easyweek
-    ? parseInt(document.getElementById("f-ew-company").value, 10)
-    : parseInt(document.getElementById("f-company").value, 10);
-  // Altegio: location_id == company_id (один dropdown для обоих).
-  // EasyWeek: филиал определяется сервером по company_id через registry —
-  // location UUID в запрос не попадает.
-  const locationId = easyweek ? null : companyId;
-  const cardTypeEl = document.getElementById("f-card-type");
-  const cardTypeId = cardTypeEl.value || null;
+  // Reads values through JS `.value`, including disabled elements, so a frozen
+  // snapshot's own values still reach the request.
+  const companyId = parseInt(document.getElementById("f-ew-company").value, 10);
   const periodStartDate = document.getElementById("f-period-start").value;
   const periodEndDate = document.getElementById("f-period-end").value;
-  const attribution = parseInt(document.getElementById("f-attribution").value, 10) || 30;
 
   if (!periodStartDate || !periodEndDate) {{
     alert("Укажите период.");
     return null;
   }}
   if (!companyId || isNaN(companyId)) {{
-    alert("Выберите кабинет / филиал.");
+    alert("Выберите филиал EasyWeek.");
     return null;
   }}
 
-  // Follow-up настройки (Altegio-only: для EasyWeek follow-up закрыт)
-  const followupEnabled = !easyweek && document.getElementById("f-followup-enabled").checked;
-  const followupDelay = parseInt(document.getElementById("f-followup-delay").value, 10) || null;
-  const followupPolicy = document.getElementById("f-followup-policy").value || null;
-  // Если не указан — подставить дефолт по company
-  const fuTemplateEl = document.getElementById("f-followup-template");
-  const followupTemplate = (fuTemplateEl.value && fuTemplateEl.value.trim())
-    || COMPANY_FOLLOWUP_TEMPLATES[String(companyId)]
-    || null;
-
-  // period_end — конец дня (включительно)
+  // The provider is stated, not read off a control: there is no control.
+  // EasyWeek has no numeric location id and no loyalty card, and follow-up is
+  // a separate §46 decision, so none of those are sent.
   return {{
-    provider: document.getElementById("f-provider").value,
+    provider: "easyweek",
     company_id: companyId,
-    location_id: locationId,
-    card_type_id: easyweek ? null : cardTypeId,
+    location_id: null,
+    card_type_id: null,
     period_start: periodStartDate + "T00:00:00Z",
     period_end: periodEndDate + "T23:59:59Z",
-    attribution_window_days: attribution,
-    followup_enabled: followupEnabled,
-    followup_delay_days: followupEnabled ? followupDelay : null,
-    followup_policy: followupEnabled ? followupPolicy : null,
-    followup_template_name: followupEnabled ? followupTemplate : null,
+    followup_enabled: false,
   }};
 }}
 
@@ -5675,210 +4624,6 @@ function escHtml(s) {{
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
-}}
-
-// ---------------------------------------------------------------------------
-// Outstanding cards (previous-period loyalty cards cleanup)
-// ---------------------------------------------------------------------------
-
-// Bumped for EVERY load, not only on a provider change. Two branches in a row
-// otherwise share one generation, so a slow answer for the previous company can
-// still repaint the screen of the current one — and the panel it repaints is
-// the one that deletes real loyalty cards.
-let OUTSTANDING_GENERATION = 0;
-
-// What the table on screen is actually showing. Checked again immediately
-// before Delete, because "the list I looked at" and "the branch selected now"
-// are two different facts, and only the first one describes what would be
-// deleted.
-let OUTSTANDING_SCOPE = null;
-
-async function loadOutstandingCards(companyId) {{
-  const section = document.getElementById("outstanding-cards-section");
-  const tableEl = document.getElementById("outstanding-cards-table");
-  const badge   = document.getElementById("outstanding-count-badge");
-  section.classList.add("d-none");
-  tableEl.innerHTML = "";
-  OUTSTANDING_SCOPE = null;
-  const deleteBtnEl = document.getElementById("btn-delete-outstanding");
-  if (deleteBtnEl) deleteBtnEl.disabled = true;
-
-  // Loyalty cards are an Altegio concept. EasyWeek has none, so there is
-  // nothing to read and nothing to offer deleting.
-  if (isEasyWeek()) return {{ok: true, state: "empty", count: 0}};
-  if (!companyId) return {{ok: true, state: "empty", count: 0}};
-
-  const generation = ++OUTSTANDING_GENERATION;
-  const scope = {{provider: "altegio", companyId: String(companyId)}};
-  OUTSTANDING_SCOPE = null;
-  let data;
-  try {{
-    const resp = await fetch(
-      "/ops/campaigns/outstanding-cards?campaign_code=new_clients_monthly&company_id="
-        + companyId + "&provider=altegio"
-    );
-    if (!resp.ok) {{
-      return {{ok: false, state: "failed", error: resp.statusText}};
-    }}
-    data = await resp.json();
-  }} catch (e) {{
-    return {{ok: false, state: "failed", error: String(e)}};
-  }}
-
-  // Usable only if this is still the newest request AND the selection has not
-  // moved underneath it. Either check alone lets a late answer for another
-  // branch paint the current one.
-  const currentCompany = String(document.getElementById("f-company").value || "");
-  if (generation !== OUTSTANDING_GENERATION || isEasyWeek() || currentCompany !== scope.companyId) {{
-    return {{ok: true, state: "empty", count: 0}};
-  }}
-
-  if (!data.cards || data.cards.length === 0) {{
-    return {{ok: true, state: "empty", count: 0}};
-  }}
-
-  // From here the table on screen belongs to this scope, and Delete may only
-  // act within it. Until this line runs — an empty list, an error, a stale
-  // answer — the button stays disabled.
-  OUTSTANDING_SCOPE = scope;
-  const okDeleteBtn = document.getElementById("btn-delete-outstanding");
-  if (okDeleteBtn) okDeleteBtn.disabled = false;
-
-  badge.textContent = data.cards.length + " карт";
-  section.classList.remove("d-none");
-
-  let html = '<table class="table table-sm table-bordered mb-0">'
-    + '<thead><tr>'
-    + '<th style="width:2em"><input type="checkbox" id="oc-check-all" checked '
-    + '  onchange="outstandingSelectAll(this.checked)"></th>'
-    + '<th>Клиент</th><th>Телефон</th><th>Карта №</th><th>Период</th>'
-    + '</tr></thead><tbody>';
-
-  for (const c of data.cards) {{
-    const period = c.period_start ? c.period_start.substring(0, 7) : "—";
-    html += '<tr>'
-      + '<td><input type="checkbox" class="oc-check" data-recipient="' + c.recipient_id + '" checked></td>'
-      + '<td>' + escHtml(c.display_name || "—") + '</td>'
-      + '<td>' + escHtml(c.phone_e164) + '</td>'
-      + '<td><code>' + escHtml(c.loyalty_card_number || c.loyalty_card_id) + '</code></td>'
-      + '<td>' + escHtml(period) + '</td>'
-      + '</tr>';
-  }}
-  html += '</tbody></table>';
-  tableEl.innerHTML = html;
-  return {{ok: true, state: "loaded", count: data.cards.length}};
-}}
-
-function outstandingSelectAll(checked) {{
-  document.querySelectorAll(".oc-check").forEach(cb => cb.checked = checked);
-  const all = document.getElementById("oc-check-all");
-  if (all) all.checked = checked;
-}}
-
-async function deleteOutstandingCards() {{
-  // Checked here, not only by hiding the button: this call deletes real
-  // loyalty cards, and a stale click or a scripted one must not reach it while
-  // the form is on a provider that has no cards at all.
-  if (isEasyWeek()) {{
-    setAlert("outstanding-delete-result", "warning",
-      "Карты лояльности относятся только к Altegio. Для EasyWeek очистка недоступна.");
-    return;
-  }}
-  const btn = document.getElementById("btn-delete-outstanding");
-  if (btn.disabled) return;
-
-  const selectedBoxes = Array.from(document.querySelectorAll(".oc-check:checked"));
-  if (selectedBoxes.length === 0) {{
-    setAlert("outstanding-delete-result", "warning", "Выберите хотя бы одну карту для удаления.");
-    return;
-  }}
-
-  const excludedIds = Array.from(document.querySelectorAll(".oc-check:not(:checked)"))
-    .map(cb => parseInt(cb.dataset.recipient, 10));
-  const companyId = parseInt(document.getElementById("f-company").value, 10);
-
-  // The rows on screen were loaded for one branch. If the selection has moved
-  // since, deleting would send THIS branch's id with THAT branch's exclusions —
-  // which is how the wrong cards get deleted. Fail closed and make the operator
-  // reload.
-  if (!OUTSTANDING_SCOPE
-      || OUTSTANDING_SCOPE.provider !== "altegio"
-      || OUTSTANDING_SCOPE.companyId !== String(companyId)) {{
-    setAlert("outstanding-delete-result", "warning",
-      "Список карт относится к другому филиалу или провайдеру. Загрузите список заново "
-      + "перед удалением.");
-    return;
-  }}
-
-  btn.disabled = true;
-  btn.textContent = "⏳ Удаление…";
-  setAlert("outstanding-delete-result", "info", "Удаляем выбранные карты...");
-
-  let deleteSucceeded = false;
-  let alertMsg = "";
-  let alertType = "success";
-
-  try {{
-    const resp = await fetch("/ops/campaigns/bulk-delete-cards", {{
-      method: "POST",
-      headers: {{"Content-Type": "application/json"}},
-      body: JSON.stringify({{
-        provider: "altegio",
-        campaign_code: "new_clients_monthly",
-        company_id: companyId,
-        exclude_recipient_ids: excludedIds,
-      }}),
-    }});
-    if (!resp.ok) {{
-      let detail = resp.statusText;
-      try {{ const err = await resp.json(); detail = err.detail || detail; }} catch (_) {{}}
-      setAlert("outstanding-delete-result", "danger",
-        "Не удалось удалить карты. " + escHtml(String(detail)));
-      return;
-    }}
-    const data = await resp.json();
-    deleteSucceeded = true;
-
-    const msg = "Удалено: " + data.deleted_count
-      + ", ошибок: " + data.failed_count
-      + ", пропущено: " + data.skipped_count;
-    alertType = data.failed_count > 0 ? "warning" : "success";
-    alertMsg = escHtml(msg);
-    if (data.failed_count > 0) {{
-      const failDetails = (data.failed || []).map(function(f) {{
-        const cardId = f.card_id || f.loyalty_card_id || "";
-        return "card_id=" + escHtml(String(cardId))
-          + " recipient=" + escHtml(String(f.recipient_id))
-          + ": " + escHtml(String(f.error));
-      }}).join("; ");
-      if (failDetails) alertMsg += "<br><small>" + failDetails + "</small>";
-    }}
-    setAlert("outstanding-delete-result", alertType, alertMsg);
-
-    if (data.deleted_count > 0) {{
-      const reloadResult = await loadOutstandingCards(companyId);
-      if (reloadResult.ok && reloadResult.state === "empty") {{
-        setAlert("outstanding-delete-result", alertType,
-          alertMsg + "<br><small>Нет карт для удаления.</small>");
-      }} else if (!reloadResult.ok) {{
-        const reloadWarning = "<br><small>Карты удалены, но список не удалось обновить. Обновите страницу."
-          + (reloadResult.error ? " (" + escHtml(reloadResult.error) + ")" : "")
-          + "</small>";
-        setAlert("outstanding-delete-result", "warning", alertMsg + reloadWarning);
-      }}
-    }}
-  }} catch (e) {{
-    if (deleteSucceeded) {{
-      const reloadWarning = "<br><small>Карты удалены, но список не удалось обновить. Обновите страницу.</small>";
-      setAlert("outstanding-delete-result", "warning",
-        (alertMsg || "") + reloadWarning);
-    }} else {{
-      setAlert("outstanding-delete-result", "danger", "Ошибка запроса: " + escHtml(String(e)));
-    }}
-  }} finally {{
-    btn.disabled = false;
-    btn.textContent = "🗑️ Удалить выбранные";
-  }}
 }}
 </script>
 """
@@ -6122,13 +4867,16 @@ async def ops_campaign_run_detail(request: Request, run_id: int) -> str:
 """
     elif run.mode == "preview" and run.status == "completed" and used_as_source:
         # Snapshot used by send-real — discard/delete/edit all forbidden by backend
-        preview_actions_block = f"""
-<div class="alert alert-warning d-flex align-items-center gap-3 mb-3 flex-wrap">
-  <span>Preview уже использован для send-real. Редактирование snapshot и удаление заблокированы.</span>
-  <a href="/ops/campaigns/new-clients?from_preview={run_id}"
-     class="btn btn-success btn-sm">▶ Run again</a>
-</div>
-"""
+        # §47.2: no "Run again". A new mailing is created through EasyWeek only,
+        # and re-running this snapshot would create an Altegio campaign from Ops.
+        # The snapshot itself stays fully readable below.
+        preview_actions_block = (
+            '<div class="alert alert-warning mb-3">'
+            "Preview уже использован для send-real. Редактирование snapshot и удаление заблокированы. "
+            "Повторный запуск из Ops недоступен: новая рассылка создаётся только через EasyWeek. "
+            "Состав, получатели и отчёт этой рассылки доступны для просмотра ниже."
+            "</div>"
+        )
     elif run.mode == "preview" and run.status == "completed" and canary_locked:
         # Editing or deleting this preview would not undo a created or paid
         # voucher — it would make the delivery and the refund unprovable and
@@ -6147,21 +4895,24 @@ async def ops_campaign_run_detail(request: Request, run_id: int) -> str:
 """
     elif run.mode == "preview" and run.status == "completed":
         is_easyweek = run.provider == PROVIDER_EASYWEEK
-        # The ordinary EasyWeek send-real path is closed, so there is nothing to
-        # run this preview as. Offering a button that answers 409 only teaches
-        # an operator to click through refusals.
+        # §47.2: neither provider gets a run button here. EasyWeek's send path is
+        # closed and lives in «Ваучеры»; Altegio's would create a new campaign
+        # from Ops, which this revision removes. An EasyWeek preview can still be
+        # opened in the editor — that is reading and editing a snapshot, not
+        # starting a send — and an Altegio snapshot stays readable as history.
         run_button = (
-            ""
+            f'<a href="/ops/campaigns/new-clients?from_preview={run_id}"'
+            ' class="btn btn-outline-primary btn-sm">Открыть preview</a>'
             if is_easyweek
-            else (
-                f'<a href="/ops/campaigns/new-clients?from_preview={run_id}"'
-                ' class="btn btn-success btn-sm">▶ Run from preview</a>'
-            )
+            else ""
         )
         lead = (
             "Preview создан; состав можно редактировать. Подготовка ваучерной рассылки — в разделе «Ваучеры»."
             if is_easyweek
-            else "Это preview-run. Запустите send-real или отредактируйте snapshot."
+            else (
+                "Это исторический preview-run Altegio. Доступен просмотр состава, получателей и отчёта; "
+                "новая рассылка создаётся только через EasyWeek."
+            )
         )
         add_label = "➕ Add recipient"
         # §36.11 and §37.1 are two different decisions with two different
@@ -7060,6 +5811,42 @@ async function recomputeStats(runId) {{
 # ---------------------------------------------------------------------------
 
 
+def _history_check_cell(recipient: CampaignRecipient) -> str:
+    """One row's §47.1 live history check, as the operator reads it.
+
+    The sentence itself is built by the server-side view shared with the
+    recipients JSON and the preview page, so three surfaces cannot come to
+    disagree about what a row's history says. A count that was never proven
+    prints as an em dash; it is never shown as zero, and "not checked" is never
+    shown in the colour of "checked and refused".
+    """
+    view = history_check_view((recipient.meta or {}).get(PREVIEW_HISTORY_META_KEY))
+    if view is None:
+        return '<span class="text-muted small">не проверялась</span>'
+    if view["verified"]:
+        badge = '<span class="badge bg-success">подтверждено</span>'
+    elif view["proven_exclusion"]:
+        badge = '<span class="badge bg-warning text-dark">исключено</span>'
+    else:
+        badge = '<span class="badge bg-secondary">не проверено</span>'
+
+    def number(key: str) -> str:
+        value = view[key]
+        return "—" if value is None else str(value)
+
+    counts = (
+        f'<div class="small text-muted">в периоде: {number("completed_visits_in_period")}'
+        f" · после периода: {number('completed_visits_after_period')}"
+        f" · до периода: {number('completed_visits_before_period')}"
+        f" · будущая запись: {_esc(str(view['future_booking_text']))}</div>"
+    )
+    code = f'<div class="small text-muted"><code>{_esc(str(view["reason"]))}</code></div>' if view["reason"] else ""
+    read_at = (
+        f'<div class="small text-muted">прочитано: {_esc(str(view["checked_at"]))}</div>' if view["checked_at"] else ""
+    )
+    return f'{badge}<div class="small">{_esc(str(view["summary"]))}</div>{counts}{code}{read_at}'
+
+
 @router.get("/campaigns/{run_id}/recipients", response_class=HTMLResponse)
 async def ops_campaign_recipients(request: Request, run_id: int) -> str:
     tz = _local_tz()
@@ -7156,6 +5943,12 @@ async def ops_campaign_recipients(request: Request, run_id: int) -> str:
             # what the segmenter had decided before an operator overrode it.
             # Collapsing any two of them would lose which is which.
             "Было исключено автоматически",
+            # §47.1. What the live read of this row's own booking history found
+            # when the snapshot was created: the visit counts, whether anything
+            # was booked ahead, or the named reason it could not be checked.
+            # Read back from the row, never recomputed — opening a historical
+            # snapshot must not start a new check.
+            "Проверка истории",
             "EasyWeek customer",
             "Лок. клиент",
         ]
@@ -7205,6 +5998,7 @@ async def ops_campaign_recipients(request: Request, run_id: int) -> str:
                 _basis_badge(r, with_audit_column=True, easyweek_proof_note=True),
                 _excluded_reason_cell(r.excluded_reason),
                 _excluded_reason_cell(r.auto_excluded_reason),
+                _history_check_cell(r),
                 # Presence only: the customer UUID is never rendered.
                 "✓" if r.easyweek_customer_uuid is not None else "—",
                 "✓" if r.local_client_found else "—",

@@ -10,6 +10,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.altegio_loyalty import AltegioLoyaltyClient
 from altegio_bot.campaigns.contracts import ClientCandidate, ClientSnapshot
+from altegio_bot.campaigns.easyweek_customer_history import (
+    FirstVisitHistoryFacts,
+    LiveProofDisposition,
+)
+from altegio_bot.campaigns.easyweek_eligibility import REGISTRY_UNAVAILABLE
+from altegio_bot.campaigns.easyweek_preview_history import (
+    HISTORY_CHECK_NOT_ATTEMPTED,
+    PREVIEW_HISTORY_META_KEY,
+    PreviewCandidate,
+    PreviewHistoryOutcome,
+    verify_preview_candidates,
+)
 from altegio_bot.campaigns.easyweek_zero_visit import ZERO_VISIT_SOURCE_META_KEY
 from altegio_bot.campaigns.loyalty_cleanup import (
     cleanup_campaign_cards,
@@ -26,6 +38,7 @@ from altegio_bot.campaigns.provider import (
 )
 from altegio_bot.campaigns.source import find_candidates_for_provider
 from altegio_bot.db import SessionLocal
+from altegio_bot.easyweek_locations import configured_easyweek_locations
 from altegio_bot.message_planner import add_job, make_dedupe_key
 from altegio_bot.models.models import (
     PROVIDER_ALTEGIO,
@@ -218,6 +231,24 @@ async def _mark_run_failed(run_id: int, error: str) -> None:
             run.completed_at = utcnow()
 
 
+def _recipient_meta(candidate: ClientCandidate) -> dict[str, object]:
+    """The row's own diagnostics: ids, counters and stable codes, never payloads.
+
+    Two independent keys, because they answer two different questions and a row
+    may legitimately have one, the other or neither. The zero-counter binding
+    says which delivery a diagnostic row was attributed to. The §47.1 history
+    facts say what EasyWeek currently reports about this candidate's visits —
+    kept on an excluded row as well as a published one, so an operator can see
+    WHY without a second live read.
+    """
+    meta: dict[str, object] = {}
+    if candidate.easyweek_zero_visit_source is not None:
+        meta[ZERO_VISIT_SOURCE_META_KEY] = candidate.easyweek_zero_visit_source
+    if candidate.easyweek_preview_history is not None:
+        meta[PREVIEW_HISTORY_META_KEY] = candidate.easyweek_preview_history
+    return meta
+
+
 def _build_recipient(
     run_id: int,
     provider: str,
@@ -251,15 +282,10 @@ def _build_recipient(
         source_booking_uuid=candidate.source_booking_uuid,
         source_visits_total=candidate.source_visits_total,
         source_visits_total_updated_at=candidate.source_visits_total_updated_at,
-        # Only the zero-counter diagnostic has one, and only on the preview that
-        # created the row: it says which delivery and which record this row was
-        # attributed to, so opening it later re-proves that chain instead of
-        # re-deriving a new one. Ids only — never a payload, a phone or a UUID.
-        meta=(
-            {ZERO_VISIT_SOURCE_META_KEY: candidate.easyweek_zero_visit_source}
-            if candidate.easyweek_zero_visit_source is not None
-            else {}
-        ),
+        # The row's own diagnostics, and only ever on the preview that created
+        # it: see `_recipient_meta`. Ids, counters and stable codes — never a
+        # payload, a phone or a UUID.
+        meta=_recipient_meta(candidate),
     )
     return recipient
 
@@ -317,6 +343,86 @@ def _update_run_exclusion_counters(
             run.excluded_returned_after_visit += 1
 
 
+async def _verify_easyweek_candidates(
+    candidates: list[ClientCandidate],
+    *,
+    company_id: int,
+    period_start: datetime,
+    period_end: datetime,
+    cutoff: datetime,
+) -> PreviewHistoryOutcome | None:
+    """§47.1: re-prove every preliminary automatic candidate before publishing it.
+
+    Returns ``None`` only when there was nothing to verify: no row in this
+    preview claimed a proven first visit, so no EasyWeek request is made at all.
+    Rows the segmenter had already excluded — including the zero-counter
+    diagnostic — are not candidates and are left exactly as they are: this phase
+    narrows the automatic audience and never widens it, so an excluded row can
+    neither be revived here nor have its reason overwritten.
+
+    Every verdict is written back onto the candidate itself:
+
+    * verified — the row keeps its durable proof and stays in the audience, with
+      the live facts recorded beside it;
+    * a proven business exclusion, or any technical uncertainty — the row is
+      excluded with the reason the check reported, and keeps both its source
+      binding and the facts, so the exclusion can be investigated later without
+      reading anybody's history again.
+
+    The source binding is deliberately NOT cleared on exclusion. It names which
+    booking the row was attributed to, which is the first thing an operator needs
+    in order to look at the right person; the row is skipped, so no constraint
+    and no downstream path reads it as a published first-visit proof.
+    """
+    registry = configured_easyweek_locations()
+    location = registry.locations.get(company_id) if registry.ready else None
+    by_client: dict[int, ClientCandidate] = {}
+    pending: list[PreviewCandidate] = []
+    for candidate in candidates:
+        if candidate.excluded_reason is not None or candidate.source_booking_uuid is None:
+            continue
+        client_id = candidate.client.id
+        if client_id is None:  # pragma: no cover - the segmenter always resolves one
+            continue
+        by_client[client_id] = candidate
+        pending.append(PreviewCandidate(client_id=client_id, booking_uuid=candidate.source_booking_uuid))
+    if not pending:
+        return None
+    if location is None:
+        # The branch left the registry between segmentation and this phase. The
+        # source booking cannot be bound to a location UUID, so nothing can be
+        # verified and nothing is published as verified.
+        outcome = PreviewHistoryOutcome(cutoff=cutoff, started_at=cutoff, finished_at=utcnow())
+        for client_id, candidate in sorted(by_client.items()):
+            facts = FirstVisitHistoryFacts(
+                disposition=LiveProofDisposition.PERMANENT_REFUSAL,
+                reason=REGISTRY_UNAVAILABLE,
+                checked_at=outcome.finished_at,
+            )
+            outcome.facts[client_id] = facts
+            outcome.coverage["history_checked_candidates"] += 1
+            outcome.coverage["history_unverified_candidates"] += 1
+            outcome.reason_counts[REGISTRY_UNAVAILABLE] += 1
+            candidate.excluded_reason = REGISTRY_UNAVAILABLE
+            candidate.easyweek_preview_history = facts.as_safe_dict()
+        return outcome
+
+    outcome = await verify_preview_candidates(
+        pending,
+        location=location,
+        period_start=period_start,
+        period_end=period_end,
+        cutoff=cutoff,
+    )
+    for client_id, facts in outcome.facts.items():
+        candidate = by_client[client_id]
+        candidate.easyweek_preview_history = facts.as_safe_dict()
+        if facts.ready:
+            continue
+        candidate.excluded_reason = facts.reason or HISTORY_CHECK_NOT_ATTEMPTED
+    return outcome
+
+
 async def run_preview(params: RunParams) -> CampaignRun:
     """Запустить preview: сегментация без отправки.
 
@@ -326,6 +432,14 @@ async def run_preview(params: RunParams) -> CampaignRun:
       3. Короткая транзакция: сохранить recipients + перевести в 'completed'.
     """
     provider = validate_campaign_provider(params.provider)
+
+    # §47.1: ONE server moment, taken before anything is read, defines this whole
+    # preview. The local pre-selection's "is anything booked ahead" question and
+    # the live history check are both applied against it, so two rows can never
+    # be judged against two different "nows" and re-reading the snapshot later
+    # gives the same answer. The moment each live read actually happened is
+    # recorded separately, per row, because an operator needs both.
+    cutoff = utcnow()
 
     # Фаза 1: создать run (короткая транзакция)
     async with SessionLocal() as session:
@@ -348,6 +462,7 @@ async def run_preview(params: RunParams) -> CampaignRun:
                 company_id=params.company_id,
                 period_start=params.period_start,
                 period_end=params.period_end,
+                now=cutoff,
             )
         except EasyWeekSegmentUnavailable as exc:
             await _mark_run_failed(run_id, exc.reason)
@@ -372,6 +487,30 @@ async def run_preview(params: RunParams) -> CampaignRun:
             candidate.easyweek_zero_visit_source = item.zero_source
             candidates.append(candidate)
         source_meta = segment.safe_meta()
+
+        # §47.1: the live phase, between segmentation and persistence and with no
+        # session open. A locally proven candidate is still only PRELIMINARY —
+        # the counter in a webhook is a claim about a moment that has passed —
+        # so every one of them is re-proven against its own booking and its
+        # customer's complete booking history before the audience is written.
+        try:
+            history = await _verify_easyweek_candidates(
+                candidates,
+                company_id=params.company_id,
+                period_start=params.period_start,
+                period_end=params.period_end,
+                cutoff=cutoff,
+            )
+        except Exception:
+            # The live phase answers every provider failure with a reason on the
+            # row, so reaching here means a fault rather than a refusal. The run
+            # is marked failed instead of being left `running` forever, and
+            # nothing is published: an audience nobody verified must not become
+            # a snapshot just because the verifier itself broke.
+            await _mark_run_failed(run_id, "easyweek_campaign_history_check_failed")
+            raise
+        if history is not None:
+            source_meta["live_history_check"] = history.safe_meta()
     else:
         # Фаза 2: Altegio CRM HTTP-запросы (без открытой транзакции БД)
         try:

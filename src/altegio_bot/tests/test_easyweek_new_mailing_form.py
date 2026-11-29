@@ -1,0 +1,752 @@
+"""§47.2 — the new-mailing form is EasyWeek's, and history stays readable.
+
+Two contracts are asserted here.
+
+**The new form.** A new ``new_clients_monthly`` audience is proven from EasyWeek
+data and, since §47.1, from a live read of each candidate's visit history. So
+the form opens in EasyWeek mode, the operator picks a branch, and the Altegio
+provider choice, branch select, loyalty-card type, follow-up block and Run
+button are gone. Removed, not hidden: a hidden control still fires its load-time
+requests, and those requests are themselves part of what §47.2 takes away.
+
+**The history.** Every Altegio mailing that exists stays openable — from the
+list, by direct link, with its recipients and its report — and none of those
+paths may create a new campaign of either provider, or turn an old Altegio
+snapshot into a new EasyWeek preview.
+
+How it is asserted
+------------------
+Through the ordinary HTTP entry points, against the real application and a real
+PostgreSQL, with the shipped page script executed under ``node`` against a small
+DOM. The recipients the page renders are the JSON the server really produced for
+a real preview built over a synthetic EasyWeek — so what the browser prints is
+traced back to the provider's own answer rather than to a fixture written to
+match the renderer.
+
+Everything is synthetic: no real booking number, phone, name, customer UUID or
+captured payload appears anywhere in this file.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+
+import altegio_bot.campaigns.easyweek_segment as segment_module
+import altegio_bot.campaigns.runner as runner_module
+import altegio_bot.ops.campaigns_api as campaigns_api_module
+import altegio_bot.ops.router as ops_router_module
+from altegio_bot.campaigns.easyweek_customer_history import HISTORY_COMPLETED_VISITS_NOT_ONE
+from altegio_bot.main import app
+from altegio_bot.models.models import PROVIDER_ALTEGIO, CampaignRun
+from altegio_bot.ops.auth import require_ops_auth
+from altegio_bot.tests.easyweek_preview_history_fixtures import (
+    SyntheticEasyWeek,
+    customer_uuid_for,
+    patch_preview_reader,
+    single_visit_world,
+)
+from altegio_bot.tests.easyweek_zero_visit_fixtures import (
+    COMPANY_ID,
+    LOCATION_UUID,
+    OTHER_COMPANY_ID,
+    OTHER_LOCATION_UUID,
+    PERIOD_END,
+    PERIOD_START,
+    STAMP,
+    START,
+    seed_person,
+    seed_second_booking,
+)
+from altegio_bot.tests.test_easyweek_preview_ui_scope import (
+    BROWSER,
+    _dom_seed,
+    _page_script,
+    _run_node,
+    needs_node,
+)
+
+SECOND_START = START + timedelta(days=1)
+
+# Which branch is which, for the parameterised walk through the whole registry.
+_BRANCHES = {COMPANY_ID: LOCATION_UUID, OTHER_COMPANY_ID: OTHER_LOCATION_UUID}
+
+
+@pytest.fixture(autouse=True)
+def _configuration(easyweek_zero_visit_configuration: None) -> None:
+    """The synthetic two-branch registry, for every test in this module."""
+
+
+@pytest_asyncio.fixture
+async def http_client(session_maker, monkeypatch) -> AsyncClient:
+    monkeypatch.setattr(ops_router_module, "SessionLocal", session_maker)
+    monkeypatch.setattr(campaigns_api_module, "SessionLocal", session_maker)
+    monkeypatch.setattr(runner_module, "SessionLocal", session_maker)
+    monkeypatch.setattr(segment_module, "SessionLocal", session_maker)
+    monkeypatch.setitem(app.dependency_overrides, require_ops_auth, lambda: None)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client
+
+
+async def _form(http_client: AsyncClient, query: str = "") -> str:
+    response = await http_client.get("/ops/campaigns/new-clients" + query)
+    assert response.status_code == 200
+    return response.text
+
+
+async def _browser(http_client: AsyncClient, query: str = "") -> str:
+    page = await _form(http_client, query)
+    return BROWSER + "\n" + _dom_seed(page) + "\n" + _page_script(page)
+
+
+async def _create_preview(http_client: AsyncClient, *, company_id: int) -> dict[str, Any]:
+    response = await http_client.post(
+        "/ops/campaigns/new-clients/preview",
+        json={
+            "provider": "easyweek",
+            "company_id": company_id,
+            "location_id": None,
+            "card_type_id": None,
+            "period_start": PERIOD_START.isoformat(),
+            "period_end": (PERIOD_END - timedelta(seconds=1)).isoformat(),
+            "followup_enabled": False,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+# ===========================================================================
+# 1. What the form no longer offers
+# ===========================================================================
+
+# Every Altegio control the page used to carry, by the exact id or marker the
+# old page shipped. Asserted by absence from the whole served document, so a
+# control that was merely hidden with `d-none` would still fail.
+_GONE = [
+    'id="f-provider"',
+    'id="f-company"',
+    'id="f-card-type"',
+    'id="f-attribution"',
+    'id="f-followup-enabled"',
+    'id="f-followup-delay"',
+    'id="f-followup-policy"',
+    'id="f-followup-template"',
+    'id="btn-run"',
+    'id="progress-section"',
+    'id="outstanding-cards-section"',
+    'id="btn-delete-outstanding"',
+    "onProviderChange",
+    "loadCardTypes",
+    "loadOutstandingCards",
+    "deleteOutstandingCards",
+    "runCampaign",
+    "mayRunFromPreview",
+    "applyRunAvailability",
+    "/card-types",
+    "/outstanding-cards",
+    "/bulk-delete-cards",
+    "/new-clients/run",
+    "/new-clients/template-text",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", _GONE)
+async def test_the_new_form_carries_no_altegio_control_or_request(http_client, marker: str) -> None:
+    assert marker not in await _form(http_client)
+
+
+@pytest.mark.asyncio
+async def test_the_new_form_states_the_provider_without_a_control(http_client) -> None:
+    """There is no provider control to re-enable, and the request says easyweek.
+
+    A hidden ``<select>`` would have been the easy version of this change and
+    the wrong one: the value would still be readable, settable from a console,
+    and — worse — the page would still issue the Altegio reads that hang off it.
+    """
+    page = await _form(http_client)
+    assert '<select id="f-ew-company"' in page
+    assert '<select id="f-provider"' not in page
+    script = _page_script(page)
+    assert 'provider: "easyweek"' in script
+    assert 'getElementById("f-provider")' not in script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("company_id", sorted(_BRANCHES))
+async def test_every_configured_branch_is_offered_and_none_other(http_client, company_id: int) -> None:
+    """The branch list is the server's registry, whole and nothing besides."""
+    page = await _form(http_client)
+    assert f'<option value="{company_id}">' in page
+    # And the location UUID never crosses the wire.
+    assert _BRANCHES[company_id] not in page
+
+
+# ===========================================================================
+# 2. The page on load: one EasyWeek read, and no Altegio read at all
+# ===========================================================================
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_the_page_asks_for_nothing_altegio_when_it_loads(http_client) -> None:
+    """Booted as a browser boots it. Every request it makes is recorded.
+
+    This is the check §47.2 calls for in as many words: a hidden control is not
+    enough if the request still fires on load.
+    """
+    driver = """
+await boot();
+emit({fetched: FETCHES.map((f) => f.url), rejections: REJECTIONS});
+"""
+    answer = _run_node(await _browser(http_client), driver)
+
+    assert answer["rejections"] == []
+    assert answer["fetched"], "the page made no request at all — the branch template is one"
+    for url in answer["fetched"]:
+        assert "/easyweek-template-status" in url, url
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_the_payload_names_easyweek_and_omits_every_altegio_field(http_client) -> None:
+    driver = """
+await boot();
+el("f-ew-company").value = "%s";
+emit({payload: buildPayload()});
+""" % str(OTHER_COMPANY_ID)
+    answer = _run_node(await _browser(http_client), driver)
+
+    payload = answer["payload"]
+    assert payload["provider"] == "easyweek"
+    assert payload["company_id"] == OTHER_COMPANY_ID
+    assert payload["location_id"] is None
+    assert payload["card_type_id"] is None
+    assert payload["followup_enabled"] is False
+
+
+# ===========================================================================
+# 3. The whole walk: form → preview → result, for every branch in the registry
+# ===========================================================================
+
+
+@needs_node
+@pytest.mark.asyncio
+@pytest.mark.parametrize("company_id", sorted(_BRANCHES))
+async def test_the_form_reaches_a_result_for_each_registry_branch(
+    http_client, session_maker, monkeypatch, company_id: int
+) -> None:
+    """Pick the branch, press Create Preview, read the table — per branch.
+
+    The preview is created by the real endpoint over a real database and a
+    synthetic EasyWeek; the page then renders the JSON the server actually
+    produced for it.
+    """
+    person = await seed_person(
+        session_maker,
+        1,
+        visits_total=1,
+        local_counter=1,
+        local_stamp=STAMP,
+        record_company=company_id,
+        client_company=company_id,
+        payload_location_id=company_id,
+        payload_location_uuid=_BRANCHES[company_id],
+    )
+    patch_preview_reader(
+        monkeypatch,
+        single_visit_world([person], location_uuid=_BRANCHES[company_id], start_time=START),
+    )
+
+    summary = await _create_preview(http_client, company_id=company_id)
+    assert summary["provider"] == "easyweek"
+    assert summary["company_ids"] == [company_id]
+    assert summary["candidates_count"] == 1
+    recipients = (await http_client.get(f"/ops/campaigns/runs/{summary['id']}/recipients?limit=500")).json()
+    assert recipients["items"][0]["history_check"]["verified"] is True
+
+    driver = """
+await boot();
+el("f-ew-company").value = "%(company)s";
+ROUTES = async (url) => {
+  if (url.indexOf("/easyweek-template-status") !== -1) return await defaultRoutes(url);
+  if (url.indexOf("/new-clients/preview") !== -1) return {ok: true, body: SUMMARY};
+  if (url.indexOf("/recipients") !== -1) return {ok: true, body: RECIPIENTS};
+  return {ok: true, body: {}};
+};
+globalThis.SUMMARY = %(summary)s;
+globalThis.RECIPIENTS = %(recipients)s;
+await fireEvent("btn-preview", "click");
+emit({state: state(), posted: FETCHES.filter((f) => f.url.indexOf("/preview") !== -1)});
+""" % {
+        "company": company_id,
+        "summary": json.dumps(summary),
+        "recipients": json.dumps(recipients),
+    }
+    answer = _run_node(await _browser(http_client), driver)
+
+    posted = answer["posted"]
+    assert len(posted) == 1
+    assert posted[0]["body"]["provider"] == "easyweek"
+    assert posted[0]["body"]["company_id"] == company_id
+    assert answer["state"]["resultsHidden"] is False
+    assert answer["state"]["previewRunId"] == summary["id"]
+    assert "подтверждено" in answer["state"]["recipientsTable"]
+    assert "Проверка истории" in answer["state"]["recipientsTable"]
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_two_visits_and_no_future_booking_are_reported_as_those_facts(
+    http_client, session_maker, monkeypatch
+) -> None:
+    """The control case, end to end, as the operator reads it.
+
+    Two completed October visits and nothing booked ahead. Ops must say exactly
+    those two things — the count, and that there is no future booking — on the
+    preview page, in the recipients JSON and on the campaign detail page.
+    """
+    person = await seed_person(session_maker, 1, visits_total=0, local_counter=1, local_stamp=STAMP)
+    second = await seed_second_booking(session_maker, person, visits_total=1, starts_at=SECOND_START)
+    api = SyntheticEasyWeek()
+    for booking_uuid, start in ((person.booking_uuid, START), (second.booking_uuid, SECOND_START)):
+        api.visit(
+            booking_uuid=booking_uuid,
+            customer_uuid=customer_uuid_for(person.index),
+            location_uuid=LOCATION_UUID,
+            start_time=start,
+        )
+    patch_preview_reader(monkeypatch, api)
+
+    summary = await _create_preview(http_client, company_id=COMPANY_ID)
+    assert summary["candidates_count"] == 0
+    assert summary["excluded"]["by_reason"] == {HISTORY_COMPLETED_VISITS_NOT_ONE: 1}
+
+    recipients = (await http_client.get(f"/ops/campaigns/runs/{summary['id']}/recipients?limit=500")).json()
+    check = recipients["items"][0]["history_check"]
+    assert check["completed_visits_in_period"] == 2
+    assert check["completed_visits_after_period"] == 0
+    assert check["future_booking"] == "absent"
+    assert check["future_booking_text"] == "нет"
+    assert "2 завершённых визита" in check["summary"]
+    assert "Активная будущая запись: нет." in check["summary"]
+
+    # The detail page says the same thing, from the same server-side view.
+    detail = (await http_client.get(f"/ops/campaigns/{summary['id']}/recipients")).text
+    assert "2 завершённых визита" in detail
+    assert "будущая запись: нет" in detail
+    assert HISTORY_COMPLETED_VISITS_NOT_ONE in detail
+
+    # And so does the preview page, rendering the server's own sentence.
+    driver = """
+await boot();
+ROUTES = async (url) => {
+  if (url.indexOf("/easyweek-template-status") !== -1) return await defaultRoutes(url);
+  if (url.indexOf("/new-clients/preview") !== -1) return {ok: true, body: SUMMARY};
+  if (url.indexOf("/recipients") !== -1) return {ok: true, body: RECIPIENTS};
+  return {ok: true, body: {}};
+};
+globalThis.SUMMARY = %(summary)s;
+globalThis.RECIPIENTS = %(recipients)s;
+el("f-ew-company").value = %(company)s;
+await fireEvent("btn-preview", "click");
+emit({table: el("recipients-table").innerHTML, breakdown: el("excluded-breakdown").innerHTML,
+      alerts: el("preview-alert").innerHTML, rejections: REJECTIONS,
+      fetched: FETCHES.map((f) => f.url)});
+""" % {
+        "summary": json.dumps(summary),
+        "recipients": json.dumps(recipients),
+        "company": json.dumps(str(COMPANY_ID)),
+    }
+    answer = _run_node(await _browser(http_client), driver)
+
+    assert answer["rejections"] == [], answer["alerts"]
+    assert "2 завершённых визита" in answer["table"]
+    assert "Активная будущая запись: нет." in answer["table"]
+    assert HISTORY_COMPLETED_VISITS_NOT_ONE in answer["breakdown"]
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_an_unverifiable_row_is_never_drawn_as_zero_visits(http_client, session_maker, monkeypatch) -> None:
+    """The second defect, on screen: "not checked" must not read as "none".
+
+    The provider refuses the read, so no count exists. The table prints an em
+    dash and says so in words; the number ``0`` appears nowhere in the row's
+    history cell.
+    """
+    from altegio_bot.easyweek_client import EasyWeekRetryableError
+
+    person = await seed_person(session_maker, 1, visits_total=1, local_counter=1, local_stamp=STAMP)
+    api = single_visit_world([person], location_uuid=LOCATION_UUID, start_time=START)
+    api.booking_errors[person.booking_uuid] = EasyWeekRetryableError(
+        "synthetic", operation="get_booking", status_code=429
+    )
+    patch_preview_reader(monkeypatch, api)
+
+    summary = await _create_preview(http_client, company_id=COMPANY_ID)
+    recipients = (await http_client.get(f"/ops/campaigns/runs/{summary['id']}/recipients?limit=500")).json()
+    check = recipients["items"][0]["history_check"]
+
+    assert check["completed_visits_in_period"] is None
+    assert check["future_booking"] == "unchecked"
+    assert "Число завершённых визитов неизвестно" in check["summary"]
+
+    driver = """
+await boot();
+ROUTES = async (url) => {
+  if (url.indexOf("/easyweek-template-status") !== -1) return await defaultRoutes(url);
+  if (url.indexOf("/new-clients/preview") !== -1) return {ok: true, body: SUMMARY};
+  if (url.indexOf("/recipients") !== -1) return {ok: true, body: RECIPIENTS};
+  return {ok: true, body: {}};
+};
+globalThis.SUMMARY = %(summary)s;
+globalThis.RECIPIENTS = %(recipients)s;
+el("f-ew-company").value = %(company)s;
+await fireEvent("btn-preview", "click");
+const html = el("recipients-table").innerHTML;
+const start = html.indexOf("<tbody>");
+emit({body: html.slice(start), alerts: el("preview-alert").innerHTML, rejections: REJECTIONS,
+      fetched: FETCHES.map((f) => f.url)});
+""" % {
+        "summary": json.dumps(summary),
+        "recipients": json.dumps(recipients),
+        "company": json.dumps(str(COMPANY_ID)),
+    }
+    answer = _run_node(await _browser(http_client), driver)
+
+    body = answer["body"]
+    assert answer["rejections"] == [], answer
+    assert "не проверено" in body, answer
+    assert "Число завершённых визитов неизвестно" in body
+    assert ">0<" not in body, "an unverified row was drawn with a visit count of zero"
+
+
+@pytest.mark.asyncio
+async def test_a_saved_run_answers_with_its_own_reason_breakdown(http_client, session_maker, monkeypatch) -> None:
+    """Opening a saved preview must report the same exclusions it was saved with.
+
+    EasyWeek's reasons have no fixed counter columns — every one of them,
+    including §47.1's, is counted from the stored rows — so a run detail without
+    the breakdown told the page "nothing was excluded" while its own totals said
+    otherwise. The create response and the detail response now answer the same
+    thing from the same aggregator.
+    """
+    person = await seed_person(session_maker, 1, visits_total=0, local_counter=1, local_stamp=STAMP)
+    second = await seed_second_booking(session_maker, person, visits_total=1, starts_at=SECOND_START)
+    api = SyntheticEasyWeek()
+    for booking_uuid, start in ((person.booking_uuid, START), (second.booking_uuid, SECOND_START)):
+        api.visit(
+            booking_uuid=booking_uuid,
+            customer_uuid=customer_uuid_for(person.index),
+            location_uuid=LOCATION_UUID,
+            start_time=start,
+        )
+    patch_preview_reader(monkeypatch, api)
+
+    created = await _create_preview(http_client, company_id=COMPANY_ID)
+    detail = (await http_client.get(f"/ops/campaigns/runs/{created['id']}")).json()
+
+    assert detail["excluded"]["by_reason"] == created["excluded"]["by_reason"]
+    assert detail["excluded"]["by_reason"] == {HISTORY_COMPLETED_VISITS_NOT_ONE: 1}
+    assert detail["excluded"]["total"] == 1
+    # And the run's own §47.1 totals come back with it, unrecomputed.
+    assert detail["meta_live_history_check"]["coverage"]["history_proven_exclusions"] == 1
+    assert detail["meta_live_history_check"]["cutoff"] == created["meta_live_history_check"]["cutoff"]
+
+
+# ===========================================================================
+# 4. The history: readable everywhere, startable nowhere
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_a_historical_altegio_mailing_opens_from_the_list_and_by_link(http_client, session_maker) -> None:
+    """The list, the detail page, the recipients and the report all still work."""
+    from altegio_bot.tests.easyweek_voucher_delivery_fixtures import seed_recipient
+
+    run_id, recipient_id = await seed_recipient(session_maker, provider=PROVIDER_ALTEGIO, run_mode="send-real")
+    # An Altegio PREVIEW as well, because the list hides previews by default and
+    # §47.2 promises both views still work. Only the run is needed for a list
+    # assertion, so it is inserted on its own rather than through the recipient
+    # fixture, whose local card and booking uuid would collide with the one above.
+    async with session_maker() as session:
+        async with session.begin():
+            preview = CampaignRun(
+                provider=PROVIDER_ALTEGIO,
+                campaign_code="new_clients_monthly",
+                mode="preview",
+                company_ids=[OTHER_COMPANY_ID],
+                period_start=PERIOD_START,
+                period_end=PERIOD_END,
+                status="completed",
+            )
+            session.add(preview)
+            await session.flush()
+            preview_id = preview.id
+
+    listing = (await http_client.get("/ops/campaigns?provider=altegio")).text
+    assert f'href="/ops/campaigns/{run_id}"' in listing
+    # No Run button of any kind: §47.2 removed the only path that started one.
+    assert "runFromPreview" not in listing
+    assert "Run campaign from this preview" not in listing
+
+    previews = (await http_client.get("/ops/campaigns?provider=altegio&mode=preview")).text
+    assert f'href="/ops/campaigns/{preview_id}"' in previews
+    assert "runFromPreview" not in previews
+
+    detail = (await http_client.get(f"/ops/campaigns/{run_id}")).text
+    assert str(run_id) in detail
+    assert "Run from preview" not in detail
+    assert "Run again" not in detail
+    assert f"/ops/campaigns/new-clients?from_preview={run_id}" not in detail
+
+    recipients = (await http_client.get(f"/ops/campaigns/{run_id}/recipients")).text
+    assert str(recipient_id) in recipients
+    # The Altegio schema is untouched: its own columns are still there.
+    assert "<th>Card #</th>" in recipients
+
+    report = (await http_client.get(f"/ops/campaigns/runs/{run_id}/report")).json()
+    assert report
+    rows = (await http_client.get(f"/ops/campaigns/runs/{run_id}/recipients?limit=500")).json()
+    assert [row["id"] for row in rows["items"]] == [recipient_id]
+    # An Altegio row was never part of a live EasyWeek check, and says so.
+    assert rows["items"][0]["history_check"] is None
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_an_old_altegio_from_preview_link_opens_its_history_and_creates_nothing(
+    http_client,
+) -> None:
+    """The one link that could still have produced an Altegio campaign.
+
+    A bookmark, a stale tab or a copied URL still arrives here. It must explain
+    itself, point at that run's own history, create no preview of either
+    provider, and leave the form usable.
+    """
+    driver = """
+RUN = Object.assign({}, RUN, {provider: "altegio", company_ids: [758285]});
+await boot();
+emit({
+  alerts: el("preview-alert").innerHTML,
+  state: state(),
+  posted: FETCHES.filter((f) => f.url.indexOf("/new-clients/preview") !== -1
+    || f.url.indexOf("/new-clients/run") !== -1),
+});
+"""
+    answer = _run_node(await _browser(http_client, "?from_preview=37"), driver)
+
+    assert "Altegio" in answer["alerts"]
+    assert 'href="/ops/campaigns/37"' in answer["alerts"]
+    assert answer["posted"] == [], "an Altegio link reached a create or a run"
+    # Nothing on screen, and the form is not left frozen by a refused link.
+    assert answer["state"]["resultsHidden"] is True
+    assert answer["state"]["context"] is None
+    assert answer["state"]["branchDisabled"] is False
+    assert answer["state"]["periodDisabled"] is False
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_an_easyweek_from_preview_link_opens_the_snapshot_read_only(http_client) -> None:
+    """The snapshot opens, its fields are frozen, and no new check is started."""
+    driver = """
+await boot();
+emit({
+  alerts: el("preview-alert").innerHTML,
+  state: state(),
+  fetched: FETCHES.map((f) => f.url),
+});
+"""
+    answer = _run_node(await _browser(http_client, "?from_preview=37"), driver)
+
+    assert answer["state"]["context"]["runId"] == 37
+    assert answer["state"]["resultsHidden"] is False
+    assert answer["state"]["branchDisabled"] is True
+    assert answer["state"]["periodDisabled"] is True
+    assert "новая проверка истории не выполнялась" in answer["alerts"]
+    # Reading the run and its rows, and nothing that creates anything.
+    assert not any("/new-clients/preview" in url for url in answer["fetched"])
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_a_from_preview_link_to_a_missing_run_leaves_a_working_page(http_client) -> None:
+    """A deleted or mistyped run id: a warning, and an ordinary usable form."""
+    driver = """
+RUN = Object.assign({}, RUN, {id: 999});
+await boot();
+const before = state();
+const refusal = el("preview-alert").innerHTML;
+el("f-ew-company").value = "%s";
+await fireEvent("btn-preview", "click");
+emit({alerts: refusal, before: before,
+      posted: FETCHES.filter((f) => f.url.indexOf("/new-clients/preview") !== -1)});
+""" % str(COMPANY_ID)
+    answer = _run_node(await _browser(http_client, "?from_preview=37"), driver)
+
+    assert "Не удалось загрузить preview #37" in answer["alerts"]
+    assert answer["before"]["resultsHidden"] is True
+    assert answer["before"]["branchDisabled"] is False
+    # And the page still works: Create Preview goes out normally afterwards.
+    assert len(answer["posted"]) == 1
+    assert answer["posted"][0]["body"]["provider"] == "easyweek"
+
+
+@needs_node
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changes", "marker"),
+    [
+        pytest.param('{mode: "send-real"}', "режим", id="send-real"),
+        pytest.param('{status: "discarded"}', "статус", id="discarded"),
+        pytest.param("{company_ids: [1, 2]}", "филиал", id="two-branches"),
+        pytest.param("{company_ids: [999999]}", "реестре", id="unknown-branch"),
+    ],
+)
+async def test_a_run_that_is_not_an_openable_easyweek_preview_is_refused(
+    http_client, changes: str, marker: str
+) -> None:
+    driver = (
+        """
+RUN = Object.assign({}, RUN, %s);
+await boot();
+emit({alerts: el("preview-alert").innerHTML, state: state()});
+"""
+        % changes
+    )
+    answer = _run_node(await _browser(http_client, "?from_preview=37"), driver)
+
+    assert marker in answer["alerts"]
+    assert answer["state"]["context"] is None
+    assert answer["state"]["resultsHidden"] is True
+
+
+# ===========================================================================
+# 5. The races that still exist on this page
+# ===========================================================================
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_a_branch_change_during_a_preview_returns_the_page_to_idle(http_client) -> None:
+    """The answer for the branch the operator just left must not paint."""
+    driver = """
+await boot();
+const gate = deferred();
+ROUTES = async (url) => {
+  if (url.indexOf("/easyweek-template-status") !== -1) return await defaultRoutes(url);
+  if (url.indexOf("/new-clients/preview") !== -1) return await gate.promise;
+  return {ok: true, body: EMPTY};
+};
+const pressed = fireEvent("btn-preview", "click");
+await settle();
+const busy = state();
+el("f-ew-company").value = "%s";
+await fireEvent("f-ew-company", "change");
+const cancelled = state();
+gate.resolve({ok: true, body: {id: 101, provider: "easyweek", company_ids: [%s],
+  total_clients_seen: 1, candidates_count: 1, excluded: {by_reason: {}}}});
+await pressed;
+await settle();
+emit({busy: busy, cancelled: cancelled, after: state(), alerts: [el("preview-alert").innerHTML]});
+""" % (str(OTHER_COMPANY_ID), str(COMPANY_ID))
+    answer = _run_node(await _browser(http_client), driver)
+
+    assert answer["busy"]["spinnerHidden"] is False
+    for stage in ("cancelled", "after"):
+        assert answer[stage]["context"] is None, stage
+        assert answer[stage]["previewRunId"] is None, stage
+        assert answer[stage]["resultsHidden"] is True, stage
+        assert answer[stage]["spinnerHidden"] is True, stage
+        assert answer[stage]["previewDisabled"] is False, stage
+    assert not any("101" in text for text in answer["alerts"])
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_editing_the_period_during_a_preview_revokes_it(http_client) -> None:
+    driver = """
+await boot();
+const gate = deferred();
+ROUTES = async (url) => {
+  if (url.indexOf("/easyweek-template-status") !== -1) return await defaultRoutes(url);
+  if (url.indexOf("/new-clients/preview") !== -1) return await gate.promise;
+  return {ok: true, body: EMPTY};
+};
+const pressed = fireEvent("btn-preview", "click");
+await settle();
+el("f-period-end").value = "2026-09-15";
+await fireEvent("f-period-end", "change");
+const revoked = state();
+gate.resolve({ok: true, body: {id: 101, provider: "easyweek", company_ids: [%s],
+  total_clients_seen: 1, candidates_count: 1, excluded: {by_reason: {}}}});
+await pressed;
+await settle();
+emit({revoked: revoked, after: state()});
+""" % str(COMPANY_ID)
+    answer = _run_node(await _browser(http_client), driver)
+
+    for stage in ("revoked", "after"):
+        assert answer[stage]["context"] is None, stage
+        assert answer[stage]["resultsHidden"] is True, stage
+
+
+@needs_node
+@pytest.mark.asyncio
+async def test_only_the_newest_recipients_read_may_write_the_screen(http_client) -> None:
+    """Two filter reads finishing backwards leave the newer one on screen.
+
+    The filter buttons call ``loadRecipients`` through their ``onclick``
+    attribute, which no DOM harness dispatches, so the driver calls the shipped
+    function the same way the attribute does. What is under test is the
+    generation rule inside it, not the attribute.
+    """
+    driver = """
+await boot();
+el("f-ew-company").value = "%(company)s";
+const first = deferred();
+const second = deferred();
+let seen = 0;
+ROUTES = async (url) => {
+  if (url.indexOf("/easyweek-template-status") !== -1) return await defaultRoutes(url);
+  if (url.indexOf("/new-clients/preview") !== -1) {
+    return {ok: true, body: {id: 55, provider: "easyweek", company_ids: [%(company)s],
+      total_clients_seen: 1, candidates_count: 1, excluded: {by_reason: {}}}};
+  }
+  if (url.indexOf("/recipients") !== -1) {
+    seen += 1;
+    if (seen === 1) return {ok: true, body: EMPTY};
+    if (seen === 2) return await first.promise;
+    return await second.promise;
+  }
+  return {ok: true, body: EMPTY};
+};
+await fireEvent("btn-preview", "click");
+const a = loadRecipients(true);
+await settle();
+const b = loadRecipients(false);
+await settle();
+second.resolve({ok: true, body: {items: [{id: 2, display_name: "NEWER", status: "candidate",
+  segment: {}, history_check: null}], total: 1}});
+await b;
+await settle();
+first.resolve({ok: true, body: {items: [{id: 1, display_name: "OLDER", status: "candidate",
+  segment: {}, history_check: null}], total: 1}});
+await a;
+await settle();
+emit({table: el("recipients-table").innerHTML,
+      loadingHidden: hidden("recipients-loading")});
+""" % {"company": str(COMPANY_ID)}
+    answer = _run_node(await _browser(http_client), driver)
+
+    assert "NEWER" in answer["table"]
+    assert "OLDER" not in answer["table"]
+    assert answer["loadingHidden"] is True

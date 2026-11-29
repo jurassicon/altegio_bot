@@ -2016,6 +2016,12 @@ function renderComposition() {
       "<table class=\"table table-sm w-auto\">" +
       "<tr><th>Период кампании</th><td id=\"c-period\">" +
       escapeHtml(data.campaign_period || "—") + "</td></tr>" +
+      /* §47: which moment this answer describes. A composition check is a fresh
+         read of the provider, so on an old preview it may legitimately differ
+         from the facts the snapshot was published on — and the operator has to
+         be able to tell the two apart. */
+      "<tr><th>Проверено</th><td id=\"c-checked-at\">" +
+      escapeHtml(data.checked_at || "—") + "</td></tr>" +
       "<tr><th>Получателей</th><td id=\"c-count\">" +
       Number(data.recipient_count || 0) + "</td></tr>" +
       "<tr><th>Активных строк preview</th><td id=\"c-observed\">" +

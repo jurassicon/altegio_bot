@@ -45,6 +45,10 @@ from altegio_bot.models.models import (
     OutboxMessage,
     Record,
 )
+from altegio_bot.tests.easyweek_preview_history_fixtures import (
+    patch_preview_reader,
+    single_visit_world,
+)
 from altegio_bot.tests.easyweek_zero_visit_fixtures import (
     CATEGORY,
     COMPANY_ID,
@@ -82,10 +86,26 @@ async def _segment(session_maker, monkeypatch: pytest.MonkeyPatch):
     )
 
 
-async def _preview(session_maker, monkeypatch: pytest.MonkeyPatch) -> int:
-    """Create the preview through the ordinary operator entry point."""
+async def _preview(
+    session_maker,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    proven: list[Person] | None = None,
+) -> int:
+    """Create the preview through the ordinary operator entry point.
+
+    ``proven`` names the people whose live EasyWeek history should agree with
+    their local evidence. §47.1 made that a precondition of being published, so
+    a test that wants an active audience states it; a test about the zero-counter
+    diagnostic names nobody and the live phase makes no request at all, because
+    no row in it claims a proven first visit.
+    """
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    patch_preview_reader(
+        monkeypatch,
+        single_visit_world(proven or [], location_uuid=LOCATION_UUID, start_time=START),
+    )
     run = await runner.run_preview(
         RunParams(
             provider=PROVIDER_EASYWEEK,
@@ -203,7 +223,7 @@ async def test_mixed_set_keeps_the_active_audience_and_its_nominal(
     zero = await seed_person(session_maker, 2)
     opted = await seed_person(session_maker, 3, visits_total=1, local_counter=1, local_stamp=STAMP, opted_out=True)
 
-    run_id = await _preview(session_maker, monkeypatch)
+    run_id = await _preview(session_maker, monkeypatch, proven=[proven, opted])
     rows = {row.client_id: row for row in await _rows(session_maker, run_id)}
 
     assert set(rows) == {proven.client_id, zero.client_id, opted.client_id}
@@ -238,14 +258,14 @@ async def test_active_audience_is_identical_with_and_without_the_zero_delivery(
 ) -> None:
     """The nominal-safety control, stated as a comparison rather than a count."""
     proven = await seed_person(session_maker, 1, visits_total=1, local_counter=1, local_stamp=STAMP)
-    first_run = await _preview(session_maker, monkeypatch)
+    first_run = await _preview(session_maker, monkeypatch, proven=[proven])
     before = [
         (row.client_id, row.status, row.excluded_reason, row.source_visits_total)
         for row in await _rows(session_maker, first_run)
     ]
 
     await seed_person(session_maker, 2)
-    second_run = await _preview(session_maker, monkeypatch)
+    second_run = await _preview(session_maker, monkeypatch, proven=[proven])
     after = [
         (row.client_id, row.status, row.excluded_reason, row.source_visits_total)
         for row in await _rows(session_maker, second_run)

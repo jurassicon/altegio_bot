@@ -33,7 +33,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from altegio_bot.campaigns.easyweek_eligibility import BookingReader, evaluate_recipient
+from altegio_bot.campaigns.easyweek_eligibility import BookingReader, FutureBookingState, evaluate_recipient
 from altegio_bot.campaigns.easyweek_voucher_delivery.identity import (
     ACTIVE_FUTURE_BOOKING_PRESENT,
     CUSTOMER_HISTORY_INCOMPLETE,
@@ -397,7 +397,11 @@ async def prove_recipient(
     checks["customer_identity_current"] = result.customer_identity_current
     checks["history_complete"] = result.history_complete
     checks["first_visit_current"] = result.first_visit_current
+    # Three values, not two. The boolean stays for the surfaces that read it, but
+    # it now means "proven absent" and nothing else; `future_booking` is what
+    # distinguishes that from a history nobody finished reading.
     checks["no_active_future_booking"] = result.no_active_future_booking
+    checks["future_booking"] = result.future_booking.value
     checks["live_guard_ready"] = result.live_guard_ready
 
     reasons: list[str] = []
@@ -414,7 +418,11 @@ async def prove_recipient(
         reasons.append(CUSTOMER_HISTORY_INCOMPLETE)
     if not result.first_visit_current:
         reasons.append(FIRST_VISIT_NOT_CURRENT)
-    if not result.no_active_future_booking:
+    if result.future_booking is FutureBookingState.PRESENT:
+        # Claimed only when a complete history actually showed one. An unread or
+        # partially read history is already refused above — by
+        # `customer_history_incomplete` or `live_guard_uncertain` — and must not
+        # also be reported as a booking this customer never made.
         reasons.append(ACTIVE_FUTURE_BOOKING_PRESENT)
     if not result.live_guard_ready and not reasons:
         reasons.append(LIVE_GUARD_UNCERTAIN)

@@ -49,6 +49,10 @@ from altegio_bot.campaigns.easyweek_manual_recipient import (
     add_manual_recipient,
 )
 from altegio_bot.campaigns.easyweek_manual_recipient import known_branch as known_easyweek_branch
+from altegio_bot.campaigns.easyweek_preview_history import (
+    PREVIEW_HISTORY_META_KEY,
+    history_check_view,
+)
 from altegio_bot.campaigns.easyweek_voucher_delivery import template_contract, test_recipient
 from altegio_bot.campaigns.easyweek_voucher_delivery.identity import (
     TEST_CUSTOMER_UNCONFIGURED,
@@ -1414,8 +1418,18 @@ async def get_run(run_id: int) -> dict[str, Any]:
             )
             used_as_source = int(src_count or 0) > 0
         canary_locked = await preview_is_locked_by_any_canary(session, campaign_run_id=run_id)
+        # The same reason breakdown a freshly created preview answers with,
+        # counted from the stored rows through the same aggregator. Without it,
+        # opening a saved run reported "nothing was excluded" while its own
+        # totals said otherwise — EasyWeek's reasons are its own and none of them
+        # has a fixed counter column.
+        by_reason = await excluded_reason_counts(session, run)
 
     result = _run_detail(run, used_as_source=used_as_source, canary_locked=canary_locked)
+    excluded = dict(result.get("excluded") or {})
+    excluded["by_reason"] = by_reason
+    excluded["total"] = sum(by_reason.values())
+    result["excluded"] = excluded
     result["execution_job"] = execution_job
     result["progress"] = progress
     result["followup_auto"] = _followup_auto(run)
@@ -2672,6 +2686,12 @@ def _run_summary(run: CampaignRun, *, used_as_source: bool = False, canary_locke
         "is_runnable_from_preview": (
             run.mode == "preview" and run.status == "completed" and run.provider != PROVIDER_EASYWEEK
         ),
+        # §47.1's own totals for this snapshot: the cutoff the whole preview was
+        # judged against, when the live phase ran, and how many candidates were
+        # verified, proven out and NOT checkable. Read back from the run's stored
+        # meta rather than recomputed, so an old snapshot reports what it was
+        # published on and `None` means no live phase ran for it at all.
+        "meta_live_history_check": (run.meta or {}).get("live_history_check"),
         "excluded": {
             "opted_out": run.excluded_opted_out or 0,
             "no_phone": run.excluded_no_phone or 0,
@@ -2774,6 +2794,14 @@ def _recipient_dict(r: CampaignRecipient) -> dict[str, Any]:
         # proven; the durable proof does, and this is its presence. Without it
         # the screen described an unproven row as "first visit proven".
         "first_visit_proof_recorded": r.source_easyweek_event_id is not None,
+        # §47.1. What the live read of this row's own booking and customer
+        # history found when the preview was created, derived on the server from
+        # the facts stored with the row — so this screen, the detail page and
+        # this JSON cannot disagree, and an old snapshot shows what it was
+        # published on rather than anything recomputed now. ``None`` means this
+        # row was never part of a live check, which is not the same as a check
+        # that failed.
+        "history_check": history_check_view((r.meta or {}).get(PREVIEW_HISTORY_META_KEY)),
         "segment": {
             "total_records_in_period": r.total_records_in_period,
             "confirmed_records_in_period": r.confirmed_records_in_period,

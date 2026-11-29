@@ -117,6 +117,9 @@ class Person:
     """One synthetic customer: a local card, its booking and its delivery."""
 
     def __init__(self, index: int) -> None:
+        # Kept, so a synthetic EasyWeek can be built for the same person without
+        # the caller having to remember which index produced which card.
+        self.index = index
         self.booking_uuid = uuid.UUID(int=0x1100_0000 + index, version=4)
         self.booking_id = 900_000 + index
         self.customer_id = 500_000 + index
@@ -232,6 +235,81 @@ async def seed_person(
     return person
 
 
+class SecondBooking:
+    """A second EasyWeek booking for a person who already has one.
+
+    The §47 control case needs exactly this and nothing else: one local card,
+    two DIFFERENT completed bookings, and two ``booking-succeeded`` deliveries
+    carrying different counters. It is the shape the local pre-selection cannot
+    see through — the second delivery says ``visits_total=1`` and is, on its own
+    terms, a perfectly good first-visit proof.
+    """
+
+    def __init__(self, person: "Person", offset: int) -> None:
+        self.booking_uuid = uuid.UUID(int=0x1100_0000 + 10_000 * offset + person.index, version=4)
+        self.booking_id = person.booking_id + 10_000 * offset
+        self.customer_id = person.customer_id
+        self.record_id: int | None = None
+        self.event_ids: list[int] = []
+
+
+async def seed_second_booking(
+    session_maker,
+    person: "Person",
+    *,
+    visits_total: Any = 1,
+    starts_at: datetime = START,
+    offset: int = 1,
+    deliveries: int = 1,
+    company_id: int = COMPANY_ID,
+    location_uuid: str = LOCATION_UUID,
+    deleted: bool = False,
+) -> SecondBooking:
+    """Give ``person`` another booking at ``starts_at``, with its own delivery.
+
+    ``company_id``/``location_uuid`` default to the campaign's branch and can
+    name another configured branch of the same workspace, which is what the
+    cross-branch return case needs.
+    """
+    booking = SecondBooking(person, offset)
+    async with session_maker() as session:
+        async with session.begin():
+            record = Record(
+                provider=PROVIDER_EASYWEEK,
+                company_id=company_id,
+                altegio_record_id=booking.booking_id,
+                easyweek_booking_uuid=booking.booking_uuid,
+                client_id=person.client_id,
+                altegio_client_id=person.customer_id,
+                starts_at=starts_at,
+                is_deleted=deleted,
+                raw=record_raw(),
+            )
+            session.add(record)
+            await session.flush()
+            booking.record_id = record.id
+            for _delivery in range(deliveries):
+                event = EasyWeekEvent(
+                    status="processed",
+                    event_hint="booking-succeeded",
+                    booking_uuid=booking.booking_uuid,
+                    body_truncated=False,
+                    payload=succeeded_payload(
+                        booking_uuid=booking.booking_uuid,
+                        booking_id=booking.booking_id,
+                        customer_id=person.customer_id,
+                        visits_total=visits_total,
+                        location_id=company_id,
+                        location_uuid=location_uuid,
+                    ),
+                    payload_hash=f"event-{uuid.uuid4()}",
+                )
+                session.add(event)
+                await session.flush()
+                booking.event_ids.append(event.id)
+    return booking
+
+
 __all__ = [
     "CATEGORY",
     "COMPANY_ID",
@@ -245,9 +323,11 @@ __all__ = [
     "STAMP",
     "START",
     "Person",
+    "SecondBooking",
     "easyweek_zero_visit_configuration",
     "record_raw",
     "registry",
     "seed_person",
+    "seed_second_booking",
     "succeeded_payload",
 ]

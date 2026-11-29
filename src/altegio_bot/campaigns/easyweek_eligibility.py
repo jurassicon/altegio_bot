@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_customer_history import (
     CustomerHistoryReader,
+    FutureBookingState,
     prove_customer_booking_history,
 )
 from altegio_bot.campaigns.provider import CAMPAIGN_LIVE_GUARD_UNPROVEN
@@ -98,9 +99,17 @@ class CampaignEligibilityResult:
     history_complete: bool = False
     completed_visit_count: int | None = None
     first_visit_current: bool = False
-    no_active_future_booking: bool = False
+    # Tri-state. ``no_active_future_booking`` is derived, never stored: a read
+    # that never reached the end of the history knows nothing about what is
+    # booked ahead, and reporting that as ``False`` is what produced a refusal
+    # reason nobody had evidence for.
+    future_booking: FutureBookingState = FutureBookingState.UNCHECKED
     live_guard_ready: bool = False
     pages_read: int = 0
+
+    @property
+    def no_active_future_booking(self) -> bool:
+        return self.future_booking is FutureBookingState.ABSENT
 
     @property
     def delivery_authorized(self) -> bool:
@@ -416,7 +425,7 @@ async def evaluate_recipient(
         history_complete=proof.history_complete,
         completed_visit_count=proof.completed_visit_count,
         first_visit_current=proof.first_visit_current,
-        no_active_future_booking=proof.no_active_future_booking,
+        future_booking=proof.future_booking,
         live_guard_ready=proof.live_guard_ready,
         pages_read=proof.pages_read,
     )
@@ -432,6 +441,7 @@ __all__ = [
     "BOOKING_LOCATION_MISMATCH",
     "BookingIdentity",
     "CampaignEligibilityResult",
+    "FutureBookingState",
     "LocalEligibility",
     "SourceBookingProof",
     "classify_booking_error",

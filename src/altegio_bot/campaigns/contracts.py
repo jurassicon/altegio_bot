@@ -49,6 +49,13 @@ class ClientCandidate:
     # fields above: it records which delivery a diagnostic row was attributed
     # to, and carries no claim that a first visit was proven.
     easyweek_zero_visit_source: dict[str, Any] | None = field(default=None)
+    # §47.1. What the live read of this candidate's own booking and customer
+    # history found, already serialised and PII-free, or ``None`` for every row
+    # the live phase was not about. Not one of the five proof fields either: it
+    # records what the PROVIDER currently says, which is the thing a local
+    # counter cannot know, and it is kept on excluded rows too so the exclusion
+    # can be investigated without reading anybody's history again.
+    easyweek_preview_history: dict[str, Any] | None = field(default=None)
 
     @property
     def is_eligible(self) -> bool:

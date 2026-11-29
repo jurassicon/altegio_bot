@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -12,6 +13,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
 import altegio_bot.campaigns.configuration as configuration
+import altegio_bot.campaigns.easyweek_preview_history as preview_history
 import altegio_bot.campaigns.easyweek_segment as segment
 import altegio_bot.campaigns.runner as runner
 import altegio_bot.scripts.easyweek_campaign_preflight as preflight
@@ -567,10 +569,27 @@ async def test_period_is_half_open_and_order_is_deterministic(
     assert [x.candidate.client.id for x in first.candidates] == [x.candidate.client.id for x in second.candidates]
 
 
+def _patch_preview_reader(monkeypatch: pytest.MonkeyPatch, reader: Any) -> None:
+    """Give the §47.1 live phase a synthetic reader for this preview.
+
+    Preview creation now re-proves every locally proven candidate against the
+    provider, so a test that wants a PUBLISHED automatic audience has to say
+    what the provider answers. Nothing is stubbed out: the real check runs, over
+    a reader whose booking and history are the fixture's own.
+    """
+
+    @asynccontextmanager
+    async def factory():
+        yield reader
+
+    monkeypatch.setattr(preview_history, "default_reader", factory)
+
+
 async def test_preview_persists_subset_without_jobs_or_outbox(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
     await _seed(session_maker)
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    _patch_preview_reader(monkeypatch, _Reader())
     run = await runner.run_preview(
         RunParams(
             provider=PROVIDER_EASYWEEK,
@@ -587,6 +606,10 @@ async def test_preview_persists_subset_without_jobs_or_outbox(session_maker, mon
     async with session_maker() as session:
         recipient = await session.scalar(select(CampaignRecipient).where(CampaignRecipient.campaign_run_id == run.id))
         assert recipient is not None and recipient.source_easyweek_event_id is not None
+        # §47.1: a published row is one the live check verified, and the facts it
+        # was published on are kept with it.
+        assert recipient.status == "candidate"
+        assert recipient.excluded_reason is None
         assert await session.scalar(select(func.count()).select_from(MessageJob)) == 0
         assert await session.scalar(select(func.count()).select_from(OutboxMessage)) == 0
 
@@ -694,6 +717,7 @@ async def _preview(session_maker, monkeypatch: pytest.MonkeyPatch) -> CampaignRu
     await _seed(session_maker)
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    _patch_preview_reader(monkeypatch, _Reader())
     return await runner.run_preview(
         RunParams(
             provider=PROVIDER_EASYWEEK,

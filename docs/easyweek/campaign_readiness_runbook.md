@@ -353,6 +353,130 @@ the addition, and a frozen or already-used preview still refuses it. The §44
 list mode «предыдущий визит в Altegio / ноль записей EasyWeek» does not apply to
 this case.
 
+## Live visit history before a new preview publishes its audience
+
+A counter inside a webhook is a claim about a moment that has passed. The number
+of visits a person has made is a property of their whole history, and only
+EasyWeek holds that. So for every new `new_clients_monthly` preview, each
+locally proven candidate is re-proven against a read-only GET of its own source
+booking and of its customer's complete booking list **before** the automatic
+audience is written.
+
+**The case this exists for.** One customer, two different completed and
+non-cancelled October bookings. EasyWeek delivered `booking-succeeded` for the
+first with `visits_total=0` and for the second with `visits_total=1`. Both were
+stored, and the local pre-selection took the second delivery for a first visit:
+on its own terms it is a textbook proof — source counter 1, current counter 1,
+paired timestamp. The full history showed two completed visits and nothing
+booked ahead, so the voucher was about to go to somebody who had already come
+back.
+
+**What the live check requires.** The source record is bound by its exact
+booking UUID and the registry's `location_uuid`; the customer comes from that
+booking's own `customer.uuid` and is re-read directly; the history is that one
+card's workspace-wide booking list, read to the end under the existing
+pagination contract. Clients are never joined by name or by a matching phone
+number. A reassigned booking or an ambiguous identity gives no right to include
+the row.
+
+Then, as of one server moment:
+
+* exactly one completed, non-cancelled visit in the whole available history, and
+  it must be the source visit;
+* that source visit inside the selected branch's calendar period;
+* no active future booking.
+
+Visits before the period, returns inside the month, and returns between the end
+of the month and the moment the preview is created all count — including at
+another branch of the same workspace and for another service. A cancellation
+proves nothing, and neither does a start time that has merely passed.
+
+**Period boundaries, time zone and cutoff.** The period is the half-open
+`[period_start, period_end)` the run was created with, used as absolute
+instants — the same two values the local pre-selection matched `Record.starts_at`
+against, so the two phases cannot disagree about which month a visit belongs to.
+Nothing is re-derived from a wall clock or a branch offset, which is what makes
+a daylight-saving change harmless: an instant is on one side of an instant. One
+server moment, taken before anything is read, is the cutoff for the whole
+preview; the moment each row's history was actually read is recorded separately,
+per row.
+
+**Where the facts are.** The run meta carries `live_history_check` with the
+cutoff, the start and end of the live phase, and three counters that are
+deliberately not two: `history_verified_first_visit`,
+`history_proven_exclusions` and `history_unverified_candidates`. The last one is
+"we could not check", and it is never added to the second. Each row carries its
+own PII-free facts — visit counts in, before and after the period, the
+future-booking state, the reason and the read moment — in the recipient's own
+snapshot, on excluded rows as well as published ones, so an exclusion can be
+investigated without reading anybody's history again.
+
+**What the operator sees, and the four answers they must be able to tell apart.**
+On the preview page, on `/ops/campaigns/<run_id>/recipients` and in the
+recipients JSON (`history_check`), built once on the server so the three cannot
+disagree:
+
+* «В периоде кампании — 2 завершённых визита. Активная будущая запись: нет.»
+* «В периоде кампании — 1 визит, после окончания периода клиент вернулся ещё
+  раз (1 визит).»
+* «Есть активная будущая запись.»
+* «Историю не удалось проверить: <причина>. Число завершённых визитов
+  неизвестно. Активная будущая запись: не проверено.»
+
+The future-booking state has three values — `present`, `absent` and
+`unchecked` — and a visit count is printed only when a complete history was
+actually read. An unverified row never shows a count of zero, and it is never
+shown in the colour of a row that was checked and refused. The same tri-state
+now runs through the voucher delivery proof: a refusal about the number of
+completed visits no longer carries `active_future_booking_present`, which was a
+reason derived from a default rather than from evidence.
+
+**Reliability.** Every EasyWeek read happens outside the write transaction, with
+no lock held; the publication of the rows and the counters is one transaction.
+The phase is bounded in time, in pagination, in per-candidate time and in
+concurrency, with a process-wide gate so that two operators creating previews
+for two different branches share one workspace quota. `Retry-After` and the
+retry schedule belong to the client. A 429, a timeout, a 5xx, an incomplete
+history, a changed identity or a database failure all withhold the row, each
+with its own stable reason; a proven business exclusion and a technical
+uncertainty are never reported as the same thing.
+
+**What this does not change.** The manual basis `operator_manual_selection`, the
+zero-counter diagnostic and its separate history check, the protection against
+issuing a voucher twice, the fences and the separate send authorisation all
+continue to apply. A client whose delivery reported the counter `0` is not moved
+into the audience by any of this. Earlier previews are not recalculated, and a
+snapshot created before this check simply carries no facts — which every screen
+reports as "not checked" rather than as a failure. Verifying the composition at
+preview time does not replace the §44.4 re-check before freezing and sending.
+
+## Creating a new mailing in Ops: EasyWeek only
+
+`/ops/campaigns/new-clients` opens in EasyWeek mode and the operator chooses one
+branch from the server-side registry. The template lookup and the preview
+request both name `easyweek` explicitly. The provider select, the Altegio
+cabinet select, the loyalty-card type, the follow-up block, the Run button and
+the progress panel are removed, not hidden — together with the background reads
+that hung off them, so the page no longer asks for Altegio card types,
+templates or previous-period loyalty cards when it loads.
+
+A new Altegio mailing cannot be created from Ops through any path. The campaign
+list and the run detail page no longer offer Run, Run from preview or Run again,
+and an old `?from_preview=<id>` link to an Altegio run explains itself and links
+to that run's own history instead of filling the form. An EasyWeek
+`?from_preview=<id>` link still opens its snapshot read-only, with the branch and
+period frozen, and starts no new history check: opening a historical snapshot
+shows what it was published on. A fresh composition check, with its own
+timestamp, is the one in «Ваучеры».
+
+Everything about reading history is unchanged: the campaign list and its
+provider filter, direct links, recipients, reports, progress and every stored
+Altegio value. The loyalty-card cleanup endpoints
+(`/ops/campaigns/outstanding-cards`, `/ops/campaigns/bulk-delete-cards`) and
+every other campaign API are untouched; only the panel that drove them from this
+form is gone. The UI change grants no new authority to issue vouchers or to send
+in any branch.
+
 ## Read-only voucher evidence
 
 The only confirmed Public API voucher-template identity is UUID

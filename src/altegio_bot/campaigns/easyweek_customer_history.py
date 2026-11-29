@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable, Final, Protocol
+from typing import Any, Awaitable, Callable, Final, Iterable, Protocol
 
 from altegio_bot.easyweek_client import (
     CUSTOMER_BOOKINGS_PER_PAGE,
@@ -40,6 +40,7 @@ HISTORY_DUPLICATE_BOOKING_UUID: Final = "easyweek_campaign_history_duplicate_boo
 HISTORY_SOURCE_BOOKING_ABSENT: Final = "easyweek_campaign_source_booking_absent_from_history"
 HISTORY_SOURCE_BOOKING_STATE_MISMATCH: Final = "easyweek_campaign_source_booking_state_mismatch"
 HISTORY_COMPLETED_VISITS_NOT_ONE: Final = "easyweek_campaign_completed_visits_not_one"
+HISTORY_SOURCE_VISIT_OUTSIDE_PERIOD: Final = "easyweek_campaign_source_visit_outside_period"
 HISTORY_ACTIVE_FUTURE_BOOKING: Final = "easyweek_campaign_active_future_booking"
 API_CONFIGURATION_UNAVAILABLE: Final = "easyweek_campaign_api_configuration_unavailable"
 API_RETRYABLE_UNCERTAINTY: Final = "easyweek_campaign_api_retryable_uncertainty"
@@ -50,6 +51,25 @@ class LiveProofDisposition(str, Enum):
     BUSINESS_EXCLUSION = "business_exclusion"
     PERMANENT_REFUSAL = "permanent_refusal"
     RETRYABLE_UNCERTAINTY = "retryable_uncertainty"
+
+
+class FutureBookingState(str, Enum):
+    """Three answers, because a boolean only has two and one of them is a lie.
+
+    ``UNCHECKED`` is the one a single boolean cannot express: the history was
+    never read to the end, so nothing is known about what this customer has
+    booked ahead. Reported as ``False`` it became "there is an active future
+    booking" on every surface downstream — a refusal reason invented out of a
+    default value, which is exactly what §47 names as the defect.
+
+    ``ABSENT`` is a positive finding and requires a complete history. ``PRESENT``
+    names at least one booking that is not cancelled and starts after the moment
+    the check was taken against.
+    """
+
+    PRESENT = "present"
+    ABSENT = "absent"
+    UNCHECKED = "unchecked"
 
 
 class CustomerHistoryReader(Protocol):
@@ -69,12 +89,22 @@ class CustomerLiveProof:
     history_complete: bool = False
     completed_visit_count: int | None = None
     first_visit_current: bool = False
-    no_active_future_booking: bool = False
+    # Tri-state, and the stored field: ``no_active_future_booking`` below is
+    # derived from it. Once a complete history is in hand this is a FINDING —
+    # computed before any business rule refuses, so a refusal about the number
+    # of completed visits no longer carries a default that reads as "there is a
+    # future booking".
+    future_booking: FutureBookingState = FutureBookingState.UNCHECKED
     live_guard_ready: bool = False
     retryable_uncertainty: bool = False
     reason: str | None = None
     disposition: LiveProofDisposition = LiveProofDisposition.PERMANENT_REFUSAL
     pages_read: int = 0
+
+    @property
+    def no_active_future_booking(self) -> bool:
+        """Proven absence only. ``UNCHECKED`` is not absence and not presence."""
+        return self.future_booking is FutureBookingState.ABSENT
 
 
 @dataclass(frozen=True)
@@ -115,7 +145,7 @@ def _refusal(
     history_complete: bool = False,
     completed_visit_count: int | None = None,
     first_visit_current: bool = False,
-    no_active_future_booking: bool = False,
+    future_booking: FutureBookingState = FutureBookingState.UNCHECKED,
     pages_read: int = 0,
 ) -> CustomerLiveProof:
     return CustomerLiveProof(
@@ -124,7 +154,7 @@ def _refusal(
         history_complete=history_complete,
         completed_visit_count=completed_visit_count,
         first_visit_current=first_visit_current,
-        no_active_future_booking=no_active_future_booking,
+        future_booking=future_booking,
         retryable_uncertainty=disposition is LiveProofDisposition.RETRYABLE_UNCERTAINTY,
         reason=reason,
         disposition=disposition,
@@ -512,6 +542,25 @@ async def read_customer_bookings(
     )
 
 
+def _as_utc(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc) if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def _future_booking_state(rows: Iterable[_Booking], *, cutoff: datetime) -> FutureBookingState:
+    """Is anything booked ahead of *cutoff*? Only ever called on a COMPLETE history.
+
+    A cancelled booking is not booked ahead, and a start time that has merely
+    passed is not a visit — §47.1 says both in as many words. Nothing else is
+    consulted: a status name, a "completed" flag on a future row or the absence
+    of one prove nothing about whether a slot is still held.
+    """
+    moment = _as_utc(cutoff)
+    for row in rows:
+        if not row.is_canceled and _as_utc(row.start_time) > moment:
+            return FutureBookingState.PRESENT
+    return FutureBookingState.ABSENT
+
+
 async def prove_customer_booking_history(
     reader: CustomerHistoryReader,
     *,
@@ -563,6 +612,12 @@ async def prove_customer_booking_history(
             pages_read=pages_read,
         )
     rows = rows_or_none
+    # Computed HERE, from the complete history, before any business rule gets to
+    # refuse. Every refusal below therefore carries the real finding instead of a
+    # default: a customer with two completed visits and nothing booked ahead is
+    # reported as ABSENT, which is what §47 asks for and what the old early
+    # return could not say.
+    future_booking = _future_booking_state(rows.values(), cutoff=now)
     history_source = rows.get(source.booking_uuid)
     if history_source is None:
         return _refusal(
@@ -570,6 +625,7 @@ async def prove_customer_booking_history(
             source_booking_current=True,
             customer_identity_current=True,
             history_complete=True,
+            future_booking=future_booking,
             pages_read=pages_read,
         )
     if (history_source.is_canceled, history_source.is_completed) != (source.is_canceled, source.is_completed):
@@ -578,6 +634,7 @@ async def prove_customer_booking_history(
             source_booking_current=True,
             customer_identity_current=True,
             history_complete=True,
+            future_booking=future_booking,
             pages_read=pages_read,
         )
     completed_count = sum(row.is_completed and not row.is_canceled for row in rows.values())
@@ -590,13 +647,10 @@ async def prove_customer_booking_history(
             customer_identity_current=True,
             history_complete=True,
             completed_visit_count=completed_count,
+            future_booking=future_booking,
             pages_read=pages_read,
         )
-    now_utc = now.astimezone(timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
-    has_active_future = any(
-        not row.is_canceled and row.start_time.astimezone(timezone.utc) > now_utc for row in rows.values()
-    )
-    if has_active_future:
+    if future_booking is FutureBookingState.PRESENT:
         return _refusal(
             HISTORY_ACTIVE_FUTURE_BOOKING,
             disposition=LiveProofDisposition.BUSINESS_EXCLUSION,
@@ -605,6 +659,7 @@ async def prove_customer_booking_history(
             history_complete=True,
             completed_visit_count=completed_count,
             first_visit_current=True,
+            future_booking=future_booking,
             pages_read=pages_read,
         )
     return CustomerLiveProof(
@@ -613,8 +668,272 @@ async def prove_customer_booking_history(
         history_complete=True,
         completed_visit_count=completed_count,
         first_visit_current=True,
-        no_active_future_booking=True,
+        future_booking=future_booking,
         live_guard_ready=True,
         disposition=LiveProofDisposition.READY,
         pages_read=pages_read,
     )
+
+
+# ---------------------------------------------------------------------------
+# §47.1 — the facts a new preview's automatic audience is decided on
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FirstVisitHistoryFacts:
+    """One candidate's live history, as findings rather than a verdict alone.
+
+    Why this exists beside :func:`prove_customer_booking_history`
+    ------------------------------------------------------------
+    That function answers "may this recipient still be sent the voucher?" and
+    stops at the first business rule that says no. §47.1 asks something an
+    operator has to be able to read off the screen: how many completed visits
+    fell inside the campaign's period, how many happened after it and before the
+    cutoff, and whether anything is booked ahead — and it asks for all of that
+    *even when the answer is no*. A verdict with one reason code cannot
+    distinguish "two visits in October" from "one in October and a return in
+    November", and those are two different conversations with the customer.
+
+    So the READ is shared — the same strict booking projection, the same card
+    proof, the same page-by-page pagination contract — and this adds the
+    classification. Nothing here relaxes a check; a refusal is still a refusal.
+
+    What a ``None`` count means
+    ---------------------------
+    "Not known", never zero. Every count stays ``None`` unless
+    ``history_complete`` is true, because a partial read cannot support a
+    negative conclusion: the whole point of §47 is that an unverified row must
+    not be shown as a verified one.
+
+    Period boundaries
+    -----------------
+    The half-open ``[period_start, period_end)`` the run was created with, used
+    as absolute instants — the same two values the local pre-selection matched
+    ``Record.starts_at`` against, so the two phases cannot disagree about what
+    "this month" means. Nothing is re-derived from a wall clock or a branch
+    offset here, which is also what makes a daylight-saving change harmless: an
+    instant is on one side of an instant.
+    """
+
+    disposition: LiveProofDisposition
+    reason: str | None
+    source_booking_current: bool = False
+    customer_identity_current: bool = False
+    history_complete: bool = False
+    completed_visits_total: int | None = None
+    completed_visits_before_period: int | None = None
+    completed_visits_in_period: int | None = None
+    completed_visits_after_period: int | None = None
+    # Was the source booking itself a completed, non-cancelled visit inside the
+    # period? ``None`` while the history is not complete.
+    source_visit_in_period: bool | None = None
+    future_booking: FutureBookingState = FutureBookingState.UNCHECKED
+    pages_read: int = 0
+    # When the live read was taken. Deliberately separate from the preview's
+    # cutoff: §47.1 requires both, because one is the moment the rule is applied
+    # at and the other is the moment the data was observed.
+    checked_at: datetime | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self.disposition is LiveProofDisposition.READY
+
+    @property
+    def retryable_uncertainty(self) -> bool:
+        return self.disposition is LiveProofDisposition.RETRYABLE_UNCERTAINTY
+
+    @property
+    def proven_business_exclusion(self) -> bool:
+        """A decided NO about this person, as opposed to a failure to decide."""
+        return self.disposition is LiveProofDisposition.BUSINESS_EXCLUSION
+
+    def as_safe_dict(self) -> dict[str, Any]:
+        """PII-free facts for storage and for the operator's screen.
+
+        No UUID, no phone, no name, no booking id and no response body — ids and
+        counters only, exactly as every other durable diagnostic in this phase.
+        """
+        return {
+            "disposition": self.disposition.value,
+            "reason": self.reason,
+            "source_booking_current": self.source_booking_current,
+            "customer_identity_current": self.customer_identity_current,
+            "history_complete": self.history_complete,
+            "completed_visits_total": self.completed_visits_total,
+            "completed_visits_before_period": self.completed_visits_before_period,
+            "completed_visits_in_period": self.completed_visits_in_period,
+            "completed_visits_after_period": self.completed_visits_after_period,
+            "source_visit_in_period": self.source_visit_in_period,
+            "future_booking": self.future_booking.value,
+            "pages_read": self.pages_read,
+            "checked_at": self.checked_at.isoformat() if self.checked_at is not None else None,
+        }
+
+
+def _facts_from_refusal(proof: CustomerLiveProof, *, checked_at: datetime) -> FirstVisitHistoryFacts:
+    """A read that never produced a complete history, as facts with no counts."""
+    return FirstVisitHistoryFacts(
+        disposition=proof.disposition,
+        reason=proof.reason,
+        source_booking_current=proof.source_booking_current,
+        customer_identity_current=proof.customer_identity_current,
+        history_complete=False,
+        future_booking=FutureBookingState.UNCHECKED,
+        pages_read=proof.pages_read,
+        checked_at=checked_at,
+    )
+
+
+async def prove_first_visit_composition(
+    reader: CustomerHistoryReader,
+    *,
+    expected_booking_uuid: uuid.UUID,
+    location: EasyWeekLocation,
+    period_start: datetime,
+    period_end: datetime,
+    cutoff: datetime,
+    checked_at: datetime,
+    pause: Callable[[float], Awaitable[None]] | None = None,
+    pause_sec: float = 0.0,
+) -> FirstVisitHistoryFacts:
+    """Read one candidate's live history and classify it against §47.1.
+
+    Strictly read-only: ``get_booking``, ``get_customer`` and the paginated
+    ``list_customer_bookings``. No database access, no lock, no mutation — the
+    caller must not hold either across this call.
+
+    The identity chain is the one §47.1 names and nothing weaker: the source
+    booking is bound by its exact UUID and the registry's ``location_uuid``, the
+    customer comes from that booking's own ``customer.uuid`` and is re-read
+    directly, and the history is the workspace-wide list of that one card. A
+    name, a phone number or a numeric collision never joins two people here.
+    """
+    try:
+        direct_payload = await reader.get_booking(str(expected_booking_uuid))
+    except Exception as exc:  # noqa: BLE001 - only typed classes are inspected
+        return _facts_from_refusal(_api_refusal(exc, stage="source"), checked_at=checked_at)
+    source, reason, disposition = _source_booking(
+        direct_payload,
+        expected_booking_uuid=expected_booking_uuid,
+        location=location,
+    )
+    if source is None:
+        return FirstVisitHistoryFacts(
+            disposition=disposition,
+            reason=reason or SOURCE_BOOKING_MALFORMED,
+            checked_at=checked_at,
+        )
+
+    async def paced() -> None:
+        if pause is not None:
+            await pause(pause_sec)
+
+    await paced()
+    try:
+        customer_payload = await reader.get_customer(str(source.customer_uuid))
+    except Exception as exc:  # noqa: BLE001
+        refusal = _api_refusal(exc, stage="customer")
+        return _facts_from_refusal(refusal, checked_at=checked_at)
+    observed_customer_uuid = _customer_uuid(customer_payload)
+    if observed_customer_uuid is None:
+        return FirstVisitHistoryFacts(
+            disposition=LiveProofDisposition.PERMANENT_REFUSAL,
+            reason=CUSTOMER_RESPONSE_MALFORMED,
+            source_booking_current=True,
+            checked_at=checked_at,
+        )
+    if observed_customer_uuid != source.customer_uuid:
+        # The card this booking names resolves to somebody else. Never followed:
+        # an ambiguous identity gives no right to include the row.
+        return FirstVisitHistoryFacts(
+            disposition=LiveProofDisposition.PERMANENT_REFUSAL,
+            reason=CUSTOMER_UUID_MISMATCH,
+            source_booking_current=True,
+            checked_at=checked_at,
+        )
+
+    rows_or_none, collect_reason, collect_disposition, pages_read = await _collect_customer_history(
+        reader, customer_uuid=source.customer_uuid, paced=paced
+    )
+    if rows_or_none is None:
+        return FirstVisitHistoryFacts(
+            disposition=collect_disposition,
+            reason=collect_reason or HISTORY_PAGINATION_INCOMPLETE,
+            source_booking_current=True,
+            customer_identity_current=True,
+            history_complete=False,
+            pages_read=pages_read,
+            checked_at=checked_at,
+        )
+
+    rows = rows_or_none
+    start = _as_utc(period_start)
+    end = _as_utc(period_end)
+    completed = [row for row in rows.values() if row.is_completed and not row.is_canceled]
+    before = sum(1 for row in completed if _as_utc(row.start_time) < start)
+    inside = sum(1 for row in completed if start <= _as_utc(row.start_time) < end)
+    after = sum(1 for row in completed if _as_utc(row.start_time) >= end)
+    future_booking = _future_booking_state(rows.values(), cutoff=cutoff)
+    history_source = rows.get(source.booking_uuid)
+    source_in_period = (
+        history_source is not None
+        and history_source.is_completed
+        and not history_source.is_canceled
+        and start <= _as_utc(history_source.start_time) < end
+    )
+
+    def facts(
+        *,
+        disposition: LiveProofDisposition,
+        reason: str | None,
+    ) -> FirstVisitHistoryFacts:
+        return FirstVisitHistoryFacts(
+            disposition=disposition,
+            reason=reason,
+            source_booking_current=True,
+            customer_identity_current=True,
+            history_complete=True,
+            completed_visits_total=len(completed),
+            completed_visits_before_period=before,
+            completed_visits_in_period=inside,
+            completed_visits_after_period=after,
+            source_visit_in_period=source_in_period,
+            future_booking=future_booking,
+            pages_read=pages_read,
+            checked_at=checked_at,
+        )
+
+    if history_source is None:
+        return facts(disposition=LiveProofDisposition.PERMANENT_REFUSAL, reason=HISTORY_SOURCE_BOOKING_ABSENT)
+    state_matches = (history_source.is_canceled, history_source.is_completed) == (
+        source.is_canceled,
+        source.is_completed,
+    )
+    if not state_matches or _as_utc(history_source.start_time) != _as_utc(source.start_time):
+        # The two answers about one booking disagree. Not resolved by preferring
+        # either: §47.1 requires the source record and its state to reconcile.
+        return facts(
+            disposition=LiveProofDisposition.PERMANENT_REFUSAL,
+            reason=HISTORY_SOURCE_BOOKING_STATE_MISMATCH,
+        )
+    # The order below is the operator's order, not an implementation accident.
+    # "How many visits were there" is the first question, and it is the one that
+    # separates the control case — two different October bookings, counters 0
+    # and 1 — from a return after the month and from a slot booked ahead.
+    if len(completed) != 1:
+        return facts(
+            disposition=LiveProofDisposition.BUSINESS_EXCLUSION,
+            reason=HISTORY_COMPLETED_VISITS_NOT_ONE,
+        )
+    if not source_in_period:
+        return facts(
+            disposition=LiveProofDisposition.BUSINESS_EXCLUSION,
+            reason=HISTORY_SOURCE_VISIT_OUTSIDE_PERIOD,
+        )
+    if future_booking is not FutureBookingState.ABSENT:
+        return facts(
+            disposition=LiveProofDisposition.BUSINESS_EXCLUSION,
+            reason=HISTORY_ACTIVE_FUTURE_BOOKING,
+        )
+    return facts(disposition=LiveProofDisposition.READY, reason=None)

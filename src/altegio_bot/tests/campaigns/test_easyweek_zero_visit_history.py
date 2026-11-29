@@ -135,6 +135,10 @@ from altegio_bot.models.models import (
     OutboxMessage,
     Record,
 )
+from altegio_bot.tests.easyweek_preview_history_fixtures import (
+    patch_preview_reader,
+    single_visit_world,
+)
 from altegio_bot.tests.easyweek_zero_visit_fixtures import (
     COMPANY_ID,
     LOCATION_UUID,
@@ -2006,15 +2010,22 @@ async def test_the_recipients_page_shows_the_reason_and_no_proof_claim(
 async def test_the_all_recipients_table_picks_its_label_from_the_proof(
     session_maker, monkeypatch: pytest.MonkeyPatch, ui_client
 ) -> None:
-    """The "Все" mode renders the sub-label from the recorded proof, not the basis."""
+    """The "Все" mode renders the sub-label from the recorded proof, not the basis.
+
+    §47.1 sharpened the wording rather than the rule: a recorded source proof is
+    now stated as the SEGMENTER's local proof, because publishing a row also
+    requires the live history to agree, and one label must not be read as both.
+    """
     page = (await ui_client.get("/ops/campaigns/new-clients")).text
 
     table_fn = page[page.find("function renderRecipientsTable") :][:4000]
     assert "AUTO_PROOF_LABELS" in page
     assert "r.first_visit_proof_recorded" in table_fn
-    assert '"первый визит не доказан", "первый визит доказан сегментатором"' in page
-    # The basis map no longer carries the claim on its own.
+    assert '"локальное доказательство отсутствует", "локальное доказательство сегментатора"' in page
+    # The basis map still does not carry the claim on its own.
     assert '"earned_first_visit": [\'<span class="badge bg-secondary">auto</span>\', ""]' in page
+    # And the live verdict is its own column, never folded into the basis.
+    assert "Проверка истории" in table_fn
 
 
 async def test_a_proven_candidate_still_reports_its_proof(
@@ -2023,9 +2034,13 @@ async def test_a_proven_candidate_still_reports_its_proof(
     """The ordinary earned row is unchanged by any of this."""
     from altegio_bot.tests.easyweek_zero_visit_fixtures import STAMP
 
-    await seed_person(session_maker, 2, visits_total=1, local_counter=1, local_stamp=STAMP)
+    person = await seed_person(session_maker, 2, visits_total=1, local_counter=1, local_stamp=STAMP)
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    # §47.1: an earned row is published only once the live history agrees, so the
+    # world this preview is created in has to say what EasyWeek reports. One
+    # completed visit, its own, and nothing booked ahead.
+    patch_preview_reader(monkeypatch, single_visit_world([person], location_uuid=LOCATION_UUID, start_time=START))
     run = await runner.run_preview(
         RunParams(
             provider=PROVIDER_EASYWEEK,
@@ -2953,9 +2968,10 @@ async def test_a_proven_candidate_keeps_its_own_period_count(session_maker, monk
     """The earned path is untouched: one proven source booking, counted as one."""
     from altegio_bot.tests.easyweek_zero_visit_fixtures import STAMP
 
-    await seed_person(session_maker, 3, visits_total=1, local_counter=1, local_stamp=STAMP)
+    person = await seed_person(session_maker, 3, visits_total=1, local_counter=1, local_stamp=STAMP)
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    patch_preview_reader(monkeypatch, single_visit_world([person], location_uuid=LOCATION_UUID, start_time=START))
     run = await runner.run_preview(
         RunParams(
             provider=PROVIDER_EASYWEEK,

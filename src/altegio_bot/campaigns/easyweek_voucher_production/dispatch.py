@@ -498,6 +498,11 @@ class CompositionView:
     # NOT what the page builds its own deadline from: a page that learned its
     # deadline from answers has no deadline for the answer that never arrives.
     read_budget_seconds: int = 0
+    # §47: when this read was taken. A composition check is a FRESH read of the
+    # provider, and on an old preview its answer may legitimately differ from the
+    # facts the snapshot was published on — so the screen has to say which moment
+    # it is showing. ``None`` only where no read was attempted at all.
+    checked_at: datetime | None = None
 
     @property
     def proven_line_count(self) -> int:
@@ -536,6 +541,7 @@ class CompositionView:
             "payment_account_label": self.payment_account_label,
             "composition_digest": self.composition_digest,
             "read_budget_seconds": self.read_budget_seconds,
+            "checked_at": self.checked_at.isoformat() if self.checked_at is not None else None,
             "recipients": [line.as_ui_dict() for line in self.lines],
             "earned_recipient_count": sum(line.recipient_basis == "earned_first_visit" for line in self.lines),
             "manual_recipient_count": sum(line.recipient_basis == "operator_manual_selection" for line in self.lines),
@@ -591,6 +597,8 @@ async def inspect_composition(
     # guess about it — and so the answer can carry the number the page should wait.
     budget = composition_read_budget_seconds(await active_recipient_count(session_maker, preview_run_id))
     carrier = transports or Transports()
+    # Captured once, and reported: the moment this check read the provider.
+    checked_at = utcnow()
     try:
         async with carrier.reader() as reader:
             async with session_maker() as session:
@@ -599,7 +607,7 @@ async def inspect_composition(
                         session,
                         preview_run_id=preview_run_id,
                         client_reader=reader,
-                        now=utcnow(),
+                        now=checked_at,
                         approval=None,
                         schema_version=new_mailing_contract().request_schema_version,
                     )
@@ -620,6 +628,7 @@ async def inspect_composition(
             known=False,
             blockers=(COMPOSITION_READ_TIMEOUT,),
             read_budget_seconds=budget,
+            checked_at=checked_at,
         )
     except EasyWeekConfigError:
         return CompositionView(
@@ -635,6 +644,7 @@ async def inspect_composition(
             known=False,
             read_budget_seconds=budget,
             blockers=(RUNTIME_IDENTITY_UNUSABLE,),
+            checked_at=checked_at,
         )
     except EasyWeekError:
         return CompositionView(
@@ -650,6 +660,7 @@ async def inspect_composition(
             known=False,
             read_budget_seconds=budget,
             blockers=(API_UNAVAILABLE,),
+            checked_at=checked_at,
         )
     except SQLAlchemyError:
         return CompositionView(
@@ -665,6 +676,7 @@ async def inspect_composition(
             known=False,
             read_budget_seconds=budget,
             blockers=(DATABASE_UNAVAILABLE,),
+            checked_at=checked_at,
         )
 
     reasons = tuple(reason for reason in composition.reasons if reason not in _APPROVAL_NUMBER_REASONS)
@@ -696,6 +708,7 @@ async def inspect_composition(
         observed_active=composition.observed_active or composition.recipient_count,
         blockers=blockers,
         read_budget_seconds=budget,
+        checked_at=checked_at,
     )
 
 
