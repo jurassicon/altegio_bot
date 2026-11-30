@@ -17,6 +17,7 @@ import pytest
 from altegio_bot.easyweek_client import (
     EasyWeekAuthError,
     EasyWeekPermanentError,
+    EasyWeekRetryableError,
 )
 from altegio_bot.easyweek_migration.branch_identity import BranchIdentityResult
 from altegio_bot.easyweek_migration.canary import CanaryVerdict
@@ -525,3 +526,72 @@ def test_the_gate_records_what_it_proved(manifest, directory):
     result = gate(manifest=manifest, directory=directory)
     assert result.as_safe_dict()["branch_identity"]["proven"] is True
     assert result.as_safe_dict()["canary"]["licensed"] is True
+
+
+# ---------------------------------------------------------------------------
+# §47 review round 3, item 4: a bounded wait on the booking-creation path
+# ---------------------------------------------------------------------------
+
+
+async def test_a_day_long_retry_after_neither_sleeps_nor_reposts():
+    """``Retry-After: 86400`` on ``POST /bookings``: both answers are wrong.
+
+    Sleeping on it parks the operator's request for a day. Repeating the POST
+    before it elapses sends the very request the rate limiter just refused, and a
+    booking creation is the one mutation where a needless repeat can double a
+    booking. So the attempt ends as a rate-limited retryable failure: nothing was
+    created, nothing was waited for, and the caller may come back later.
+    """
+    posts: list[int] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(1)
+        return httpx.Response(429, headers={"Retry-After": "86400"})
+
+    async with make_client(handler, max_attempts=3, sleeps=sleeps) as client:
+        with pytest.raises(EasyWeekRetryableError):
+            await client.create_booking(booking_body())
+
+    assert len(posts) == 1, "the POST was repeated inside a delay the server set"
+    assert all(delay < 60.0 for delay in sleeps), f"the client slept on a delay it cannot honour: {sleeps}"
+
+
+async def test_a_day_long_retry_after_on_the_cart_path_behaves_the_same():
+    """The second creation path, with the same rule. Two paths, one behaviour."""
+    from altegio_bot.tests.test_easyweek_migration_cart import cart_body
+
+    posts: list[int] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(1)
+        return httpx.Response(429, headers={"Retry-After": "86400"})
+
+    async with make_client(handler, max_attempts=3, sleeps=sleeps) as client:
+        with pytest.raises(EasyWeekRetryableError):
+            await client.create_cart_booking(cart_body())
+
+    assert len(posts) == 1
+    assert all(delay < 60.0 for delay in sleeps), f"the client slept on a delay it cannot honour: {sleeps}"
+
+
+async def test_a_short_retry_after_is_still_honoured_on_the_creation_path():
+    """The control: a delay this client will wait for is waited in full and retried."""
+    posts: list[int] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(1)
+        if len(posts) == 1:
+            return httpx.Response(429, headers={"Retry-After": "4"})
+        return httpx.Response(201, json={"uuid": BOOKING_UUID})
+
+    async with make_client(handler, max_attempts=3, sleeps=sleeps) as client:
+        created = await client.create_booking(booking_body())
+
+    assert created.booking_uuid == BOOKING_UUID
+    assert len(posts) == 2
+    # The server's delay, in full. The rate limiter's own pacing may add a
+    # sub-second sleep after it, which is not what this asserts.
+    assert sleeps[0] == 4.0

@@ -33,6 +33,10 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_customer_history import (
+    FACT_SOURCE_EASYWEEK,
+    SOURCE_CUSTOMER_UUID_UNPROVEN,
+)
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader, FutureBookingState, evaluate_recipient
 from altegio_bot.campaigns.easyweek_voucher_delivery.identity import (
     ACTIVE_FUTURE_BOOKING_PRESENT,
@@ -103,6 +107,15 @@ class RecipientProof:
     # identically when the same plan is rebuilt seconds later, which a read
     # timestamp would make impossible. For the screen only.
     history_facts: dict[str, Any] | None = None
+    # §47 review item 6. The reason as it was DECIDED, and the system that
+    # decided it. This phase translates every reason into its own vocabulary —
+    # twice, counting the production phase — so by the time a row reaches an
+    # operator the code in the runbook has been replaced by a local synonym and
+    # "our own records" has become indistinguishable from "EasyWeek says so".
+    # Carried, not re-derived: a screen cannot work this out from a translated
+    # code, and guessing it is how the two became one sentence.
+    origin_reason: str | None = None
+    origin_source: str | None = None
 
     def as_safe_dict(self) -> dict[str, Any]:
         # Deliberately without ``proven_at``. This dict is signed into the stage
@@ -441,6 +454,8 @@ async def prove_recipient(
             recipient_basis=basis,
             checks=checks,
             history_facts=history_facts,
+            origin_reason=result.origin_reason,
+            origin_source=result.origin_source,
         )
 
     # -- which EasyWeek customer the voucher belongs to ---------------------
@@ -461,6 +476,10 @@ async def prove_recipient(
             recipient_basis=basis,
             checks=checks,
             history_facts=history_facts,
+            # Decided by this read, not by the guard above: the booking answered
+            # and did not name a customer we can use.
+            origin_reason=SOURCE_CUSTOMER_UUID_UNPROVEN,
+            origin_source=FACT_SOURCE_EASYWEEK,
         )
 
     return RecipientProof(

@@ -63,6 +63,7 @@ from altegio_bot.easyweek_client import (
     _normalize_base_url,
     _parse_retry_after,
     _unwrap_secret,
+    bounded_retry_delay,
 )
 from altegio_bot.settings import settings
 
@@ -629,7 +630,18 @@ class EasyWeekMigrationWriteClient:
                 )
                 if attempt < self._max_attempts:
                     retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    await self._sleep(retry_after if retry_after is not None else _backoff_delay(attempt))
+                    delay = bounded_retry_delay(retry_after, attempt=attempt)
+                    if delay is None:
+                        # The workspace asked for longer than this client waits.
+                        # A booking creation must do NEITHER of the two things
+                        # that were tempting here: not sleep on it — a literal
+                        # ``Retry-After: 86400`` is a day with the operator's
+                        # request still open — and not repeat the POST early,
+                        # which is the request the rate limiter just refused.
+                        # So the attempt ends as a rate-limited retryable
+                        # failure, and nothing was created.
+                        break
+                    await self._sleep(delay)
                     continue
                 break
 
@@ -775,7 +787,18 @@ class EasyWeekMigrationWriteClient:
                 )
                 if attempt < self._max_attempts:
                     retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    await self._sleep(retry_after if retry_after is not None else _backoff_delay(attempt))
+                    delay = bounded_retry_delay(retry_after, attempt=attempt)
+                    if delay is None:
+                        # The workspace asked for longer than this client waits.
+                        # A booking creation must do NEITHER of the two things
+                        # that were tempting here: not sleep on it — a literal
+                        # ``Retry-After: 86400`` is a day with the operator's
+                        # request still open — and not repeat the POST early,
+                        # which is the request the rate limiter just refused.
+                        # So the attempt ends as a rate-limited retryable
+                        # failure, and nothing was created.
+                        break
+                    await self._sleep(delay)
                     continue
                 break
 

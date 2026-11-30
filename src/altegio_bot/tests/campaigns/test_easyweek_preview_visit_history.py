@@ -52,6 +52,7 @@ from altegio_bot.campaigns.easyweek_customer_history import (
 )
 from altegio_bot.campaigns.easyweek_eligibility import OPTED_OUT
 from altegio_bot.campaigns.easyweek_preview_history import (
+    HISTORY_CHECK_NOT_ATTEMPTED,
     HISTORY_CHECK_TIMED_OUT,
     PREVIEW_HISTORY_META_KEY,
     PreviewCandidate,
@@ -1180,3 +1181,58 @@ async def test_a_fault_in_the_live_phase_fails_the_run_and_publishes_nothing(
         assert runs[0].status == "failed"
         assert (runs[0].meta or {}).get("last_error") == "easyweek_campaign_history_check_failed"
         assert await session.scalar(select(func.count()).select_from(CampaignRecipient)) == 0
+
+
+# ===========================================================================
+# Review round 3, item 7: what a snapshot does NOT record stays unknown
+# ===========================================================================
+
+
+def test_a_snapshot_without_the_attempt_count_is_not_read_as_never_asked() -> None:
+    """``None`` is "nobody counted", and that is not zero.
+
+    Every snapshot published before the counter existed has the field absent, and
+    so does every §44.4 re-check, which reads a history in full without watching
+    the transport. Defaulting it to zero told an operator that no request had been
+    made for a row whose history had just been read — and rewrote the history of
+    every older snapshot on the screen.
+    """
+    stored = {
+        "disposition": "business_exclusion",
+        "reason": HISTORY_COMPLETED_VISITS_NOT_ONE,
+        "history_complete": True,
+        "completed_visits_total": 2,
+        "completed_visits_in_period": 2,
+        "completed_visits_before_period": 0,
+        "completed_visits_after_period": 0,
+        "source_visit_in_period": True,
+        "future_booking": "absent",
+        "pages_read": 1,
+    }
+
+    view = history_check_view(stored)
+
+    assert view is not None
+    assert view["requests_started"] is None
+    assert view["attempted"] is True
+    assert view["stage"] == "proven_exclusion"
+    assert "не выполнялись" not in str(view["summary"])
+
+
+def test_a_row_the_phase_counted_at_zero_is_read_as_never_asked() -> None:
+    """The other side of it: a counted zero IS "nothing went out"."""
+    view = history_check_view(
+        {
+            "disposition": "retryable_uncertainty",
+            "reason": HISTORY_CHECK_NOT_ATTEMPTED,
+            "history_complete": False,
+            "future_booking": "unchecked",
+            "requests_started": 0,
+            "fact_source": "unchecked",
+        }
+    )
+
+    assert view is not None
+    assert view["attempted"] is False
+    assert view["stage"] == "not_attempted"
+    assert "не выполнялись" in str(view["summary"])

@@ -28,7 +28,7 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, AsyncIterator, Iterable
+from typing import Any, AsyncIterator, Iterable, Mapping
 
 import pytest
 
@@ -122,7 +122,11 @@ class SyntheticEasyWeek:
     # customer, overriding the real row count.
     history_total_override: dict[uuid.UUID, int] = field(default_factory=dict)
     per_page: int = CUSTOMER_BOOKINGS_PER_PAGE
+    # A number whose workspace lookup the test wants to break: the reported
+    # ``total`` for that phone, overriding the real row count.
+    customer_list_total_override: dict[str, int] = field(default_factory=dict)
     booking_calls: list[str] = field(default_factory=list)
+    customer_list_calls: list[tuple[str, int]] = field(default_factory=list)
     customer_calls: list[str] = field(default_factory=list)
     history_calls: list[tuple[str, int]] = field(default_factory=list)
 
@@ -196,6 +200,52 @@ class SyntheticEasyWeek:
             return self.customer_phones[customer_uuid]
         index = _UUID_INDEX.get(customer_uuid)
         return synthetic_card_phone(index) if index is not None else None
+
+    async def list_customers(self, *, params: Mapping[str, Any]) -> dict[str, Any]:
+        """``GET /customers?phone=...`` over this synthetic workspace.
+
+        §44.2's identity confirmation asks who holds a number, and the answer has
+        to be the workspace's rather than one card's: two people on one phone is
+        the case the route exists to refuse, so a world that could only ever
+        answer "one" would make that case untestable.
+
+        Every card whose number equals the one asked for is returned, in one page
+        with a consistent ``meta``. A test makes the answer ambiguous by giving
+        two cards the same number, and unreadable by overriding the total.
+        """
+        phone = params.get("phone")
+        page = int(params.get("page", 1))
+        self.customer_list_calls.append((str(phone), page))
+        rows = [
+            {"uuid": str(card_uuid), "phone": number, "first_name": f"Synthetic {index}"}
+            for card_uuid, number, index in sorted(
+                (
+                    (card_uuid, number, _UUID_INDEX.get(card_uuid, 0))
+                    for card_uuid, number in self._all_card_phones().items()
+                    if number == phone
+                ),
+                key=lambda row: str(row[0]),
+            )
+        ]
+        total = self.customer_list_total_override.get(str(phone), len(rows))
+        return {
+            "data": rows,
+            "meta": {"current_page": page, "last_page": 1, "per_page": 100, "total": total},
+        }
+
+    def _all_card_phones(self) -> dict[uuid.UUID, str]:
+        """Every card this world knows a number for, by customer UUID."""
+        known: dict[uuid.UUID, str] = {}
+        for booking in self.bookings.values():
+            resolved = self.customer_uuid_override.get(booking.customer_uuid, booking.customer_uuid)
+            phone = self._card_phone(resolved)
+            if phone is not None:
+                known[resolved] = phone
+        for card_uuid in list(self.customer_phones):
+            phone = self._card_phone(card_uuid)
+            if phone is not None:
+                known[card_uuid] = phone
+        return known
 
     async def list_customer_bookings(
         self, customer_uuid: str, page: int, per_page: int = CUSTOMER_BOOKINGS_PER_PAGE

@@ -11,12 +11,18 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_candidate_owner import (
+    WorkspaceLookup,
     owner_binding_verdict,
     owner_contact_refusal,
 )
 from altegio_bot.campaigns.easyweek_customer_history import (
+    FACT_SOURCE_EASYWEEK,
+    FACT_SOURCE_LOCAL,
+    FACT_SOURCE_UNCHECKED,
     CustomerHistoryReader,
     FutureBookingState,
+    LiveProofDisposition,
+    local_refusal_facts,
     prove_customer_booking_history,
 )
 from altegio_bot.campaigns.easyweek_zero_visit import captured_contact_phone
@@ -30,6 +36,7 @@ from altegio_bot.easyweek_client import (
     EasyWeekRetryableError,
 )
 from altegio_bot.easyweek_locations import EasyWeekLocation, EasyWeekLocationRegistry
+from altegio_bot.easyweek_migration.customer_api import CustomerLookup, lookup_customer_by_phone
 from altegio_bot.easyweek_normalizer import NormalizationError, SucceededVisit, normalize_succeeded_visit_event
 from altegio_bot.easyweek_service_category import evaluate_service_category
 from altegio_bot.models.models import (
@@ -79,6 +86,20 @@ BOOKING_PERMANENT_ERROR: Final = "easyweek_campaign_booking_permanent_error"
 BookingReader = CustomerHistoryReader
 
 
+# Local reasons that are a decided NO about this person, as opposed to a failure
+# to establish something. The distinction is the one every screen draws between a
+# proven exclusion and an unfinished check, and it does not stop applying just
+# because the decision was reached without HTTP.
+_LOCAL_BUSINESS_EXCLUSIONS: Final = frozenset(
+    {
+        FUTURE_BOOKING,
+        OPTED_OUT,
+        SOURCE_VISITS_NOT_ONE,
+        CURRENT_VISITS_NOT_ONE,
+    }
+)
+
+
 @dataclass(frozen=True)
 class LocalEligibility:
     eligible: bool
@@ -116,6 +137,14 @@ class CampaignEligibilityResult:
     # live guard did not run at all — which is itself the distinction between
     # "not proven" and "not checked".
     history_facts: dict[str, Any] | None = None
+    # §47 review item 6: the reason in the vocabulary it was DECIDED in, and
+    # where the deciding fact came from. The `reasons` tuple above is this
+    # phase's own vocabulary and the voucher phases translate it again, so by the
+    # time an operator reads a row the original code — the one in the runbook,
+    # the one a ticket quotes — has been replaced twice. These two carry it
+    # through unchanged.
+    origin_reason: str | None = None
+    origin_source: str | None = None
 
     @property
     def no_active_future_booking(self) -> bool:
@@ -400,12 +429,25 @@ async def evaluate_recipient(
             local_reason = local.reason
 
     if local_reason is not None:
+        # Decided here, with no request made. The facts are carried anyway, so
+        # the screen can name this reason and say it came from local data —
+        # rather than showing a row with no history data at all, which reads as
+        # "nobody looked" for a row nobody needed to look for.
         return CampaignEligibilityResult(
             local_eligible=False,
             source_booking_current=False,
             send_ready=False,
             reasons=(local_reason,),
             retryable_uncertainty=False,
+            history_facts=local_refusal_facts(
+                local_reason,
+                disposition=LiveProofDisposition.BUSINESS_EXCLUSION
+                if local_reason in _LOCAL_BUSINESS_EXCLUSIONS
+                else LiveProofDisposition.PERMANENT_REFUSAL,
+                checked_at=now,
+            ).as_safe_dict(),
+            origin_reason=local_reason,
+            origin_source=FACT_SOURCE_LOCAL,
         )
 
     assert visit is not None and location is not None
@@ -457,12 +499,22 @@ async def evaluate_recipient(
         if identity_proven:
             return None
         assert client is not None
+        lookup: WorkspaceLookup | None = None
+        if hasattr(client_reader, "list_customers"):
+            # §44.2's route needs the workspace's own answer about who holds the
+            # captured number. A reader that cannot ask is not a licence to skip
+            # the question: the route then simply does not succeed.
+            async def workspace_lookup(phone: str) -> CustomerLookup:
+                return await lookup_customer_by_phone(client_reader, phone)
+
+            lookup = workspace_lookup
         return await owner_contact_refusal(
             session,
             numeric_customer_id=client.altegio_client_id,
             observed_customer_uuid=observed,
             captured_contact=captured,
             observed_contact=observed_contact,
+            workspace_lookup=lookup,
         )
 
     proof = await prove_customer_booking_history(
@@ -490,6 +542,13 @@ async def evaluate_recipient(
         future_booking=proof.future_booking,
         live_guard_ready=proof.live_guard_ready,
         pages_read=proof.pages_read,
+        # The live read's own reason, straight from the shared history
+        # vocabulary, plus where it came from. `history_complete` or a page
+        # actually read means the provider answered; otherwise nothing did.
+        origin_reason=proof.reason,
+        origin_source=FACT_SOURCE_EASYWEEK
+        if (proof.history_complete or proof.pages_read or proof.source_booking_current)
+        else FACT_SOURCE_UNCHECKED,
         history_facts=proof.history_facts,
     )
 

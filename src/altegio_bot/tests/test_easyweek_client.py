@@ -774,6 +774,25 @@ async def test_backoff_is_bounded_and_never_really_sleeps() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw", "reference", "expected"),
+    [
+        # RFC 9110 allows both forms and a server picks one. Understanding only
+        # delta-seconds meant an HTTP-date was read as "no instruction at all",
+        # and the client went straight back to its own backoff — against a key
+        # that had just told it to wait.
+        ("Wed, 21 Oct 2026 07:28:00 GMT", 1792567620.0, 60.0),
+        ("Wed, 21 Oct 2026 07:28:00 GMT", 1792567680.0, 0.0),
+        # Already past is "you may retry", never a negative wait.
+        ("Mon, 01 Jan 2001 00:00:00 GMT", 1792567680.0, 0.0),
+        # An offset other than GMT is honoured as written.
+        ("Wed, 21 Oct 2026 09:28:00 +0200", 1792567620.0, 60.0),
+    ],
+)
+async def test_parse_retry_after_accepts_the_http_date_form(raw: str, reference: float, expected: float) -> None:
+    assert _parse_retry_after(raw, now=reference) == expected
+
+
 async def test_a_retry_after_this_client_will_wait_for_is_waited_for_in_full() -> None:
     """A delay inside the ceiling is obeyed exactly, not rounded or backed off."""
     calls = {"n": 0}
@@ -905,8 +924,8 @@ async def test_without_a_barrier_the_retry_path_is_unchanged() -> None:
         # sixty-second instruction into a ten-second retry.
         ("99999", 99999.0),
         ("-5", None),  # negative ignored
-        ("Wed, 21 Oct 2026 07:28:00 GMT", None),  # HTTP-date form falls back
         ("garbage", None),
+        ("", None),
         (None, None),
     ],
 )

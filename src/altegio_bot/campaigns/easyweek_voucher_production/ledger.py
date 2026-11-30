@@ -83,6 +83,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from altegio_bot.campaigns.easyweek_campaign_period import (
     campaign_period_label_from_iso,
     canonical_campaign_period,
+    entitlement_period_variants,
 )
 from altegio_bot.campaigns.easyweek_voucher_delivery.binding import voucher_code_matches
 from altegio_bot.campaigns.easyweek_voucher_production import delivery_evidence
@@ -254,6 +255,13 @@ FREEZE_APPLIED: Final = "freeze_applied"
 FREEZE_REFUSED_EXISTS: Final = "freeze_refused_exists"
 FREEZE_REFUSED_SNAPSHOT: Final = "freeze_refused_snapshot"
 FREEZE_REFUSED_APPROVAL: Final = "freeze_refused_approval"
+# Somebody in this snapshot already holds a voucher for these days, in a batch
+# that exists by the time this transaction looks. Its own outcome because the
+# unique index cannot catch all of it: the index compares the one value a new row
+# stores, and a row frozen under the previous code from the fixed form holds the
+# branch-local bounds instead. So the question is asked again here, under this
+# transaction's own locks, against every representation of the same days.
+FREEZE_REFUSED_ENTITLEMENT: Final = "freeze_refused_entitlement"
 
 
 @dataclass(frozen=True)
@@ -1107,6 +1115,25 @@ async def freeze_batch(
                 or approved_exposure_minor != identity.contract.face_value_minor * count
             ):
                 return FreezeOutcome(False, FREEZE_REFUSED_APPROVAL, BatchSnapshot(exists=False))
+
+            # 5. And nobody in this snapshot may already hold a voucher for
+            # these days. Asked HERE, inside the writing transaction and after
+            # the run and every recipient row have been locked, because the plan
+            # asked it against a world that has since moved: two operators
+            # freezing two previews of one wave for one person both pass a
+            # pre-check, and only one of them may commit. The index settles the
+            # representation it compares; this settles the rest.
+            from altegio_bot.campaigns.easyweek_voucher_production.composition import (
+                entitlement_already_taken,
+            )
+
+            if await entitlement_already_taken(
+                session,
+                customer_uuids=[entry.easyweek_customer_uuid for entry in identity.items],
+                periods=entitlement_period_variants(identity.campaign_period_start, identity.campaign_period_end),
+                exclude_batch_id=None,
+            ):
+                return FreezeOutcome(False, FREEZE_REFUSED_ENTITLEMENT, BatchSnapshot(exists=False))
 
             now = utcnow()
             header = EasyWeekVoucherProductionBatch(

@@ -259,7 +259,13 @@ class FakeEasyWeekReader:
         # The card reports its own number, as a real EasyWeek customer does.
         # §44.2's contact route compares it with the number the source booking's
         # delivery captured.
-        self.customer = {"uuid": str(EW_CUSTOMER_UUID), "phone": PHONE}
+        self.customer = {"uuid": str(EW_CUSTOMER_UUID), "phone": PHONE, "first_name": "Synthetic"}
+        # What the WORKSPACE answers for a number, when a test wants something
+        # other than "exactly this one card": another person on the same phone,
+        # nobody at all, or a page that cannot be read.
+        self.customer_pages: dict[str, Any] = {}
+        # Extra cards the workspace holds, for the two-people-one-number case.
+        self.extra_cards: list[dict[str, Any]] = []
         self.pages = {1: history_page([booking_payload()])}
         self.order_pages: list[dict[str, Any]] = [orders_page([])]
         self.calls: list[str] = []
@@ -274,6 +280,35 @@ class FakeEasyWeekReader:
     async def get_customer(self, customer_uuid: str) -> dict[str, Any]:
         self.calls.append("get_customer")
         return self.customer
+
+    async def list_customers(self, *, params: Any) -> dict[str, Any]:
+        """``GET /customers?phone=...`` — §44.2's workspace uniqueness lookup.
+
+        The real client has it, and the identity route this fixture's recipients
+        go through needs it: a card the UUID bridge has not reached is proven by
+        the captured contact resolving to exactly ONE customer in the workspace,
+        and that is the one question a card read cannot answer.
+
+        Answers with the card above when the number matches, and with an empty
+        page otherwise. ``customer_pages`` lets a test make the answer ambiguous,
+        absent or unreadable instead.
+        """
+        phone = params.get("phone")
+        page = int(params.get("page", 1))
+        self.calls.append("list_customers")
+        override = self.customer_pages.get(str(phone))
+        if override is not None:
+            if isinstance(override, Exception):
+                raise override
+            return override
+        rows = [dict(self.customer)] if self.customer.get("phone") == phone else []
+        for extra in self.extra_cards:
+            if extra.get("phone") == phone:
+                rows.append(dict(extra))
+        return {
+            "data": rows,
+            "meta": {"current_page": page, "last_page": 1, "per_page": 100, "total": len(rows)},
+        }
 
     async def list_customer_bookings(self, customer_uuid: str, page: int, per_page: int = 100) -> dict[str, Any]:
         self.calls.append(f"history:{page}")

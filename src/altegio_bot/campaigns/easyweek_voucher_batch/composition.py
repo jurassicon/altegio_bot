@@ -40,14 +40,14 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Sequence
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_campaign_period import (
     campaign_period_label,
-    canonical_campaign_period,
+    entitlement_period_variants,
 )
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader
 from altegio_bot.campaigns.easyweek_manual_voucher import identity as manual_identity
@@ -304,8 +304,7 @@ async def _entitlement_already_taken(
     session: AsyncSession,
     *,
     customer_uuids: list[str],
-    period_start: datetime,
-    period_end: datetime,
+    periods: Sequence[tuple[datetime, datetime]],
     exclude_batch_id: int | None,
 ) -> bool:
     """Does SOME OTHER batch item already hold this person's entitlement?
@@ -318,7 +317,7 @@ async def _entitlement_already_taken(
     freezing means — and counting them would make every later stage report the
     batch as a conflict with itself.
     """
-    if not customer_uuids:
+    if not customer_uuids or not periods:
         return False
     statement = (
         select(EasyWeekVoucherSnapshotBatchItem.id)
@@ -326,8 +325,17 @@ async def _entitlement_already_taken(
         .where(EasyWeekVoucherSnapshotBatchItem.company_id == KARLSRUHE_COMPANY_ID)
         .where(EasyWeekVoucherSnapshotBatchItem.campaign_code == NEW_CLIENT_CAMPAIGN_CODE)
         .where(EasyWeekVoucherSnapshotBatchItem.easyweek_customer_uuid.in_(customer_uuids))
-        .where(EasyWeekVoucherSnapshotBatchItem.campaign_period_start == period_start)
-        .where(EasyWeekVoucherSnapshotBatchItem.campaign_period_end == period_end)
+        .where(
+            or_(
+                *(
+                    and_(
+                        EasyWeekVoucherSnapshotBatchItem.campaign_period_start == start,
+                        EasyWeekVoucherSnapshotBatchItem.campaign_period_end == end,
+                    )
+                    for start, end in periods
+                )
+            )
+        )
         .limit(1)
     )
     if exclude_batch_id is not None:
@@ -451,17 +459,14 @@ async def prove_batch_composition(
         # The historical canary ledgers are separate tables that this phase
         # never writes to, so this stays true before and after the freeze.
         reasons.append(PREVIEW_ALREADY_CONSUMED)
-    entitlement_start, entitlement_end = canonical_campaign_period(run.period_start, run.period_end)
     if await _entitlement_already_taken(
         session,
         customer_uuids=customer_uuids,
-        # The campaign MONTH's identity, which is what the item rows store and
-        # what the unique constraint compares. Asking with the run's own bounds
-        # would miss a batch frozen from another representation of the same
-        # month — and then the named refusal would be replaced by a constraint
-        # violation, or by a second voucher.
-        period_start=entitlement_start,
-        period_end=entitlement_end,
+        # EVERY representation of these days the ledger has ever held, not only
+        # the identity a new row stores: a batch frozen under the previous code
+        # from the fixed form carries the branch-local bounds, and asking about
+        # one value left that as a second voucher rather than a named refusal.
+        periods=entitlement_period_variants(run.period_start, run.period_end),
         exclude_batch_id=exclude_batch_id,
     ):
         reasons.append(ENTITLEMENT_ALREADY_EXISTS)

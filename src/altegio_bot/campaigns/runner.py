@@ -530,31 +530,38 @@ async def run_preview(params: RunParams) -> CampaignRun:
     cutoff = utcnow()
 
     # Фаза 1: создать run (короткая транзакция)
-    async with SessionLocal() as session:
-        async with session.begin():
-            run = await _create_run(session, params, status="running")
-            run_id = run.id
-
-    # From here the run EXISTS with status `running`, and every way out of this
-    # function has to leave it in a terminal state. The phases below already
-    # answer every failure they can see; this answers the one they cannot —
-    # cancellation, which is a `BaseException` and therefore walks straight
-    # through `except Exception`.
     #
-    # It used to be caught only around the final transaction, so a task cancelled
-    # during segmentation, while queueing for the read allowance, or inside a
-    # live GET left the run `running` for ever: no snapshot, no failure, nothing
-    # for an operator to retry, and a preview that stayed "in progress" until
-    # somebody went looking in the database.
+    # The id is recorded the moment the row HAS one — after the flush and before
+    # the commit — and the guard below starts here rather than after this block.
+    # There is a real window in between: a cancellation delivered inside the
+    # commit, or while this session is being closed, used to leave a committed
+    # `running` run with nobody holding its id, which is the one state nothing
+    # downstream can settle. What actually happened is not guessed either way;
+    # the settlement reads it, and finds nothing at all if the commit rolled
+    # back.
+    #
+    # The phases below answer every failure they can see; this answers the one
+    # they cannot — cancellation, which is a `BaseException` and therefore walks
+    # straight through `except Exception`. It used to be caught only around the
+    # final transaction, so a task cancelled during segmentation, while queueing
+    # for the read allowance, or inside a live GET left the run `running` for
+    # ever: no snapshot, no failure, nothing for an operator to retry.
     #
     # The settlement is shielded so the cancellation that reached us does not
     # also abort the read that decides the status, and it is deliberately
     # idempotent: the publication's own handler may already have settled this
     # run, in which case this one finds a terminal status and changes nothing.
+    created: list[int] = []
     try:
+        async with SessionLocal() as session:
+            async with session.begin():
+                run = await _create_run(session, params, status="running")
+                created.append(int(run.id))
+        run_id = created[0]
         return await _run_preview_phases(run_id, provider=provider, params=params, cutoff=cutoff)
     except asyncio.CancelledError:
-        await _settle_now(run_id, reason=PREVIEW_CANCELLED)
+        if created:
+            await _settle_now(created[0], reason=PREVIEW_CANCELLED)
         raise
 
 

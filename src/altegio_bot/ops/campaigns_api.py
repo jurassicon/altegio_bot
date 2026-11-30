@@ -44,7 +44,11 @@ from altegio_bot.campaigns.altegio_crm import (
     get_client_crm_records,
 )
 from altegio_bot.campaigns.configuration import resolve_campaign_readiness
-from altegio_bot.campaigns.easyweek_campaign_period import campaign_period_days, period_bounds_from_dates
+from altegio_bot.campaigns.easyweek_campaign_period import (
+    campaign_period_days,
+    period_bounds_from_dates,
+    recognised_period_days,
+)
 from altegio_bot.campaigns.easyweek_manual_recipient import (
     RUN_NOT_FOUND,
     add_manual_recipient,
@@ -188,17 +192,43 @@ class PreviewRequest(CampaignBaseRequest):
 
     @model_validator(mode="after")
     def _calendar_days_agree(self) -> "PreviewRequest":
+        """The two representations must describe one period, or the request fails.
+
+        Nothing is preferred silently. The server resolves the days in the
+        branch's zone and then stores instants that are not the ones the caller
+        sent — which is correct for the Ops form, whose instants are a legacy
+        courtesy, and would be a silent substitution for anybody else. So the
+        sent interval has to BE the interval those days name, in one of the two
+        shapes this campaign has ever used:
+
+        * the branch's own bounds — local midnight of the first day to local
+          midnight of the day after the last, which is what the server will
+          store; or
+        * the legacy shape the old form sent — ``00:00:00Z`` to ``23:59:59Z``.
+
+        Anything else is refused rather than quietly replaced, including the
+        plausible near-misses: a UTC-midnight pair for a German branch, or an
+        interval whose end is a day out because October changed offset halfway
+        through. :func:`recognised_period_days` is the same exact matcher the
+        entitlement identity uses, so the API and the ledger cannot disagree
+        about which days an interval is.
+        """
         if (self.period_first_day is None) != (self.period_last_day is None):
             raise ValueError("period_first_day and period_last_day must be sent together")
         if self.period_first_day is None or self.period_last_day is None:
             return self
+        if self.provider != PROVIDER_EASYWEEK:
+            # The branch calendar is EasyWeek's. Accepting these fields for an
+            # Altegio run would describe it with a rule it was never created
+            # under; its contract is the instants, exactly as before.
+            raise ValueError("period_first_day and period_last_day are accepted for easyweek only")
         if self.period_last_day < self.period_first_day:
             raise ValueError("period_last_day must not precede period_first_day")
-        if (
-            _ensure_utc(self.period_start).date() != self.period_first_day
-            or _ensure_utc(self.period_end).date() != self.period_last_day
+        if recognised_period_days(self.period_start, self.period_end) != (
+            self.period_first_day,
+            self.period_last_day,
         ):
-            raise ValueError("period bounds and calendar days describe different days")
+            raise ValueError("period bounds and calendar days describe different periods")
         return self
 
     @model_validator(mode="after")

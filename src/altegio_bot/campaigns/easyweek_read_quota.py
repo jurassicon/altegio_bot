@@ -38,7 +38,7 @@ import asyncio
 import time
 from collections import deque
 from contextlib import nullcontext
-from typing import Any, Awaitable, Callable, Final
+from typing import Any, Awaitable, Callable, Final, Mapping, Protocol
 
 from altegio_bot.easyweek_client import CUSTOMER_BOOKINGS_PER_PAGE
 
@@ -53,8 +53,33 @@ QUOTA_WINDOW_SECONDS: Final = 60.0
 WORKSPACE_READ_BUDGET_PER_MINUTE: Final = 50
 
 
+class SupportsSuspend(Protocol):
+    """A caller's own read budget, which this limiter can stand down.
+
+    Two calls rather than a duration, because the duration is not known when the
+    wait begins: a gate already held by somebody else can last as long as that
+    holder's own wait, and there is no bound on it worth guessing.
+    """
+
+    def suspend(self) -> None: ...
+
+    def resume(self) -> None: ...
+
+
 class QuotaExhausted(Exception):
     """The next permit is later than the caller may wait."""
+
+
+class WorkspacePaused(QuotaExhausted):
+    """The workspace told the KEY to wait, and the wait is past the deadline.
+
+    Its own class because the two lead somewhere different. An exhausted window
+    is this process having spent its own allowance; this is EasyWeek answering
+    429 with a ``Retry-After`` and every read on that key — other rows of this
+    preview, and a preview for another branch — having to honour it. A caller
+    reports it with its own reason so an operator is not told that the
+    workspace faltered when it asked to be left alone.
+    """
 
 
 class ReadQuota:
@@ -80,6 +105,13 @@ class ReadQuota:
         self._clock = clock or time.monotonic
         self._sleep = sleep or asyncio.sleep
         self._grants: deque[float] = deque()
+        # The instant before which NOTHING on this key may be read, because the
+        # workspace said so. One value for the whole quota, because the 429 was
+        # about the key rather than about the request that happened to receive
+        # it: holding back only the row that was refused would send the next row
+        # — or a parallel preview for another branch — straight back into the
+        # limiter it just tripped.
+        self._paused_until = float("-inf")
         # Serialises the decision AND the wait, so waiters are admitted in order
         # and two tasks cannot both read "one permit left" and both take it.
         self._gate = asyncio.Lock()
@@ -107,7 +139,27 @@ class ReadQuota:
         self._prune(self._clock())
         return len(self._grants)
 
-    async def acquire(self, *, deadline: float | None = None) -> float:
+    def defer_for(self, seconds: float) -> None:
+        """Hold every read on this key back for *seconds* from now.
+
+        Called with each ``Retry-After`` the client is told, whether or not that
+        request then waits on it. Only ever moves the barrier later: two 429s in
+        flight must not let the shorter one shorten the longer one's pause.
+        """
+        if seconds <= 0:
+            return
+        self._paused_until = max(self._paused_until, self._clock() + float(seconds))
+
+    def paused_for(self) -> float:
+        """Seconds until this key may be read again; ``0.0`` when it may now."""
+        return max(0.0, self._paused_until - self._clock())
+
+    async def acquire(
+        self,
+        *,
+        deadline: float | None = None,
+        budget: SupportsSuspend | None = None,
+    ) -> float:
         """Take one permit, waiting for it if the window is full.
 
         ``deadline`` is an instant on the same clock. ``QuotaExhausted`` is
@@ -124,19 +176,41 @@ class ReadQuota:
         perfectly healthy API.
         """
         entered = self._clock()
-        async with self._gate:
-            while True:
-                now = self._clock()
-                self._prune(now)
-                if len(self._grants) < self._limit:
-                    if deadline is not None and now >= deadline:
+        # Suspended for the WHOLE acquisition and from its first instant: the
+        # queue for the gate, the pause the workspace ordered and the wait for
+        # the window are all time this caller is not talking to EasyWeek, and a
+        # read budget that counted any of it expired on a provider answering
+        # every request. Suspending beats handing time back afterwards — a
+        # hand-back arrives after the timer it was meant to protect has fired —
+        # and beats lending a fixed amount, which needs a bound on how long
+        # somebody else's hold can last, and there is none.
+        if budget is not None:
+            budget.suspend()
+        try:
+            async with self._gate:
+                while True:
+                    now = self._clock()
+                    # The workspace's own instruction comes first: a key that has
+                    # been told to wait may not be read even if this process has
+                    # permits to spare.
+                    if self._paused_until > now:
+                        if deadline is not None and self._paused_until > deadline:
+                            raise WorkspacePaused
+                        await self._sleep(max(0.0, self._paused_until - now))
+                        continue
+                    self._prune(now)
+                    if len(self._grants) < self._limit:
+                        if deadline is not None and now >= deadline:
+                            raise QuotaExhausted
+                        self._grants.append(now)
+                        return max(0.0, now - entered)
+                    ready_at = self._grants[0] + self._window
+                    if deadline is not None and ready_at > deadline:
                         raise QuotaExhausted
-                    self._grants.append(now)
-                    return max(0.0, now - entered)
-                ready_at = self._grants[0] + self._window
-                if deadline is not None and ready_at > deadline:
-                    raise QuotaExhausted
-                await self._sleep(max(0.0, ready_at - now))
+                    await self._sleep(max(0.0, ready_at - now))
+        finally:
+            if budget is not None:
+                budget.resume()
 
 
 _process_quota: ReadQuota | None = None
@@ -164,7 +238,7 @@ def reset_workspace_read_quota() -> None:
 class QuotaLimitedReader:
     """A read-only EasyWeek reader that spends permits for every request.
 
-    Wraps the three reads §47.1 uses and nothing else: this is not a general
+    Wraps the four reads §47.1 uses and nothing else: this is not a general
     client proxy, and a method it does not name is deliberately unreachable
     through it.
     """
@@ -175,21 +249,36 @@ class QuotaLimitedReader:
         *,
         quota: ReadQuota,
         deadline: float | None = None,
-        on_wait: Callable[[float], None] | None = None,
+        budget: SupportsSuspend | None = None,
+        on_attempt: Callable[[], None] | None = None,
     ) -> None:
         self._inner = inner
         self._quota = quota
         self._deadline = deadline
-        self._on_wait = on_wait
+        self._budget = budget
+        self._on_attempt = on_attempt
 
     async def _permit(self) -> None:
-        waited = await self._quota.acquire(deadline=self._deadline)
-        if waited > 0.0 and self._on_wait is not None:
-            # Queueing for the workspace's own allowance is not EasyWeek being
-            # slow, so the caller gets the chance to give its read timeout the
-            # time back. The overall preview deadline is unaffected, which is
-            # what keeps the phase bounded.
-            self._on_wait(waited)
+        # The caller's read budget is stood down for the whole of the wait, from
+        # its first instant. The phase's overall deadline is NOT: that is the
+        # bound §47.1 asks for and it is what keeps this bounded.
+        await self._quota.acquire(deadline=self._deadline, budget=self._budget)
+
+    def _observing(self) -> Any:
+        """Watch the client's own transport attempts and Retry-After answers.
+
+        A synthetic reader offers neither hook. It needs neither: it makes
+        exactly the request it was asked for and answers it itself, so one call
+        is one attempt and that is recorded here instead. Which side counts is
+        decided by what the reader can report, never guessed — the number has to
+        mean "requests that really went out" on both.
+        """
+        hook = getattr(self._inner, "observing", None)
+        if hook is None:
+            if self._on_attempt is not None:
+                self._on_attempt()
+            return nullcontext()
+        return hook(on_attempt=self._on_attempt, on_retry_after=self._quota.defer_for)
 
     def _barrier(self) -> Any:
         # The client asks this between a retry delay and the repeat request. A
@@ -200,20 +289,31 @@ class QuotaLimitedReader:
 
     async def get_booking(self, booking_uuid: str) -> dict[str, Any]:
         await self._permit()
-        with self._barrier():
+        with self._barrier(), self._observing():
             return await self._inner.get_booking(booking_uuid)
 
     async def get_customer(self, customer_uuid: str) -> dict[str, Any]:
         await self._permit()
-        with self._barrier():
+        with self._barrier(), self._observing():
             return await self._inner.get_customer(customer_uuid)
 
     async def list_customer_bookings(
         self, customer_uuid: str, page: int, per_page: int = CUSTOMER_BOOKINGS_PER_PAGE
     ) -> dict[str, Any]:
         await self._permit()
-        with self._barrier():
+        with self._barrier(), self._observing():
             return await self._inner.list_customer_bookings(customer_uuid, page, per_page)
+
+    async def list_customers(self, *, params: Mapping[str, Any]) -> dict[str, Any]:
+        """One page of the workspace-wide customer lookup, also on the allowance.
+
+        §44.2's identity confirmation walks this list, so its pages are requests
+        like any other: a preview that proved identities for free would spend the
+        key's minute without anything counting it.
+        """
+        await self._permit()
+        with self._barrier(), self._observing():
+            return await self._inner.list_customers(params=params)
 
 
 __all__ = [
@@ -222,6 +322,8 @@ __all__ = [
     "WORKSPACE_READ_BUDGET_PER_MINUTE",
     "QuotaExhausted",
     "QuotaLimitedReader",
+    "SupportsSuspend",
+    "WorkspacePaused",
     "ReadQuota",
     "reset_workspace_read_quota",
     "workspace_read_quota",

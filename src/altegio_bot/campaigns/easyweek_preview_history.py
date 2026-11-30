@@ -57,10 +57,11 @@ from collections import Counter
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any, AsyncIterator, Awaitable, Callable, Final, Sequence
+from typing import AsyncIterator, Awaitable, Callable, Final, Sequence
 
 from altegio_bot.campaigns.easyweek_candidate_owner import (
     OwnerVerdict,
+    WorkspaceLookup,
     owner_binding_verdict,
     owner_contact_refusal,
 )
@@ -69,6 +70,9 @@ from altegio_bot.campaigns.easyweek_customer_history import (
     API_QUOTA_EXHAUSTED,
     API_THROTTLED,
     CANDIDATE_IDENTITY_AMBIGUOUS,
+    FACT_SOURCE_EASYWEEK,
+    FACT_SOURCE_LOCAL,
+    FACT_SOURCE_UNCHECKED,
     HISTORY_SOURCE_BOOKING_STATE_MISMATCH,
     SOURCE_BOOKING_OWNER_CHANGED,
     CustomerHistoryReader,
@@ -82,17 +86,18 @@ from altegio_bot.campaigns.easyweek_read_quota import (
     QuotaExhausted,
     QuotaLimitedReader,
     ReadQuota,
+    WorkspacePaused,
     workspace_read_quota,
 )
 from altegio_bot.db import SessionLocal
 from altegio_bot.easyweek_client import (
-    CUSTOMER_BOOKINGS_PER_PAGE,
     EasyWeekClient,
     EasyWeekConfigError,
     EasyWeekError,
 )
 from altegio_bot.easyweek_locations import EasyWeekLocation
 from altegio_bot.easyweek_log_redaction import redact_easyweek_url_logging
+from altegio_bot.easyweek_migration.customer_api import CustomerLookup, lookup_customer_by_phone
 from altegio_bot.utils import utcnow
 
 # The durable, PII-free record of this phase's answer for one row. Stored on the
@@ -249,9 +254,14 @@ ReaderFactory = Callable[[], AbstractAsyncContextManager[CustomerHistoryReader]]
 OwnerResolver = Callable[[PreviewCandidate, uuid.UUID], Awaitable[OwnerVerdict]]
 
 # The remaining half, asked once the card has been read and before any history
-# page: §44.2's contact route, which needs the number the live card reports.
-# ``None`` means the link is proven; a reason code means it is not.
-ContactResolver = Callable[[PreviewCandidate, uuid.UUID, str | None], Awaitable[str | None]]
+# page: §44.2's contact route, which needs the number the live card reports AND
+# the workspace's own answer about who holds that number. ``None`` means the link
+# is proven; a reason code means it is not.
+#
+# The lookup is passed in rather than built by the resolver, because its pages are
+# requests: they go out through the same quota-limited reader as everything else,
+# so §44.2's confirmation costs the key what it actually costs.
+ContactResolver = Callable[[PreviewCandidate, uuid.UUID, str | None, WorkspaceLookup], Awaitable[str | None]]
 
 
 async def default_owner_resolver(candidate: PreviewCandidate, observed: uuid.UUID) -> OwnerVerdict:
@@ -272,13 +282,17 @@ async def default_owner_resolver(candidate: PreviewCandidate, observed: uuid.UUI
 
 
 async def default_contact_resolver(
-    candidate: PreviewCandidate, observed: uuid.UUID, observed_contact: str | None
+    candidate: PreviewCandidate,
+    observed: uuid.UUID,
+    observed_contact: str | None,
+    workspace_lookup: WorkspaceLookup,
 ) -> str | None:
     """The production resolver for §44.2's contact route, in its own session.
 
     Reached only for a candidate whose bindings settled nothing — an older card
     the UUID bridge has not touched. Reads the cards on one phone number under
-    the existing index; writes nothing, binds nothing and holds no lock.
+    the existing index, and asks the workspace who holds that number through the
+    shared unique lookup; writes nothing, binds nothing and holds no lock.
     """
     async with SessionLocal() as session:
         return await owner_contact_refusal(
@@ -287,6 +301,7 @@ async def default_contact_resolver(
             observed_customer_uuid=observed,
             captured_contact=candidate.captured_contact,
             observed_contact=observed_contact,
+            workspace_lookup=workspace_lookup,
         )
 
 
@@ -309,40 +324,78 @@ def _not_attempted(reason: str, *, checked_at: datetime, requests_started: int =
         future_booking=FutureBookingState.UNCHECKED,
         checked_at=checked_at,
         requests_started=requests_started,
+        # Where the answer would have come from, had there been one. A row that
+        # did reach the provider and ran out of time is EasyWeek's silence; a row
+        # nothing was sent for is nobody's answer at all.
+        fact_source=FACT_SOURCE_EASYWEEK if requests_started else FACT_SOURCE_UNCHECKED,
     )
 
 
-class _CountingReader:
-    """One candidate's view of the shared reader, counting its own requests.
+class _ReadBudget:
+    """One candidate's allowance for time spent WAITING ON EASYWEEK.
 
-    The phase opens a single client and wraps it once in a quota-limited reader;
-    this wraps that, per candidate, for one purpose — to know how many provider
-    requests actually left this process on this row's behalf. That number is what
-    "checked" means, and it cannot be recovered afterwards from a reason code: a
-    row that timed out on its second page and a row the phase never reached both
-    end up with an uncertainty, and only one of them was asked about.
+    An `asyncio.timeout` that can be stood down. While it is suspended the timer
+    is disarmed outright — `reschedule(None)` — and what is left of the budget is
+    remembered, so resuming gives back exactly the unspent part and not a guess.
 
-    Counted at the call, before the permit is taken and before any answer: a
-    request that goes out and fails still went out.
+    That is what "exclude the quota wait from the read budget, from the moment
+    the wait starts" needs. The earlier version handed time back once each wait
+    was over, which cannot work: by then the timer the hand-back was protecting
+    has already fired. Lending a fixed amount up front cannot work either —
+    queueing behind a gate another task holds lasts as long as THAT task's wait,
+    and there is no bound on it worth guessing.
     """
 
-    def __init__(self, inner: CustomerHistoryReader) -> None:
-        self._inner = inner
-        self.requests = 0
+    __slots__ = ("_clock", "_remaining", "_timeout")
 
-    async def get_booking(self, booking_uuid: str) -> dict[str, Any]:
-        self.requests += 1
-        return await self._inner.get_booking(booking_uuid)
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self._timeout: asyncio.Timeout | None = None
+        self._remaining: float | None = None
 
-    async def get_customer(self, customer_uuid: str) -> dict[str, Any]:
-        self.requests += 1
-        return await self._inner.get_customer(customer_uuid)
+    def bind(self, timeout: asyncio.Timeout) -> None:
+        self._timeout = timeout
 
-    async def list_customer_bookings(
-        self, customer_uuid: str, page: int, per_page: int = CUSTOMER_BOOKINGS_PER_PAGE
-    ) -> dict[str, Any]:
-        self.requests += 1
-        return await self._inner.list_customer_bookings(customer_uuid, page, per_page)
+    def suspend(self) -> None:
+        if self._timeout is None or self._remaining is not None:
+            return
+        deadline = self._timeout.when()
+        if deadline is None:  # pragma: no cover - defensive; the budget is armed
+            return
+        self._remaining = max(0.0, deadline - self._clock())
+        try:
+            self._timeout.reschedule(None)
+        except RuntimeError:  # pragma: no cover - already fired; nothing to disarm
+            self._remaining = None
+
+    def resume(self) -> None:
+        if self._timeout is None or self._remaining is None:
+            return
+        remaining, self._remaining = self._remaining, None
+        try:
+            self._timeout.reschedule(self._clock() + remaining)
+        except RuntimeError:  # pragma: no cover - the read is being cancelled
+            return
+
+
+class _Attempts:
+    """How many requests really went out for one candidate.
+
+    A number, not a wrapper. It used to be a reader that counted its own CALLS,
+    which answers a different question: a call the quota refused before it
+    reached the network looked like a request, and three attempts the client made
+    behind one call looked like one. So the client reports each request as it
+    hands it to the transport — its own repeats included — and this holds the
+    tally for the row the reads belong to.
+    """
+
+    __slots__ = ("count",)
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def record(self) -> None:
+        self.count += 1
 
 
 def _count(outcome: PreviewHistoryOutcome, facts: FirstVisitHistoryFacts) -> None:
@@ -353,7 +406,7 @@ def _count(outcome: PreviewHistoryOutcome, facts: FirstVisitHistoryFacts) -> Non
     # a row whose branch had left the registry, or whose client could not even be
     # constructed, was counted as checked, and a row that began reading and ran
     # out of time was counted as never attempted.
-    attempted = facts.requests_started > 0
+    attempted = (facts.requests_started or 0) > 0
     if attempted:
         # "Checked" means a request went out and an answer came back for THIS
         # row. A row the phase never reached is counted below instead, so
@@ -424,7 +477,7 @@ async def verify_preview_candidates(
     # task was cancelled when the phase ran out of budget: such a task never
     # reaches its own bookkeeping, and the count would otherwise be lost exactly
     # where it matters most.
-    counters: dict[int, _CountingReader] = {}
+    counters: dict[int, _Attempts] = {}
 
     async def one(opened: CustomerHistoryReader, candidate: PreviewCandidate) -> None:
         # §44.2 in two stages. The first needs only the local database and runs
@@ -444,47 +497,42 @@ async def verify_preview_candidates(
         async def contact_check(observed: uuid.UUID, observed_contact: str | None) -> str | None:
             if proven:
                 return None
-            return await contacts(candidate, observed, observed_contact)
 
-        # Both gates, the shared one outermost: a preview waiting for workspace
-        # budget must not also be holding one of its own two slots.
-        async with shared, local:
-            # One holder, so the permit waits can reach a timeout that does not
-            # exist yet when the reader is built. Local to this candidate: two
-            # candidates never hand each other's time back.
-            reading_timeout: list[asyncio.Timeout] = []
+            async def workspace_lookup(phone: str) -> CustomerLookup:
+                # Through the quota-limited reader, so every page of §44.2's
+                # confirmation takes a permit and is counted as an attempt.
+                return await lookup_customer_by_phone(reader, phone)
 
-            def give_back(waited: float) -> None:
-                if not reading_timeout:  # pragma: no cover - set before the first read
-                    return
-                clock = reading_timeout[0]
-                deadline = clock.when()
-                if deadline is None:
-                    return
-                try:
-                    clock.reschedule(deadline + waited)
-                except RuntimeError:  # pragma: no cover - the timeout has already fired
-                    # Nothing to give back to: this read is being cancelled, and
-                    # a bookkeeping detail must not replace that with a crash.
-                    return
+            return await contacts(candidate, observed, observed_contact, workspace_lookup)
 
-            counter = _CountingReader(
-                QuotaLimitedReader(opened, quota=permits, deadline=quota_deadline, on_wait=give_back)
+        # The preview's OWN gate first, the workspace gate inside it. The order
+        # was the other way round, and it held the scarce resource to wait for
+        # the plentiful one: a task that had taken one of four workspace slots
+        # and was then queued for one of this preview's two did nothing with the
+        # workspace slot while another branch's preview could not get one at all.
+        # Held this way the only thing a queued task occupies is its own
+        # preview's capacity, which is the capacity it is competing for anyway.
+        async with local, shared:
+            attempts = _Attempts()
+            counters[candidate.client_id] = attempts
+            # The budget is built before the reader so the reader can stand it
+            # down, and armed below once the timeout exists.
+            budget = _ReadBudget(asyncio.get_running_loop().time)
+            reader = QuotaLimitedReader(
+                opened,
+                quota=permits,
+                deadline=quota_deadline,
+                budget=budget,
+                on_attempt=attempts.record,
             )
-            counters[candidate.client_id] = counter
             try:
                 async with asyncio.timeout(PER_CANDIDATE_TIMEOUT_SECONDS) as reading:
-                    # Queueing for the workspace's allowance is not this card
-                    # being slow, so the permit waits are handed back to this
-                    # timeout as they happen. Without that, a healthy preview of
-                    # twenty-one people — sixty-three requests against a fifty-a
-                    # -minute window — times out on almost everybody, for a
-                    # reason that has nothing to do with any of them. The phase's
-                    # own budget below is NOT extended: that is the bound §47.1
-                    # asks for, and it stays exactly where it was.
-                    reading_timeout.append(reading)
+                    # This bound measures time spent waiting on EASYWEEK. The
+                    # phase's own budget below is NOT extended by anything: that
+                    # is the bound §47.1 asks for, and it stays where it was.
+                    budget.bind(reading)
                     result = await prove_first_visit_composition(
-                        counter,
+                        reader,
                         expected_booking_uuid=candidate.booking_uuid,
                         location=location,
                         period_start=period_start,
@@ -496,29 +544,35 @@ async def verify_preview_candidates(
                         pause=sleeper,
                         pause_sec=READ_PAUSE_SECONDS,
                     )
-                result = replace(result, requests_started=counter.requests)
+                result = replace(result, requests_started=attempts.count)
             except TimeoutError:
                 # Two different facts, and they are reported as two. Reads that
                 # had started and did not finish are an unknown answer; a row
                 # the reads never reached was never asked about.
                 result = _not_attempted(
-                    HISTORY_CHECK_TIMED_OUT if counter.requests else HISTORY_CHECK_NOT_ATTEMPTED,
+                    HISTORY_CHECK_TIMED_OUT if attempts.count else HISTORY_CHECK_NOT_ATTEMPTED,
                     checked_at=utcnow(),
-                    requests_started=counter.requests,
+                    requests_started=attempts.count,
                 )
+            except WorkspacePaused:
+                # EasyWeek asked the whole key to wait longer than this phase
+                # has. Its own reason: the key is being rate-limited, which is
+                # not this process running out of its own allowance and not a
+                # fact about the customer.
+                result = _not_attempted(API_THROTTLED, checked_at=utcnow(), requests_started=attempts.count)
             except QuotaExhausted:
                 # Reached only when the permit could not be taken outside a read
                 # — the reads themselves answer this with the same code through
                 # `classify_read_failure`. Uncertainty either way: the row is not
                 # published and nothing is claimed about the customer.
-                result = _not_attempted(API_QUOTA_EXHAUSTED, checked_at=utcnow(), requests_started=counter.requests)
+                result = _not_attempted(API_QUOTA_EXHAUSTED, checked_at=utcnow(), requests_started=attempts.count)
             except EasyWeekError as exc:
                 reason, disposition = classify_read_failure(exc, stage="source")
                 result = FirstVisitHistoryFacts(
                     disposition=disposition,
                     reason=reason,
                     checked_at=utcnow(),
-                    requests_started=counter.requests,
+                    requests_started=attempts.count,
                 )
         # Written after the gates are released, and only ever by this task for
         # this candidate: a cancelled sibling leaves no partial entry behind.
@@ -561,7 +615,7 @@ async def verify_preview_candidates(
             # its task was cancelled part-way when the budget ran out. The
             # request count tells the two apart, and that is the difference
             # between "nobody asked" and "we asked and never found out".
-            started = counters[candidate.client_id].requests if candidate.client_id in counters else 0
+            started = counters[candidate.client_id].count if candidate.client_id in counters else 0
             if started:
                 reason = HISTORY_CHECK_TIMED_OUT
             else:
@@ -612,6 +666,13 @@ __all__ = [
 # A historical snapshot is served by the very same function, because it reads
 # the dict that was SAVED with the row rather than anything recomputed: opening
 # an old preview shows what it was published on and starts no new check.
+
+# Where a row's deciding fact came from, in the operator's words.
+_FACT_SOURCE_TEXT: Final = {
+    FACT_SOURCE_EASYWEEK: "ответ EasyWeek",
+    FACT_SOURCE_LOCAL: "локальные данные",
+    FACT_SOURCE_UNCHECKED: "не проверялось",
+}
 
 _FUTURE_BOOKING_TEXT: Final = {
     FutureBookingState.PRESENT.value: "есть",
@@ -720,12 +781,16 @@ def history_check_view(meta: object) -> dict[str, object] | None:
     verified = disposition == LiveProofDisposition.READY.value
     proven_exclusion = disposition == LiveProofDisposition.BUSINESS_EXCLUSION.value
     future_sentence = f"Активная будущая запись: {_FUTURE_BOOKING_TEXT[future_state]}."
-    started = count("requests_started") or 0
-    # `requests_started` is absent from every snapshot published before this
-    # revision. Such a row is read as attempted, because it is: the field was
-    # added to record something the phase already did, and defaulting an old row
-    # to "never asked" would rewrite its history on the screen.
-    attempted = meta.get("requests_started") is None or started > 0
+    started = count("requests_started")
+    # ``None`` is "nobody counted", and it is NOT zero. Every snapshot published
+    # before the counter existed has it absent, and so does every §44.4 re-check,
+    # which reads a history in full without watching the transport. Such a row is
+    # read as attempted, because the alternative is telling an operator that no
+    # request was made for a row whose history was just read — and defaulting an
+    # old snapshot to "never asked" would rewrite its history on the screen.
+    attempted = started is None or started > 0
+    source = meta.get("fact_source")
+    fact_source = source if source in _FACT_SOURCE_TEXT else None
     if verified:
         stage = CHECK_STAGE_VERIFIED
     elif proven_exclusion:
@@ -742,6 +807,15 @@ def history_check_view(meta: object) -> dict[str, object] | None:
     if verified:
         parts.append("Подтверждён ровно один завершённый визит, и это исходный визит периода кампании.")
         parts.append(future_sentence)
+    elif fact_source == FACT_SOURCE_LOCAL:
+        # Decided before any request, by this workspace's own records. Checked
+        # ahead of the stage branches below, because the SOURCE is what changes
+        # the wording: "we could not read the history" is the wrong sentence for
+        # a row nobody needed to read a history for, and an operator who is told
+        # it goes looking at EasyWeek instead of at the local booking.
+        parts.append(f"Решено по локальным данным, без запросов к EasyWeek: {said}.")
+        parts.append("Историю EasyWeek по этой строке не читали.")
+        parts.append(future_sentence)
     elif stage == CHECK_STAGE_NOT_ATTEMPTED:
         # Nothing left this process about this person. Said in those words, so it
         # is never read as a finding — and never drawn in the colour of one.
@@ -749,7 +823,7 @@ def history_check_view(meta: object) -> dict[str, object] | None:
         parts.append("Число завершённых визитов неизвестно.")
         parts.append(future_sentence)
     elif stage == CHECK_STAGE_TIMED_OUT:
-        parts.append(f"{said}: выполнено запросов — {started}, результат неизвестен.")
+        parts.append(f"{said}: выполнено запросов — {started if started is not None else '—'}, результат неизвестен.")
         parts.append("Число завершённых визитов неизвестно.")
         parts.append(future_sentence)
     elif not complete:
@@ -802,6 +876,10 @@ def history_check_view(meta: object) -> dict[str, object] | None:
         # "was it checked", kept apart from "what did the check conclude".
         "attempted": attempted,
         "requests_started": started,
+        # Which system the deciding fact came from, and the operator's word for
+        # it. ``None`` for a snapshot published before this was recorded.
+        "fact_source": fact_source,
+        "fact_source_text": _FACT_SOURCE_TEXT.get(fact_source or ""),
         "verified": verified,
         "proven_exclusion": proven_exclusion,
         "history_complete": complete,

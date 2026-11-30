@@ -1372,6 +1372,146 @@ async def test_a_voucher_screen_names_the_days_the_operator_picked(
     )
 
 
+@pytest.mark.parametrize(("first", "last"), _OCTOBER_RANGES)
+async def test_a_position_in_the_previous_format_blocks_a_second_freeze(
+    session_maker, production_configuration, binding_key, first: date, last: date
+):
+    """A row the PREVIOUS version wrote, then the ordinary FREEZE for the same days.
+
+    The previous version stored the run's own bounds for any period it did not
+    recognise as a whole month — so a 5–9 October batch frozen then holds the
+    branch-local half-open pair, and nothing about it equals the identity a new
+    row stores. The pre-check asked about one value, the index compares one
+    value, and the person in that row would have been handed a second €15.
+
+    Written exactly as that version wrote it, and then frozen through the normal
+    path. Afterwards exactly one position may exist for that person and those
+    days.
+    """
+    await seed_template_and_sender(session_maker)
+    run_old, recipients_old = await seed_production_preview(session_maker, count=1, offset=0)
+    previous_format = period_bounds_from_dates(first, last)
+    batch_old = await _entitlement_header(session_maker, run_old, period=previous_format)
+    async with session_maker() as session:
+        async with session.begin():
+            session.add(
+                _entitlement_item(batch_old, run_old, recipients_old[0], "marker-previous", period=previous_format)
+            )
+
+    fixed_start, fixed_end = previous_format
+    run_new, _ = await seed_production_preview(
+        session_maker, count=1, offset=0, period_start=fixed_start, period_end=fixed_end
+    )
+    reader = FakeReader(count=1)
+
+    plan = await _plan(
+        session_maker,
+        reader,
+        stage=STAGE_FREEZE,
+        request=production_request(run_id=run_new),
+        approval=approval_for(1),
+    )
+    assert not plan.ready
+    assert ENTITLEMENT_ALREADY_EXISTS in plan.reasons
+
+    # And the freeze itself refuses, not only the plan: a pre-check can be raced,
+    # and the index cannot see the representation that row holds.
+    report = await _apply(
+        session_maker,
+        reader,
+        stage=STAGE_FREEZE,
+        request=production_request(run_id=run_new),
+        approval=approval_for(1),
+        expect_ready=False,
+    )
+    assert report.outcome == "refused"
+    assert ENTITLEMENT_ALREADY_EXISTS in report.reasons
+
+    async with session_maker() as session:
+        rows = await session.scalar(select(func.count()).select_from(EasyWeekVoucherProductionBatchItem))
+    assert rows == 1, "one person, one pair of days, one position"
+
+
+async def test_the_freeze_itself_refuses_a_racing_previous_format_position(
+    session_maker, production_configuration, binding_key
+):
+    """Two fixations at once, one of them against a row in the older format.
+
+    The plan is taken while nothing is frozen, and the other position appears
+    before the writing transaction runs — which is exactly what a race looks
+    like. The index cannot settle this one, because the two rows would not hold
+    the same two values, so the freeze transaction asks again under its own
+    locks.
+    """
+    await seed_template_and_sender(session_maker)
+    first_day, last_day = date(2026, 10, 5), date(2026, 10, 9)
+    previous_format = period_bounds_from_dates(first_day, last_day)
+    run_new, recipients_new = await seed_production_preview(
+        session_maker, count=1, offset=0, period_start=previous_format[0], period_end=previous_format[1]
+    )
+    run_old, recipients_old = await seed_production_preview(session_maker, count=1, offset=0)
+    reader = FakeReader(count=1)
+
+    plan = await _plan(
+        session_maker,
+        reader,
+        stage=STAGE_FREEZE,
+        request=production_request(run_id=run_new),
+        approval=approval_for(1),
+    )
+    assert plan.ready, plan.reasons
+
+    # The other operator's position lands now, in the previous version's shape.
+    batch_old = await _entitlement_header(session_maker, run_old, period=previous_format)
+    async with session_maker() as session:
+        async with session.begin():
+            session.add(
+                _entitlement_item(batch_old, run_old, recipients_old[0], "marker-raced", period=previous_format)
+            )
+
+    report = await _apply(
+        session_maker,
+        reader,
+        stage=STAGE_FREEZE,
+        request=production_request(run_id=run_new),
+        approval=approval_for(1),
+        expect_ready=False,
+    )
+
+    assert report.outcome == "refused"
+    assert ENTITLEMENT_ALREADY_EXISTS in report.reasons
+    async with session_maker() as session:
+        rows = await session.scalar(select(func.count()).select_from(EasyWeekVoucherProductionBatchItem))
+    assert rows == 1
+    assert recipients_new  # the losing preview is untouched and still editable
+
+
+async def test_a_short_october_and_the_whole_one_are_two_freezes(session_maker, production_configuration, binding_key):
+    """1–28 and 1–31 October stay different waves through the ordinary FREEZE.
+
+    The duration heuristic collapsed both onto "October", so an operator who had
+    run the short wave could not run the full one and everybody in both was
+    refused a voucher they had never been given. Both must freeze.
+    """
+    await seed_template_and_sender(session_maker)
+    short = period_bounds_from_dates(date(2026, 10, 1), date(2026, 10, 28))
+    whole = period_bounds_from_dates(date(2026, 10, 1), date(2026, 10, 31))
+    run_short, _ = await seed_production_preview(
+        session_maker, count=1, offset=0, period_start=short[0], period_end=short[1]
+    )
+    run_whole, _ = await seed_production_preview(
+        session_maker, count=1, offset=0, period_start=whole[0], period_end=whole[1]
+    )
+    reader = FakeReader(count=1)
+
+    assert (await _freeze(session_maker, reader, production_request(run_id=run_short), count=1)).outcome == "frozen"
+    assert (await _freeze(session_maker, reader, production_request(run_id=run_whole), count=1)).outcome == "frozen"
+
+    async with session_maker() as session:
+        rows = await session.scalar(select(func.count()).select_from(EasyWeekVoucherProductionBatchItem))
+    assert rows == 2
+
+
 async def test_a_recipient_of_the_historical_manual_canary_is_excluded(
     session_maker, production_configuration, binding_key
 ):

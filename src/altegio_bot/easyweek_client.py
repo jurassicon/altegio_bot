@@ -45,6 +45,8 @@ import time
 import uuid as uuid_module
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from types import TracebackType
 from typing import Any, Awaitable, Callable, Final, Iterator, Mapping
 from urllib.parse import urlsplit
@@ -111,6 +113,25 @@ _DEFAULT_TIMEOUT = httpx.Timeout(connect=5.0, read=15.0, write=10.0, pool=5.0)
 # client: one client is shared by concurrent readers, and an attribute would let
 # one of them answer for another. See that method for why this matters.
 _retry_barrier: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("easyweek_retry_barrier", default=None)
+
+# Called once per request HANDED TO THE TRANSPORT, the client's own repeats
+# included. Per task, for the same reason as the barrier above.
+#
+# "At the transport" is the point of it. A caller that counted its own calls
+# counted intentions: a call refused before it ever reached the network looked
+# like a request, and three attempts behind one call looked like one. Those are
+# the two numbers an operator needs to be able to trust — "was anything actually
+# asked of EasyWeek for this row" and "how much of the allowance did it cost".
+_attempt_observer: ContextVar[Callable[[], None] | None] = ContextVar("easyweek_attempt_observer", default=None)
+
+# Called with every ``Retry-After`` this client is told, in seconds, whether or
+# not it then waits on it. A workspace that says "come back in a minute" is
+# saying it to the KEY, not to one request: the caller uses this to hold back
+# every other read sharing that key, including other rows of the same preview
+# and a preview for another branch running at the same time.
+_retry_after_observer: ContextVar[Callable[[float], None] | None] = ContextVar(
+    "easyweek_retry_after_observer", default=None
+)
 
 
 def _is_retryable_status(status: int) -> bool:
@@ -389,24 +410,70 @@ def _validated_location(item: object) -> dict[str, Any]:
     return item
 
 
-def _parse_retry_after(raw: str | None) -> float | None:
+def _parse_retry_after(raw: str | None, *, now: float | None = None) -> float | None:
     """Parse a ``Retry-After`` delay in seconds, exactly as the server stated it.
 
-    Only the numeric-seconds form is honoured; an HTTP-date form (or anything
-    unparsable) simply falls back to the normal backoff. Negative values are
-    ignored. The value is NOT capped here: what the server asked for and what
-    this client is willing to wait are two different facts, and collapsing them
-    is what made a 60-second instruction come back as a 10-second retry.
+    BOTH forms RFC 9110 allows are honoured, because a server picks the form and
+    a client that understood only one of them treated the other as "no
+    instruction at all" and went straight back to its own backoff — which is the
+    one thing a throttled key must not do:
+
+    * delta-seconds — ``Retry-After: 60``;
+    * an HTTP-date — ``Retry-After: Wed, 21 Oct 2026 07:28:00 GMT`` — resolved
+      against the clock as a delay from now, floored at zero, because a date
+      already in the past is "you may retry" rather than a negative wait.
+
+    Anything else unparsable still falls back to the normal backoff, and a
+    negative delta is ignored. The value is NOT capped here: what the server
+    asked for and what this client is willing to wait are two different facts,
+    and collapsing them is what made a 60-second instruction come back as a
+    10-second retry. :func:`bounded_retry_delay` is where the second one lives.
+
+    ``now`` is injectable so a test can resolve a fixed date without racing the
+    wall clock; it is a POSIX timestamp, as :func:`time.time` returns.
     """
     if raw is None:
         return None
-    try:
-        seconds = float(raw.strip())
-    except (ValueError, AttributeError):
+    text = raw.strip()
+    if not text:
         return None
+    try:
+        seconds = float(text)
+    except (ValueError, AttributeError):
+        try:
+            parsed = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            # Neither form. Not an instruction we can act on, so the ordinary
+            # backoff applies, exactly as before.
+            return None
+        if parsed.tzinfo is None:
+            # RFC 9110 dates are GMT; a form without an offset is still GMT.
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        reference = time.time() if now is None else now
+        return max(0.0, parsed.timestamp() - reference)
     if seconds < 0:
         return None
     return seconds
+
+
+def bounded_retry_delay(retry_after: float | None, *, attempt: int) -> float | None:
+    """How long to wait before repeating a request, or ``None`` for "do not".
+
+    One decision, shared by every EasyWeek client, because the two of them got it
+    differently wrong in turn. The read client used to clamp the header and sleep
+    on the clamp, so ``Retry-After: 60`` came back as a request at the tenth
+    second against a key that had just been throttled. The write client then
+    inherited an uncapped value and would have slept a full day on
+    ``Retry-After: 86400``.
+
+    So: a delay this client is willing to wait is waited in full; a longer one
+    means the attempt is abandoned — no sleep and no repeat request — and the
+    caller reports that the workspace is rate-limiting. With no header at all it
+    is the ordinary backoff, unchanged.
+    """
+    if retry_after is None:
+        return _backoff_delay(attempt)
+    return retry_after if retry_after <= _RETRY_AFTER_MAX_SEC else None
 
 
 def _backoff_delay(attempt: int) -> float:
@@ -510,6 +577,29 @@ class EasyWeekClient:
         finally:
             _retry_barrier.reset(token)
 
+    @contextmanager
+    def observing(
+        self,
+        *,
+        on_attempt: Callable[[], None] | None = None,
+        on_retry_after: Callable[[float], None] | None = None,
+    ) -> Iterator[None]:
+        """Watch this task's requests: each transport attempt, each Retry-After.
+
+        Read-only observation, installed for the duration of a ``with`` block and
+        held per task like the retry barrier, so two readers sharing one client
+        never report each other's requests. Neither hook may raise; the request
+        path does not guard them, because a counter that can fail a read would be
+        worse than no counter.
+        """
+        attempt_token = _attempt_observer.set(on_attempt)
+        delay_token = _retry_after_observer.set(on_retry_after)
+        try:
+            yield
+        finally:
+            _attempt_observer.reset(attempt_token)
+            _retry_after_observer.reset(delay_token)
+
     # -- lifecycle ---------------------------------------------------------
 
     async def aclose(self) -> None:
@@ -573,6 +663,12 @@ class EasyWeekClient:
                 # awaiting this request.
                 await barrier()
             started = time.monotonic()
+            observer = _attempt_observer.get()
+            if observer is not None:
+                # Immediately before the transport, so the count is of requests
+                # that really went out — including this repeat, and excluding
+                # every call refused before it got here.
+                observer()
             try:
                 response = await self._client.get(url, headers=self._headers(), params=params)
             except httpx.TimeoutException:
@@ -619,6 +715,12 @@ class EasyWeekClient:
                     attempts=attempt,
                 )
                 retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                if retry_after is not None:
+                    watcher = _retry_after_observer.get()
+                    if watcher is not None:
+                        # Told to whoever shares this key, before this request
+                        # decides anything for itself.
+                        watcher(retry_after)
                 if retry_after is not None and retry_after > _RETRY_AFTER_MAX_SEC:
                     # The server named a delay longer than this client waits.
                     # Retrying before it elapses is the request it just refused,
@@ -639,7 +741,9 @@ class EasyWeekClient:
                         retry_after=retry_after,
                     )
                 if attempt < self._max_attempts:
-                    await self._sleep(retry_after if retry_after is not None else _backoff_delay(attempt))
+                    # Only reached for a delay this client will wait for: a
+                    # longer one has already abandoned the attempt above.
+                    await self._sleep(bounded_retry_delay(retry_after, attempt=attempt) or 0.0)
                     continue
 
             if attempt < self._max_attempts:

@@ -37,11 +37,13 @@ from typing import Any, AsyncIterator
 
 import httpx
 import pytest
+import pytest_asyncio
 
 import altegio_bot.campaigns.easyweek_preview_history as preview_history
 from altegio_bot.campaigns.easyweek_candidate_owner import OwnerVerdict
 from altegio_bot.campaigns.easyweek_customer_history import (
     API_QUOTA_EXHAUSTED,
+    API_THROTTLED,
     LiveProofDisposition,
 )
 from altegio_bot.campaigns.easyweek_preview_history import (
@@ -322,8 +324,9 @@ async def test_an_exhausted_allowance_is_uncertainty_with_its_own_reason(
     quota = _quota(clock, limit=1)
     await quota.acquire()
     monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    api = _world()
 
-    outcome = await _verify(quota=quota, api=_world(), budget=5.0)
+    outcome = await _verify(quota=quota, api=api, budget=5.0)
 
     facts = outcome.facts[1]
     assert facts.reason == API_QUOTA_EXHAUSTED
@@ -332,7 +335,13 @@ async def test_an_exhausted_allowance_is_uncertainty_with_its_own_reason(
     # Not a proven exclusion, and no invented counts or future booking.
     assert facts.proven_business_exclusion is False
     assert facts.completed_visits_total is None
-    assert outcome.coverage["history_unverified_candidates"] == 1
+    # Refused BEFORE the permit, so nothing was handed to a transport and this
+    # row is not among the checked ones. Zero attempts is the assertion: a count
+    # taken at the caller rather than at the transport would have read one.
+    assert facts.requests_started == 0
+    assert api.booking_calls == [] and api.customer_calls == [] and api.history_calls == []
+    assert outcome.coverage["history_not_attempted"] == 1
+    assert "history_checked_candidates" not in outcome.coverage
 
 
 async def test_two_previews_of_different_branches_share_one_allowance(
@@ -749,3 +758,272 @@ def test_the_filter_itself_scrubs_what_the_phase_builds() -> None:
 def test_the_window_constant_is_a_minute() -> None:
     assert QUOTA_WINDOW_SECONDS == 60.0
     assert timedelta(seconds=QUOTA_WINDOW_SECONDS) == timedelta(minutes=1)
+
+
+# ===========================================================================
+# 5. Review round 3: the wait is outside the read budget, and the pause is the key's
+# ===========================================================================
+
+
+class _LoopClock:
+    """One clock for the quota AND for asyncio, so timers really expire.
+
+    The earlier tests here gave the quota a synthetic clock and left
+    ``asyncio.timeout`` on the loop's real one, which made the per-candidate read
+    budget unable to fire at all: the window "waited" a minute in no time at all
+    and nothing was ever late. That is precisely the defect those tests were
+    meant to hold — a budget that counted the queueing time expired on a healthy
+    preview — so the clock has to be shared for the assertion to mean anything.
+
+    ``sleep`` advances the clock and then yields, which is what lets the loop run
+    its expired timer handles: ``_run_once`` computes its timeout from
+    ``loop.time()``, and that is this clock.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, start: float = 10_000.0) -> None:
+        self.now = start
+        self.slept: list[float] = []
+        self._loop = loop
+        self._real = loop.time
+        loop.time = self.time  # type: ignore[method-assign]
+
+    def restore(self) -> None:
+        self._loop.time = self._real  # type: ignore[method-assign]
+
+    def time(self) -> float:
+        return self.now
+
+    # How far the clock moves between yields. Small on purpose: time passes for
+    # every task at once, so a clock that jumped a whole minute in one step would
+    # charge that minute to whichever task happened to be between two awaits —
+    # something that cannot happen in real time, where the task would have spent
+    # those sixty seconds queueing for its own permit and standing its own budget
+    # down. Stepping lets the tasks interleave the way they really do.
+    STEP = 0.25
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        remaining = max(0.0, seconds)
+        if remaining == 0.0:
+            await asyncio.sleep(0)
+            return
+        while remaining > 0.0:
+            step = min(self.STEP, remaining)
+            self.now += step
+            remaining -= step
+            # Two yields: one to let the loop notice the clock moved and run the
+            # handles that are now due, one for whatever those handles woke up.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+
+@pytest_asyncio.fixture
+async def loop_clock() -> Any:
+    clock = _LoopClock(asyncio.get_running_loop())
+    try:
+        yield clock
+    finally:
+        clock.restore()
+
+
+async def test_twenty_one_candidates_pass_with_the_window_and_the_timer_shared(
+    loop_clock: _LoopClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sixty-three requests, a fifty-a-minute window, and a real read timer.
+
+    Everybody waits at some point, and the per-candidate read budget is live on
+    the same clock the window is measured on — so a budget that counted the
+    queueing would expire, on a provider that answered every single request.
+    """
+    quota = ReadQuota(
+        limit=WORKSPACE_READ_BUDGET_PER_MINUTE,
+        window=QUOTA_WINDOW_SECONDS,
+        clock=loop_clock.time,
+        sleep=loop_clock.sleep,
+    )
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    api, rows = _crowd(21)
+
+    outcome = await _verify_many(quota=quota, api=api, budget=600.0, bookings=rows)
+
+    unready = {client_id: facts.reason for client_id, facts in outcome.facts.items() if not facts.ready}
+    assert unready == {}
+    assert outcome.coverage["history_verified_first_visit"] == 21
+    assert len(api.booking_calls) + len(api.customer_calls) + len(api.history_calls) == 63
+    # The window really was hit, and a single wait really did outlast the
+    # per-candidate read budget — which is what makes this an assertion about
+    # the budget being stood down rather than about nothing happening.
+    assert loop_clock.slept
+    assert preview_history.PER_CANDIDATE_TIMEOUT_SECONDS < max(loop_clock.slept)
+
+
+async def test_two_previews_of_ten_and_one_both_finish_on_the_shared_clock(
+    loop_clock: _LoopClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unequal previews, one key, one clock. The small one must not be starved.
+
+    Ten candidates and one, created at the same moment: thirty-three requests
+    against a window of fifty, so the second preview's three reads queue behind
+    somebody else's. Both have to come back verified.
+    """
+    quota = ReadQuota(
+        limit=WORKSPACE_READ_BUDGET_PER_MINUTE,
+        window=QUOTA_WINDOW_SECONDS,
+        clock=loop_clock.time,
+        sleep=loop_clock.sleep,
+    )
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    api, rows = _crowd(11)
+
+    big, small = await asyncio.gather(
+        _verify_many(quota=quota, api=api, budget=600.0, bookings=rows[:10]),
+        _verify_many(quota=quota, api=api, budget=600.0, bookings=rows[10:]),
+    )
+
+    assert [facts.ready for facts in big.facts.values()] == [True] * 10
+    assert [facts.ready for facts in small.facts.values()] == [True]
+    assert len(api.booking_calls) == 11
+
+
+async def test_a_queued_task_does_not_hold_a_workspace_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scarce gate is released while a task waits for the plentiful one.
+
+    The two gates used to be taken the other way round, so a task that held one
+    of four workspace slots and was then queued for one of its preview's two did
+    nothing at all with the workspace slot — while another branch's preview could
+    not get one. Observed rather than asserted from the constants: the peak number
+    of tasks holding a workspace slot is what matters, and it must not exceed what
+    the previews can actually use.
+    """
+    monkeypatch.setattr(preview_history, "WORKSPACE_CONCURRENT_READS", 3)
+    monkeypatch.setattr(preview_history, "_workspace_slots", None)
+    monkeypatch.setattr(preview_history, "MAX_CONCURRENT_CANDIDATE_READS", 1)
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    api, rows = _crowd(6)
+    inside = 0
+    peak = 0
+    original = api.get_booking
+
+    async def counted(booking_uuid: str) -> Any:
+        nonlocal inside, peak
+        inside += 1
+        peak = max(peak, inside)
+        try:
+            await asyncio.sleep(0)
+            return await original(booking_uuid)
+        finally:
+            inside -= 1
+
+    api.get_booking = counted  # type: ignore[method-assign]
+    quota = ReadQuota(limit=1_000)
+
+    first, second, third = await asyncio.gather(
+        _verify_many(quota=quota, api=api, budget=600.0, bookings=rows[:2]),
+        _verify_many(quota=quota, api=api, budget=600.0, bookings=rows[2:4]),
+        _verify_many(quota=quota, api=api, budget=600.0, bookings=rows[4:]),
+    )
+
+    # Three previews, one read each at a time: three workspace slots are exactly
+    # enough, and nobody is queued holding one.
+    assert peak <= 3
+    for outcome in (first, second, third):
+        assert [facts.ready for facts in outcome.facts.values()] == [True, True]
+
+
+async def test_a_429_holds_back_every_other_read_on_the_same_key() -> None:
+    """``Retry-After`` is addressed to the KEY, not to the request that got it.
+
+    One row is refused with a sixty-second pause; the next row, and a preview for
+    another branch, must honour it rather than walking straight back into the
+    limiter. Asserted on the quota itself, because that is the one object every
+    read on the key goes through.
+    """
+    clock = _Clock()
+    quota = _quota(clock, limit=50)
+    quota.defer_for(60.0)
+
+    assert quota.paused_for() == 60.0
+    # A caller with room to wait waits, and waits for the pause rather than for
+    # the window.
+    waited = await quota.acquire(deadline=clock.now + 120.0)
+    assert waited >= 60.0
+    assert clock.slept == [60.0]
+
+
+async def test_a_pause_past_the_budget_is_its_own_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Waiting to the allowed moment is no longer possible, so the row says why."""
+    clock = _Clock()
+    quota = _quota(clock, limit=50)
+    quota.defer_for(600.0)
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    api = _world()
+
+    outcome = await _verify_many(quota=quota, api=api, budget=30.0, bookings=[(1, BOOKING_UUID)])
+
+    facts = outcome.facts[1]
+    assert facts.reason == API_THROTTLED
+    assert facts.disposition is LiveProofDisposition.RETRYABLE_UNCERTAINTY
+    # Nothing went out, and nothing is claimed about the customer.
+    assert facts.requests_started == 0
+    assert api.booking_calls == []
+    assert facts.completed_visits_total is None
+
+
+async def test_a_429_seen_by_one_read_pauses_the_next_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Through the real client: the pause is learned from the response itself.
+
+    The first row's read is answered 429 with a thirty-second ``Retry-After``,
+    which this client will not wait for. What matters here is that the KEY is now
+    held back: the quota carries the pause, so the row that comes next does not
+    repeat the request the limiter just refused.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "30"}, json={"message": "slow down"})
+
+    clock = _Clock()
+    quota = _quota(clock, limit=50)
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0.0)
+    client = EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=_instant,
+    )
+    async with client:
+        outcome = await _verify_many(quota=quota, api=client, budget=5.0, bookings=[(1, BOOKING_UUID)])
+
+    assert outcome.facts[1].reason == API_THROTTLED
+    # And the key is now paused for what the server asked for, which is what the
+    # NEXT row — here or in another preview — will have to honour.
+    assert quota.paused_for() > 0.0
+
+
+async def test_one_retry_is_two_attempts_counted_at_the_transport() -> None:
+    """The number is requests handed to the transport, the client's repeats too.
+
+    Counted at the caller it was one, because one call was made; counted at the
+    transport it is two, because two requests went out and the workspace paid for
+    both.
+    """
+    attempts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(str(request.url))
+        if len(attempts) == 1:
+            return httpx.Response(429, headers={"Retry-After": "1"}, json={"message": "slow down"})
+        return httpx.Response(200, json={"data": _booking_body()})
+
+    seen: list[int] = []
+    clock = _Clock()
+    quota = _quota(clock, limit=50)
+    async with _client(httpx.MockTransport(handler)) as client:
+        reader = QuotaLimitedReader(client, quota=quota, deadline=None, on_attempt=lambda: seen.append(1))
+        body = await reader.get_booking(str(BOOKING_UUID))
+
+    assert body["uuid"] == str(BOOKING_UUID)
+    assert len(attempts) == 2
+    assert len(seen) == 2
+    # And both of them were paid for.
+    assert quota.granted_within_window() == 2

@@ -116,6 +116,21 @@ async def _earned(session_maker, index: int = 1, **changes: Any) -> Person:
     return await seed_person(session_maker, index, **options)
 
 
+async def _drain_settlements() -> None:
+    """Wait for the shielded settlements a cancellation left behind.
+
+    Production does not wait: the whole point of shielding is that the caller's
+    cancellation propagates at once while the settlement finishes on its own. A
+    test that asserts the settled status has to join it, and the set the runner
+    keeps them in is exactly for that.
+    """
+    for _ in range(50):
+        pending = [task for task in runner._settlements if not task.done()]
+        if not pending:
+            break
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 def _params() -> RunParams:
     """The run the cancellation tests start, so they can own the task."""
     return RunParams(
@@ -920,6 +935,11 @@ class _BlockingReader:
     async def list_customer_bookings(self, customer_uuid: str, page: int, per_page: int = 100) -> dict[str, Any]:
         return await self._inner.list_customer_bookings(customer_uuid, page, per_page)
 
+    async def list_customers(self, *, params: Any) -> dict[str, Any]:
+        # §44.2's workspace lookup passes through unblocked: what this reader
+        # blocks is one booking, and the identity question is not it.
+        return await self._inner.list_customers(params=params)
+
 
 async def test_a_read_that_started_and_timed_out_is_checked_but_unverified(
     session_maker, monkeypatch: pytest.MonkeyPatch
@@ -1051,3 +1071,190 @@ async def test_an_empty_new_audience_is_not_a_snapshot_without_the_phase(
     assert isinstance(recorded, dict)
     assert recorded["coverage"] == {"history_candidates": 0}
     assert recorded["cutoff"] and recorded["started_at"] and recorded["finished_at"]
+
+
+# ===========================================================================
+# Review round 3: §44.2 in full, and the window around the run's own creation
+# ===========================================================================
+
+
+async def test_two_people_on_one_number_refuse_a_moved_booking(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A and B share a phone, only A is known here, and the booking moved to B.
+
+    The case §44.2's contact route exists to refuse, and the one the route
+    without its workspace lookup accepted. Everything local agrees: the number
+    this workspace captured at A's source booking IS the number B's card reports,
+    because it is the same number, and no local card contradicts it — B has none
+    here. Only asking the workspace who holds that number reveals two customers.
+
+    What must not happen is the quiet version: B's booking list read to decide
+    A's row, with every check passing.
+    """
+    person = await _earned(session_maker, 1)
+    api = _reassigned_world(person, owner=customer_uuid_for(2), card_phone=person.phone)
+    # A's own card is in the workspace too, on the same number. Two customers,
+    # one phone — which is a family, a couple or a duplicated import, and is
+    # never something to pick a winner from.
+    api.customer_phones[customer_uuid_for(1)] = person.phone
+
+    run = await _preview(session_maker, monkeypatch, api)
+
+    async with session_maker() as session:
+        rows = list(
+            (await session.execute(select(CampaignRecipient).where(CampaignRecipient.campaign_run_id == run.id)))
+            .scalars()
+            .all()
+        )
+    moved = [row for row in rows if row.source_booking_uuid == person.booking_uuid]
+    assert len(moved) == 1
+    assert moved[0].excluded_reason == CANDIDATE_IDENTITY_AMBIGUOUS
+    assert moved[0].status == "skipped"
+    # Nobody's booking list was walked for this row — least of all B's.
+    assert api.history_calls == []
+    # And the workspace really was asked, which is what makes this a refusal
+    # rather than an accident.
+    assert [phone for phone, _page in api.customer_list_calls] == [person.phone]
+
+
+async def test_one_customer_on_the_number_proves_the_old_card(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The control: an unambiguous number, and the row goes in.
+
+    Without this the test above would only prove that nothing gets through
+    §44.2's contact route.
+    """
+    person = await _earned(session_maker, 1)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+
+    run = await _preview(session_maker, monkeypatch, api)
+    row = await _only_row(session_maker, run.id)
+
+    assert row.excluded_reason is None
+    assert (row.meta or {})[PREVIEW_HISTORY_META_KEY]["disposition"] == LiveProofDisposition.READY.value
+    assert api.customer_list_calls, "the workspace lookup is part of the proof, not an optional extra"
+    assert api.history_calls == [(str(customer_uuid_for(1)), 1)]
+
+
+async def test_a_number_the_workspace_cannot_read_is_not_a_confirmation(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unfinished lookup is not an absence and not a match.
+
+    The workspace counts more rows than it hands over, so the page walk is
+    incomplete — and the row we never saw may be the other customer.
+    """
+    person = await _earned(session_maker, 1)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+    api.customer_list_total_override[person.phone] = 2
+
+    run = await _preview(session_maker, monkeypatch, api)
+    row = await _only_row(session_maker, run.id)
+
+    assert row.excluded_reason == CANDIDATE_IDENTITY_AMBIGUOUS
+    assert api.history_calls == []
+
+
+async def test_a_cancellation_right_after_the_run_commits_leaves_no_orphan(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The narrowest window: the run row is committed and nothing else has run.
+
+    The guard used to start after the creating block, so a cancellation that
+    arrived at that exact point left a committed `running` run that nothing
+    would ever settle — no snapshot, no failure, and no id in anybody's hands.
+    """
+    person = await _earned(session_maker, 1)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+    monkeypatch.setattr(segment, "SessionLocal", session_maker)
+    monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    patch_preview_sessions(monkeypatch, session_maker)
+    patch_preview_reader(monkeypatch, api)
+
+    async def cancelled(*args: Any, **kwargs: Any) -> Any:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runner, "_run_preview_phases", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await runner.run_preview(_params())
+    await _drain_settlements()
+
+    async with session_maker() as session:
+        runs = list((await session.execute(select(CampaignRun))).scalars().all())
+        assert len(runs) == 1
+        assert runs[0].status == "failed"
+        assert (runs[0].meta or {}).get("last_error") == runner.PREVIEW_CANCELLED
+        assert runs[0].completed_at is not None
+        assert await session.scalar(select(func.count()).select_from(CampaignRecipient)) == 0
+
+
+async def test_a_cancellation_while_the_creating_session_closes_leaves_no_orphan(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelled INSIDE the creating block, on a real PostgreSQL.
+
+    The task is cancelled while the run row has an id and the transaction has not
+    finished, so the `CancelledError` is delivered in the commit or in the
+    session's own close. Whether the row survives is up to the database, and the
+    point is that neither answer leaves an orphan: if the commit landed, the run
+    is settled to a terminal status; if it rolled back, there is nothing to
+    settle. What must never exist afterwards is a `running` run with no
+    recipients.
+    """
+    person = await _earned(session_maker, 1)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+    monkeypatch.setattr(segment, "SessionLocal", session_maker)
+    monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    patch_preview_sessions(monkeypatch, session_maker)
+    patch_preview_reader(monkeypatch, api)
+    real_create = runner._create_run
+
+    async def create_then_cancel(session: Any, params: Any, *, status: str) -> Any:
+        run = await real_create(session, params, status=status)
+        # The row has an id and the transaction is still open. Cancelling here
+        # delivers the error at the next await, which is the commit and then the
+        # session close — the window this test exists for.
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        return run
+
+    monkeypatch.setattr(runner, "_create_run", create_then_cancel)
+    task = asyncio.create_task(runner.run_preview(_params()))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await _drain_settlements()
+
+    async with session_maker() as session:
+        runs = list((await session.execute(select(CampaignRun))).scalars().all())
+        assert [run.status for run in runs if run.status == "running"] == []
+        for run in runs:
+            assert run.status == "failed"
+            assert (run.meta or {}).get("last_error") == runner.PREVIEW_CANCELLED
+        assert await session.scalar(select(func.count()).select_from(CampaignRecipient)) == 0
+
+
+async def test_a_cancellation_does_not_overwrite_a_finished_run(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Settling a status is closing one nobody else will, not having the last word."""
+    person = await _earned(session_maker, 1)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+    monkeypatch.setattr(segment, "SessionLocal", session_maker)
+    monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    patch_preview_sessions(monkeypatch, session_maker)
+    patch_preview_reader(monkeypatch, api)
+    real_phases = runner._run_preview_phases
+
+    async def publish_then_cancel(run_id: int, **kwargs: Any) -> Any:
+        await real_phases(run_id, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runner, "_run_preview_phases", publish_then_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await runner.run_preview(_params())
+    await _drain_settlements()
+
+    async with session_maker() as session:
+        run = list((await session.execute(select(CampaignRun))).scalars().all())[0]
+        # Published, and left alone: the snapshot exists and the cancellation
+        # that arrived afterwards did not rewrite it into a failure.
+        assert run.status == "completed"
+        assert (run.meta or {}).get("last_error") is None
+        assert await session.scalar(select(func.count()).select_from(CampaignRecipient)) == 1

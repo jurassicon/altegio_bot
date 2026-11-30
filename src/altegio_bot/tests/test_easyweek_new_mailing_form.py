@@ -30,6 +30,7 @@ captured payload appears anywhere in this file.
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -45,7 +46,7 @@ import altegio_bot.ops.router as ops_router_module
 from altegio_bot.campaigns.easyweek_customer_history import HISTORY_COMPLETED_VISITS_NOT_ONE
 from altegio_bot.campaigns.easyweek_preview_history import HISTORY_CHECK_ABSENT_TEXT
 from altegio_bot.main import app
-from altegio_bot.models.models import PROVIDER_ALTEGIO, CampaignRecipient, CampaignRun
+from altegio_bot.models.models import PROVIDER_ALTEGIO, CampaignRecipient, CampaignRun, Record
 from altegio_bot.ops.auth import require_ops_auth
 from altegio_bot.tests.easyweek_preview_history_fixtures import (
     SyntheticEasyWeek,
@@ -1145,3 +1146,258 @@ async def test_the_totals_and_the_rows_agree_in_ops_and_json(http_client, sessio
     # And the two rows really are the two different answers this test is about.
     assert sorted(check["stage"] for check in checks) == ["proven_exclusion", "verified"]
     assert {row["excluded_reason"] for row in rows} == {None, HISTORY_COMPLETED_VISITS_NOT_ONE}
+
+
+# ===========================================================================
+# 8. Review round 3: the calendar fields are EasyWeek's, and nothing is substituted
+# ===========================================================================
+
+
+async def _preview_raw(http_client: AsyncClient, body: dict[str, Any]):
+    base: dict[str, Any] = {
+        "provider": "easyweek",
+        "company_id": COMPANY_ID,
+        "location_id": None,
+        "card_type_id": None,
+        "followup_enabled": False,
+    }
+    base.update(body)
+    return await http_client.post("/ops/campaigns/new-clients/preview", json=base)
+
+
+@pytest.mark.asyncio
+async def test_the_old_forms_instants_are_accepted_with_the_days(http_client, session_maker) -> None:
+    """``T00:00:00Z``…``T23:59:59Z`` plus the days: the shape the old form sent."""
+    response = await _preview_raw(
+        http_client,
+        {
+            "period_first_day": "2026-10-01",
+            "period_last_day": "2026-10-31",
+            "period_start": "2026-10-01T00:00:00Z",
+            "period_end": "2026-10-31T23:59:59Z",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    summary = response.json()
+    assert (summary["period_first_day"], summary["period_last_day"]) == ("2026-10-01", "2026-10-31")
+    assert summary["period_start"].startswith("2026-09-30T22:00:00")
+
+
+@pytest.mark.asyncio
+async def test_the_branches_own_instants_are_accepted_with_the_days(http_client) -> None:
+    """And so is the interval the server will actually store."""
+    response = await _preview_raw(
+        http_client,
+        {
+            "period_first_day": "2026-10-01",
+            "period_last_day": "2026-10-31",
+            "period_start": "2026-09-30T22:00:00Z",
+            "period_end": "2026-10-31T23:00:00Z",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("label", "body"),
+    [
+        (
+            # Plausible and wrong: a UTC-midnight half-open pair is neither shape,
+            # and for a German branch it is the two-hour error being fixed.
+            "utc-midnights",
+            {
+                "period_first_day": "2026-10-01",
+                "period_last_day": "2026-10-31",
+                "period_start": "2026-10-01T00:00:00Z",
+                "period_end": "2026-11-01T00:00:00Z",
+            },
+        ),
+        (
+            # October changes offset halfway through: an end resolved at the
+            # month's STARTING offset is an hour short, and lands a day early.
+            "october-offset-change-ignored",
+            {
+                "period_first_day": "2026-10-01",
+                "period_last_day": "2026-10-31",
+                "period_start": "2026-09-30T22:00:00Z",
+                "period_end": "2026-10-31T22:00:00Z",
+            },
+        ),
+        (
+            "different-month",
+            {
+                "period_first_day": "2026-10-01",
+                "period_last_day": "2026-10-31",
+                "period_start": "2026-09-01T00:00:00Z",
+                "period_end": "2026-09-30T23:59:59Z",
+            },
+        ),
+        (
+            "days-reversed",
+            {
+                "period_first_day": "2026-10-31",
+                "period_last_day": "2026-10-01",
+                "period_start": "2026-10-01T00:00:00Z",
+                "period_end": "2026-10-31T23:59:59Z",
+            },
+        ),
+        (
+            "only-one-day-sent",
+            {
+                "period_first_day": "2026-10-01",
+                "period_start": "2026-10-01T00:00:00Z",
+                "period_end": "2026-10-31T23:59:59Z",
+            },
+        ),
+    ],
+)
+async def test_an_interval_the_days_do_not_describe_is_refused(http_client, label: str, body: dict) -> None:
+    """Nothing is preferred silently.
+
+    The server resolves the days and stores instants that are not the ones the
+    caller sent. That is right for the Ops form, whose instants are a legacy
+    courtesy, and it would be a silent substitution for anybody else — so the
+    sent interval has to BE the interval those days name, in one of the two
+    shapes this campaign has used.
+    """
+    response = await _preview_raw(http_client, body)
+
+    assert response.status_code == 422, f"{label}: {response.text}"
+
+
+@pytest.mark.asyncio
+async def test_the_calendar_days_are_refused_for_altegio(http_client) -> None:
+    """The branch calendar is EasyWeek's, and the Altegio contract is unchanged."""
+    response = await _preview_raw(
+        http_client,
+        {
+            "provider": PROVIDER_ALTEGIO,
+            "period_first_day": "2026-10-01",
+            "period_last_day": "2026-10-31",
+            "period_start": "2026-10-01T00:00:00Z",
+            "period_end": "2026-10-31T23:59:59Z",
+        },
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_an_altegio_request_without_the_days_keeps_its_instants(http_client, session_maker) -> None:
+    """Exactly what it stored before: no resolution, no branch zone, no change."""
+    response = await _preview_raw(
+        http_client,
+        {
+            "provider": PROVIDER_ALTEGIO,
+            "company_id": COMPANY_ID,
+            # Altegio's own required field, which is part of the contract this
+            # test is here to say nothing changed about.
+            "location_id": COMPANY_ID,
+            "period_start": "2026-10-01T00:00:00Z",
+            "period_end": "2026-10-31T23:59:59Z",
+        },
+    )
+
+    # The Altegio path reaches its own CRM, which this test does not stand up —
+    # so the interesting part is that the REQUEST is accepted unchanged, with no
+    # calendar resolution applied to it. A validation refusal would mean the
+    # contract moved.
+    assert response.status_code != 422, response.text
+
+
+# ===========================================================================
+# 6. Review round 3: the original reason and where the fact came from
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_a_locally_known_future_booking_names_itself_without_any_http(
+    http_client, session_maker, monkeypatch
+) -> None:
+    """A booking this workspace already knows about, decided with no request.
+
+    Such a row never reaches the live read, and used to arrive at the operator's
+    screen with no history data at all — which the screen then reported as "no
+    historical check data", sending whoever read it to look at EasyWeek. The row
+    has a definite reason and it came from here.
+    """
+    person = await seed_person(session_maker, 1, visits_total=1, local_counter=1, local_stamp=STAMP)
+    # The future booking, in this workspace's own records, after the visit.
+    async with session_maker() as session:
+        async with session.begin():
+            session.add(
+                Record(
+                    provider="easyweek",
+                    company_id=COMPANY_ID,
+                    altegio_record_id=person.booking_id + 5_000,
+                    easyweek_booking_uuid=uuid.UUID(int=0x5B00_0000 + 1, version=4),
+                    client_id=person.client_id,
+                    altegio_client_id=person.customer_id,
+                    starts_at=datetime(2027, 3, 1, 10, tzinfo=timezone.utc),
+                    is_deleted=False,
+                    raw={},
+                )
+            )
+    api = single_visit_world([person], location_uuid=LOCATION_UUID, start_time=START)
+    patch_preview_reader(monkeypatch, api)
+
+    summary = await _create_preview_for_days(http_client, company_id=COMPANY_ID)
+    rows = (await http_client.get(f"/ops/campaigns/runs/{summary['id']}/recipients")).json()["items"]
+    row = next(item for item in rows if item["client_id"] == person.client_id)
+
+    assert row["excluded_reason"] == "easyweek_campaign_future_booking_known_locally"
+    # Decided locally, so no request went out for this row at all.
+    assert api.booking_calls == []
+    check = row["history_check"]
+    assert check is None or check["fact_source"] == "local"
+
+
+@pytest.mark.asyncio
+async def test_a_single_visit_is_confirmed_and_says_who_confirmed_it(http_client, session_maker, monkeypatch) -> None:
+    """The positive control, with the source of the fact named."""
+    person = await seed_person(session_maker, 1, visits_total=1, local_counter=1, local_stamp=STAMP)
+    api = single_visit_world([person], location_uuid=LOCATION_UUID, start_time=START)
+    patch_preview_reader(monkeypatch, api)
+
+    summary = await _create_preview_for_days(http_client, company_id=COMPANY_ID)
+    rows = (await http_client.get(f"/ops/campaigns/runs/{summary['id']}/recipients")).json()["items"]
+    check = next(item for item in rows if item["client_id"] == person.client_id)["history_check"]
+
+    assert check["verified"] is True
+    assert check["fact_source"] == "easyweek"
+    assert check["attempted"] is True
+    assert check["requests_started"] >= 3
+
+
+@pytest.mark.asyncio
+async def test_a_read_that_happened_never_says_no_requests_were_made(http_client, session_maker, monkeypatch) -> None:
+    """A row whose history WAS read must never be reported as never asked about.
+
+    The counter was defaulted to zero for every caller that does not watch the
+    transport, and the §44.4 re-check is one of them — so a row whose history had
+    just been read in full printed "no requests were made for this row".
+    """
+    # The control case: counters 0 and 1 on two different October bookings, so
+    # the local selection offers the row and only the live read knows better.
+    person = await seed_person(session_maker, 1, visits_total=0, local_counter=1, local_stamp=STAMP)
+    second = await seed_second_booking(session_maker, person, visits_total=1, starts_at=SECOND_START)
+    api = single_visit_world([person], location_uuid=LOCATION_UUID, start_time=START)
+    api.visit(
+        booking_uuid=second.booking_uuid,
+        customer_uuid=customer_uuid_for(person.index),
+        location_uuid=LOCATION_UUID,
+        start_time=SECOND_START,
+    )
+    patch_preview_reader(monkeypatch, api)
+
+    summary = await _create_preview_for_days(http_client, company_id=COMPANY_ID)
+    rows = (await http_client.get(f"/ops/campaigns/runs/{summary['id']}/recipients")).json()["items"]
+    check = next(item for item in rows if item["client_id"] == person.client_id)["history_check"]
+
+    assert check["attempted"] is True
+    assert check["stage"] == "proven_exclusion"
+    assert check["fact_source"] == "easyweek"
+    assert "не выполнялись" not in check["summary"]

@@ -230,6 +230,46 @@ def canonical_campaign_period(
     )
 
 
+def entitlement_period_variants(
+    period_start: datetime,
+    period_end: datetime,
+    *,
+    zone: ZoneInfo | None = None,
+) -> tuple[tuple[datetime, datetime], ...]:
+    """Every pair of stored bounds that means these same two days.
+
+    Why a set and not one value
+    ---------------------------
+    :func:`canonical_campaign_period` decides what a NEW row stores, and the
+    unique index compares exactly that — which closes the case of two new rows,
+    and the case of a new row against the legacy shape the old form wrote,
+    because the canonical value IS the legacy shape. It does not close the case
+    of a row already in the ledger that was written under the previous code from
+    the FIXED form: that code stored the run's own bounds for a range it did not
+    recognise as a month, so a 5–9 October batch frozen then holds the
+    branch-local half-open pair. Nothing about that row equals the canonical
+    value, and the person in it would have been given a second voucher.
+
+    So the pre-check asks about every representation this campaign has ever
+    stored for these days, and the write still stores the canonical one.
+    Deliberately only those: the previous code also collapsed 1–28 October onto
+    the whole month, and including that would conflate a short wave with the full
+    one and refuse a voucher nobody has been given.
+
+    The canonical pair comes first, because that is the one a new row will hold.
+    Duplicates are dropped and the order is stable, so a query built from this is
+    reproducible.
+    """
+    tz = zone or branch_timezone()
+    variants: list[tuple[datetime, datetime]] = [canonical_campaign_period(period_start, period_end, zone=tz)]
+    days = recognised_period_days(period_start, period_end, zone=tz)
+    if days is not None:
+        variants.append(period_bounds_from_dates(days[0], days[1], zone=tz))
+    else:
+        variants.append((_as_utc(period_start), _as_utc(period_end)))
+    return tuple(dict.fromkeys(variants))
+
+
 def campaign_period_label(
     period_start: datetime,
     period_end: datetime,
@@ -276,6 +316,7 @@ __all__ = [
     "campaign_period_label",
     "campaign_period_label_from_iso",
     "canonical_campaign_period",
+    "entitlement_period_variants",
     "period_bounds_from_dates",
     "recognised_period_days",
 ]

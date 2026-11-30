@@ -30,6 +30,7 @@ from altegio_bot.campaigns.easyweek_campaign_period import (
     campaign_period_days,
     campaign_period_label,
     canonical_campaign_period,
+    entitlement_period_variants,
     period_bounds_from_dates,
     recognised_period_days,
 )
@@ -295,3 +296,50 @@ def test_the_label_is_the_days_the_operator_picked(first: date, last: date) -> N
     expected = f"{first.isoformat()}..{last.isoformat()}"
     assert campaign_period_label(*period_bounds_from_dates(first, last)) == expected
     assert campaign_period_label(*legacy(first, last)) == expected
+
+
+# ===========================================================================
+# Review round 3: every representation of one pair of days, and what is NOT one
+# ===========================================================================
+
+
+@pytest.mark.parametrize(("first", "last"), _RANGES)
+def test_the_entitlement_asks_about_every_representation_ever_stored(first: date, last: date) -> None:
+    """The identity a new row holds, and the bounds an older row holds.
+
+    The previous version stored the run's own bounds for a period it did not
+    recognise as a whole month, so a 5–9 October batch frozen then carries the
+    branch-local pair and nothing about it equals the canonical value. A check
+    that asked about one value left that row as a second voucher.
+    """
+    fixed = period_bounds_from_dates(first, last)
+    variants = entitlement_period_variants(*fixed)
+
+    assert canonical_campaign_period(*fixed) in variants
+    assert fixed in variants
+    assert legacy(first, last) in variants
+    # Asked in a stable order, the value a new row stores first, with no
+    # duplicates — so a query built from this is reproducible.
+    assert variants[0] == canonical_campaign_period(*fixed)
+    assert len(variants) == len(set(variants))
+
+
+def test_the_variants_of_a_short_october_never_name_the_whole_one() -> None:
+    """The previous version ALSO collapsed 1–28 October onto the month.
+
+    Including that representation would have conflated a short wave with the full
+    one, and refused a voucher nobody had been given. It is deliberately absent.
+    """
+    short = entitlement_period_variants(*period_bounds_from_dates(date(2026, 10, 1), date(2026, 10, 28)))
+    whole = entitlement_period_variants(*period_bounds_from_dates(date(2026, 10, 1), date(2026, 10, 31)))
+
+    assert set(short).isdisjoint(whole)
+
+
+def test_an_unrecognised_shape_keeps_its_own_instants_as_its_identity() -> None:
+    """No guessing. A shape neither form produced is its own interval, as before."""
+    odd = (
+        datetime(2026, 10, 1, 0, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 11, 1, 0, 0, 0, tzinfo=timezone.utc),
+    )
+    assert entitlement_period_variants(*odd) == (odd,)

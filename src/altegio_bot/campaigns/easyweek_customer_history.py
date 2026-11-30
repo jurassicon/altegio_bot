@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable, Final, Iterable, Protocol
 
-from altegio_bot.campaigns.easyweek_read_quota import QuotaExhausted
+from altegio_bot.campaigns.easyweek_read_quota import QuotaExhausted, WorkspacePaused
 from altegio_bot.easyweek_client import (
     CUSTOMER_BOOKINGS_PER_PAGE,
     EasyWeekAuthError,
@@ -65,6 +65,13 @@ API_QUOTA_EXHAUSTED: Final = "easyweek_campaign_api_quota_exhausted"
 # own code for the same reason the one above has one: the key is being throttled
 # by the provider, which is a different thing to look at than a failed request.
 API_THROTTLED: Final = "easyweek_campaign_api_throttled"
+
+# WHERE the fact that decided a row came from. §47 review item 6: an operator
+# acts differently on "our own records show a booking ahead" and "EasyWeek says
+# so", and the two used to arrive at the screen as the same sentence.
+FACT_SOURCE_EASYWEEK: Final = "easyweek"
+FACT_SOURCE_LOCAL: Final = "local"
+FACT_SOURCE_UNCHECKED: Final = "unchecked"
 
 
 class LiveProofDisposition(str, Enum):
@@ -218,6 +225,17 @@ def _refusal(
 
 
 def _api_refusal(exc: Exception, *, stage: str, pages_read: int = 0) -> CustomerLiveProof:
+    if isinstance(exc, WorkspacePaused):
+        # Checked before the exhausted-window case it subclasses: the key being
+        # told to wait and this process having spent its own allowance send an
+        # operator to two different places.
+        return _refusal(
+            API_THROTTLED,
+            disposition=LiveProofDisposition.RETRYABLE_UNCERTAINTY,
+            source_booking_current=stage in ("customer", "history"),
+            customer_identity_current=stage == "history",
+            pages_read=pages_read,
+        )
     if isinstance(exc, QuotaExhausted):
         # Recognised here, for every stage at once: running out of permits is a
         # temporary inability to read, and must not be reported as a malformed
@@ -781,16 +799,24 @@ class FirstVisitHistoryFacts:
     # cutoff: §47.1 requires both, because one is the moment the rule is applied
     # at and the other is the moment the data was observed.
     checked_at: datetime | None = None
-    # How many of this row's reads were actually STARTED — one per call this
-    # phase made to the provider, the client's own retries of a call counted with
-    # the call they repeat. The one honest answer to "was this row checked?", and
-    # the reason it is counted rather than inferred from the reason code: a row
-    # refused because the client could not be constructed, or because its branch
-    # left the registry, has a perfectly definite reason and nobody ever asked
-    # EasyWeek anything about it, while a row that timed out on its third page
-    # was very much asked. Totals built on the reason code claimed verification
-    # in the first case and denied it in the second.
-    requests_started: int = 0
+    # How many requests for this row were actually handed to the transport, the
+    # client's own repeats included. The one honest answer to "was this row
+    # checked?", and the reason it is counted rather than inferred from the
+    # reason code: a row refused because the client could not be constructed, or
+    # because its branch left the registry, has a perfectly definite reason and
+    # nobody ever asked EasyWeek anything about it, while a row that timed out on
+    # its third page was very much asked.
+    #
+    # ``None`` is "nobody counted", which is NOT zero. Only a caller that
+    # actually watches the transport reports a number here; the §44.4 re-check
+    # does not, and defaulting it to zero made every re-checked row — including
+    # rows whose history had just been read in full — print "no requests were
+    # made for this row".
+    requests_started: int | None = None
+    # Which system the deciding fact came from. ``local`` for a refusal the local
+    # chain reached without any HTTP at all, ``unchecked`` for a row nothing was
+    # read for, ``easyweek`` for everything the provider answered.
+    fact_source: str = FACT_SOURCE_EASYWEEK
 
     @property
     def ready(self) -> bool:
@@ -825,8 +851,35 @@ class FirstVisitHistoryFacts:
             "future_booking": self.future_booking.value,
             "pages_read": self.pages_read,
             "requests_started": self.requests_started,
+            "fact_source": self.fact_source,
             "checked_at": self.checked_at.isoformat() if self.checked_at is not None else None,
         }
+
+
+def local_refusal_facts(
+    reason: str,
+    *,
+    disposition: LiveProofDisposition,
+    checked_at: datetime,
+) -> FirstVisitHistoryFacts:
+    """A refusal the LOCAL chain reached, as facts, with nothing read.
+
+    §47 review item 6. A row the local evidence excludes — a booking this
+    workspace already knows about, a durable proof that no longer reconciles —
+    never reaches the live read at all, and used to arrive at the operator's
+    screen carrying no facts whatsoever. The screen then said there were no
+    historical check data, which is true and useless: the row HAS a reason, it is
+    a definite one, and it came from here rather than from EasyWeek.
+    """
+    return FirstVisitHistoryFacts(
+        disposition=disposition,
+        reason=reason,
+        history_complete=False,
+        future_booking=FutureBookingState.UNCHECKED,
+        requests_started=0,
+        fact_source=FACT_SOURCE_LOCAL,
+        checked_at=checked_at,
+    )
 
 
 def _facts_from_refusal(proof: CustomerLiveProof, *, checked_at: datetime) -> FirstVisitHistoryFacts:

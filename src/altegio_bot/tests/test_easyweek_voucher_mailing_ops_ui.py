@@ -1057,6 +1057,7 @@ _COMPOSITION_FUNCTIONS = (
     # local chain knows, what EasyWeek confirmed, and what nobody checked. Pulled
     # by name like everything else here, so the harness runs the shipped bytes.
     "detailBlock",
+    "originBlock",
     "localEvidenceBlock",
     "easyweekBlock",
     "unknownBlock",
@@ -1594,3 +1595,168 @@ async def test_the_read_deadline_does_not_fire_after_a_complete_answer(ui_client
     assert answer["bad"]["undecided"] is True
     assert answer["bad"]["structured"] is False
     assert answer["bad"]["timedOut"] is False
+
+
+# ===========================================================================
+# Review round 3, item 6: the original reason and its source, on every row
+# ===========================================================================
+
+
+def _origin_row(**changes: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "slot": 1,
+        "display_name": "Anna",
+        "campaign_recipient_id": 11,
+        "preview_run_id": 5,
+        "state": "refused",
+        "reasons": [],
+        "local_reasons": [],
+        "origin_reason": None,
+        "origin_source": None,
+        "history_check": None,
+    }
+    row.update(changes)
+    return row
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("label", "row", "expected"),
+    [
+        (
+            # Decided before any request, by this workspace's own records. The
+            # screen used to say there were no historical check data, which sent
+            # whoever read it to look at EasyWeek.
+            "local-future-booking",
+            _origin_row(
+                origin_reason="easyweek_campaign_future_booking_known_locally",
+                origin_source="local",
+                history_check={
+                    "checked": True,
+                    "stage": "proven_exclusion",
+                    "attempted": False,
+                    "requests_started": 0,
+                    "verified": False,
+                    "proven_exclusion": True,
+                    "history_complete": False,
+                    "fact_source": "local",
+                    "summary": "Решено по локальным данным, без запросов к EasyWeek.",
+                    "completed_visits_in_period": None,
+                    "completed_visits_after_period": None,
+                    "completed_visits_before_period": None,
+                    "future_booking_text": "не проверено",
+                },
+            ),
+            ["В локальных записях есть будущая запись", "по локальным данным"],
+        ),
+        (
+            "record-disagrees-with-the-history",
+            _origin_row(
+                origin_reason="easyweek_campaign_source_booking_state_mismatch",
+                origin_source="easyweek",
+                history_check={
+                    "checked": True,
+                    "stage": "unverified",
+                    "attempted": True,
+                    "requests_started": 3,
+                    "verified": False,
+                    "proven_exclusion": False,
+                    "history_complete": True,
+                    "fact_source": "easyweek",
+                    "summary": "Исходное бронирование и запись в истории расходятся по времени или состоянию.",
+                    "completed_visits_in_period": 1,
+                    "completed_visits_after_period": 0,
+                    "completed_visits_before_period": 0,
+                    "future_booking_text": "нет",
+                },
+            ),
+            ["расходятся по времени или состоянию", "по ответу EasyWeek"],
+        ),
+        (
+            "a-429-while-reading",
+            _origin_row(
+                origin_reason="easyweek_campaign_api_throttled",
+                origin_source="easyweek",
+                history_check={
+                    "checked": True,
+                    "stage": "unverified",
+                    "attempted": True,
+                    "requests_started": 1,
+                    "verified": False,
+                    "proven_exclusion": False,
+                    "history_complete": False,
+                    "fact_source": "easyweek",
+                    "summary": "Историю не удалось проверить.",
+                    "completed_visits_in_period": None,
+                    "completed_visits_after_period": None,
+                    "completed_visits_before_period": None,
+                    "future_booking_text": "не проверено",
+                },
+            ),
+            ["EasyWeek просит подождать", "по ответу EasyWeek"],
+        ),
+        (
+            "two-rows-one-customer",
+            _origin_row(
+                reasons=["voucher_production_composition_duplicate_customer"],
+                local_reasons=["voucher_production_composition_duplicate_customer"],
+                origin_reason="voucher_production_composition_duplicate_customer",
+                origin_source="local",
+            ),
+            ["оставьте одну строку", "по локальным данным"],
+        ),
+        (
+            "verified",
+            _origin_row(
+                state="proven",
+                origin_reason=None,
+                origin_source="easyweek",
+                history_check={
+                    "checked": True,
+                    "stage": "verified",
+                    "attempted": True,
+                    "requests_started": 3,
+                    "verified": True,
+                    "proven_exclusion": False,
+                    "history_complete": True,
+                    "fact_source": "easyweek",
+                    "summary": "Подтверждён ровно один завершённый визит, и это исходный визит периода кампании.",
+                    "completed_visits_in_period": 1,
+                    "completed_visits_after_period": 0,
+                    "completed_visits_before_period": 0,
+                    "future_booking_text": "нет",
+                },
+            ),
+            ["Подтверждён ровно один завершённый визит", "Подтверждено EasyWeek"],
+        ),
+    ],
+)
+async def test_the_row_states_the_actual_reason_and_where_it_came_from(
+    ui_client, label: str, row: dict, expected: list[str]
+) -> None:
+    """Executed out of the shipped page, for each case the review names.
+
+    The two translations between the live vocabulary and this screen's own used to
+    leave an operator reading "customer_history_incomplete" for an unprovable
+    identity and "no historical check data" for a row decided locally. Both the
+    original code and the system that produced it are carried now, and this holds
+    the rendering to them.
+    """
+    page = await ui_client.get("/ops/voucher-mailings/prepare?preview_run_id=1")
+    script = _page_script(page.text)
+    source = "\n".join(_function_source(script, name) for name in _COMPOSITION_FUNCTIONS)
+    driver = _NODE_PRELUDE + (
+        """
+console.log(JSON.stringify({cell: stateCell(%s)}));
+"""
+        % json.dumps(row)
+    )
+    answer = _run_node(source, driver)
+
+    for fragment in expected:
+        assert fragment in answer["cell"], f"{label}: {fragment!r} missing from {answer['cell']!r}"
+    # And a row whose reads DID happen is never described as one nobody asked
+    # about.
+    check = row.get("history_check") or {}
+    if check.get("attempted"):
+        assert "не выполнялись" not in answer["cell"]

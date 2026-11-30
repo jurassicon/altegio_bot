@@ -704,6 +704,12 @@ class _Reader:
         self.calls: list[str] = []
         self.customer_calls: list[str] = []
         self.history_calls: list[tuple[str, int, int]] = []
+        self.customer_lookup_calls: list[tuple[str, int]] = []
+        # What the workspace answers for the captured number. ``None`` means the
+        # honest one card; a test overrides it to make the number ambiguous,
+        # absent or unreadable.
+        self.customer_lookup: dict[str, Any] | None = None
+        self.customer_uuid = CUSTOMER_UUID
 
     async def get_booking(self, booking_uuid: str) -> dict[str, Any]:
         self.calls.append(booking_uuid)
@@ -721,6 +727,24 @@ class _Reader:
         return {
             "data": [self.payload],
             "meta": {"current_page": page, "last_page": 1, "per_page": 100, "total": 1},
+        }
+
+    async def list_customers(self, *, params: Any) -> dict[str, Any]:
+        """§44.2's workspace uniqueness lookup, as the real client provides it.
+
+        One customer on this number, which is what makes the identity of a card
+        the UUID bridge has not reached provable at all. The ``customer_lookup``
+        override is how a test says otherwise.
+        """
+        phone = params.get("phone")
+        page = int(params.get("page", 1))
+        self.customer_lookup_calls.append((str(phone), page))
+        if self.customer_lookup is not None:
+            return self.customer_lookup
+        rows = [{"uuid": str(self.customer_uuid), "phone": phone, "first_name": "Test Client"}]
+        return {
+            "data": rows,
+            "meta": {"current_page": page, "last_page": 1, "per_page": 100, "total": len(rows)},
         }
 
 

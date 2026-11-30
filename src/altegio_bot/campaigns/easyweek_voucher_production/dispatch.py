@@ -396,6 +396,11 @@ class RecipientLine:
     # differently on each — the first is a local record to go and look at, the
     # second is the provider's current state.
     local_reasons: tuple[str, ...] = ()
+    # §47 review item 6. The reason in the vocabulary it was decided in, and the
+    # system that decided it, carried through both translations so the operator
+    # reads the actual cause on the actual row.
+    origin_reason: str | None = None
+    origin_source: str | None = None
 
     def as_ui_dict(self) -> dict[str, Any]:
         # Named `as_ui_dict`, not `as_safe_dict`, on purpose: the name is the
@@ -410,6 +415,8 @@ class RecipientLine:
             "state": self.state,
             "reasons": list(self.reasons),
             "local_reasons": list(self.local_reasons),
+            "origin_reason": self.origin_reason,
+            "origin_source": self.origin_source,
             "name_from_preview": self.name_from_preview,
             "history_check": self.history_check,
         }
@@ -846,6 +853,8 @@ async def _composition_lines(
                 # report, and for that row the answer is honestly nothing.
                 history_check=live_facts,
                 local_reasons=tuple(dict.fromkeys(local_codes)),
+                origin_reason=getattr(member.proof, "origin_reason", None),
+                origin_source=getattr(member.proof, "origin_source", None),
             )
         )
     return tuple(lines)

@@ -427,6 +427,26 @@ applied after the customer card is read and before a single history page is
 requested. Reading one card of the customer a booking names is unavoidable;
 walking a stranger's whole booking list is not.
 
+**The contact route is §44.2's FULL confirmation, and the workspace lookup is
+part of it.** The plan says the route needs "an independently captured phone with
+a full unique lookup/direct GET", and all four parts are required:
+
+1. the captured number and the card's number are the same number;
+2. no local card on that number claims another owner;
+3. the workspace holds exactly ONE customer on that number — the shared unique
+   lookup's complete page walk, the same one the migration uses, whose pages take
+   read permits like any other request;
+4. that customer is the one the booking names.
+
+Without (3) the route answered yes to the case it exists to refuse. A and B share
+a phone, only A has a card here, and the booking has been moved to B: the captured
+number matches the number B's card reports, because it is the same number, and no
+local card contradicts it, because B has none. Only asking the workspace who holds
+that number reveals two customers — and then the row is refused with
+`..._candidate_identity_ambiguous` before a single page of B's history is read.
+An unfinished lookup is refused too: a server that counts rows it does not hand
+over may be holding back the other customer.
+
 Then, as of one server moment:
 
 * exactly one completed, non-cancelled visit **as of the cutoff** in the whole
@@ -479,12 +499,23 @@ Daylight saving needs no special case, because each boundary is resolved on its
 own date and everything downstream compares instants.
 
 A request that carries both representations and makes them disagree is refused
-rather than silently resolved one way. A request that carries only instants —
-every other consumer of the endpoint — keeps the contract it had.
+rather than silently resolved one way, and "agree" is exact: the instants sent
+must BE the interval those days name, in one of the two shapes this campaign has
+used — the branch's own bounds, or the legacy `00:00:00Z`…`23:59:59Z`. Anything
+else is a 422, including the plausible near-misses: a UTC-midnight half-open pair,
+and an end resolved at the month's starting offset for an October that changes
+offset halfway through. Comparing only the UTC dates let both through and the
+server then stored instants the caller never sent, which is a silent substitution
+for everybody except the Ops form.
+
+The calendar fields are refused outright for a non-EasyWeek request. A request
+that carries only instants — every other consumer of the endpoint, Altegio
+included — keeps the contract it had, with no resolution applied to it.
 
 **And every EasyWeek screen names those two days.** The new-mailing form, the
 campaign page («Календарный период филиала»), the voucher preparation and freeze
-pages, the batch listing and the voucher report all print `2026-10-01..2026-10-31`
+pages, the batch listing, the booking report and the voucher report all print
+`2026-10-01..2026-10-31`
 for a full Karlsruhe October, and `2026-10-05..2026-10-09` for a range. They used
 to take the first ten characters of the stored instant, which for a correctly
 bounded October is `2026-09-30`: the period was right and the label named the
@@ -530,6 +561,24 @@ can be raced, and two operators freezing two previews of one wave for one person
 are settled by the constraint, not by the check. The losing side is a refusal,
 never a second voucher.
 
+**Every representation ever stored is asked about, not only the one a new row
+holds.** The index compares the value it is given, and that closes two new rows
+against each other and a new row against the legacy shape — the canonical value
+IS the legacy shape. It does not close a row already in the ledger that the
+PREVIOUS version wrote from the fixed form: that version stored the run's own
+bounds for any period it did not recognise as a whole month, so a 5–9 October
+batch frozen then holds the branch-local half-open pair, which equals nothing a
+new row stores. The person in it would have been handed a second €15.
+
+So the entitlement check asks about both representations of the chosen days, and
+it is asked twice: once in the composition, for a named refusal an operator can
+read, and once more INSIDE the freeze transaction, after the run and every
+recipient row are locked — because that is the only place a position that
+appeared since the plan can still be seen. Deliberately only those two
+representations: the previous version also collapsed 1–28 October onto the whole
+month, and including that would conflate a short wave with the full one and
+refuse a voucher nobody had been given.
+
 **Where the facts are.** The run meta carries `live_history_check` with the
 cutoff, the start and end of the live phase, and counters that are deliberately
 not fewer: `history_candidates`, `history_checked_candidates`,
@@ -547,6 +596,21 @@ to the checked ones, and "unverified" is "we read and could not conclude", never
 added to the proven exclusions. Those totals and the per-row answers reconcile:
 `history_candidates` equals the number of rows carrying a check, and each of the
 three outcome counters equals the number of rows in that state.
+
+The attempt is counted where it actually happens: immediately before the request
+is handed to the transport, the client's own repeats included. Counted at the
+caller it was counting intentions — a call the quota refused before it reached the
+network looked like a request, and three attempts behind one call looked like one.
+So a row refused before its permit shows zero attempts and no GET, and one retry
+shows two. The number of requests and the number of CHECKED CLIENTS are separate
+figures and are reported separately.
+
+And a figure nobody recorded stays unrecorded. `requests_started` is absent from
+every snapshot published before the counter existed and from every §44.4
+re-check, which reads a history in full without watching the transport — so an
+absent count means "nobody counted", never zero. Defaulting it told an operator
+that no request had been made for a row whose history had just been read, and
+rewrote the history of every older snapshot on the screen.
 
 The key is recorded for every new EasyWeek preview, including one with nobody to
 verify, which then says `history_candidates: 0`. That is why the key's absence
@@ -589,10 +653,22 @@ values, so "we never asked" is never drawn like "we asked and were refused".
 **«Проверить состав» says the same things, in three separate blocks.** The
 composition check in «Ваучеры» shows, per row:
 
+* **Причина** — the reason as it was DECIDED, in the vocabulary it was decided
+  in, plus the system that decided it ("по локальным данным" or "по ответу
+  EasyWeek"). This phase translates every reason into its own vocabulary, twice
+  counting the production phase, so without this an operator read
+  `customer_history_incomplete` for an unprovable identity and could not tell
+  our own records from the provider's answer. Both are carried through
+  unchanged — `origin_reason` and `origin_source` — rather than re-derived,
+  because a translated code cannot be worked back;
 * **Известно локально** — the local chain's own findings, including a future
   booking this workspace already has a record of
   (`easyweek_campaign_future_booking_known_locally`), which may appear after the
-  preview was published;
+  preview was published. A row the local chain decided carries facts of its own
+  now: it says "решено по локальным данным, без запросов к EasyWeek" and names
+  the reason, where before it arrived with no history data at all and the screen
+  reported that as "no historical check data" — sending whoever read it to look
+  at EasyWeek for an answer that was never there;
 * **Подтверждено EasyWeek** (or «EasyWeek ответил не полностью») — the live
   read's sentence, the counters it rests on — visits inside the period, after it,
   before it — the three-valued future booking and the moment of that read;
@@ -659,13 +735,32 @@ to that timeout as it happens, while the phase's own overall budget is unchanged
 that is the bound §47.1 asks for and it stays where it was. Every actual GET
 spends exactly one permit, pages and the client's own retries included.
 
-**`Retry-After` is honoured, not shortened.** A server-provided delay used to be
-clamped to the client's ten-second ceiling and then slept on, so `Retry-After: 60`
-was answered by a repeat request at the tenth second — against a key that had
-just been throttled. The ceiling is now a limit on **waiting**, not on the value:
-a longer delay abandons the attempt and the row is withheld as
+**`Retry-After` is honoured, not shortened, in either form.** A server-provided
+delay used to be clamped to the client's ten-second ceiling and then slept on, so
+`Retry-After: 60` was answered by a repeat request at the tenth second — against
+a key that had just been throttled. The ceiling is now a limit on **waiting**,
+not on the value: a longer delay abandons the attempt and the row is withheld as
 `easyweek_campaign_api_throttled`, which says the workspace is rate-limiting
-rather than that a request failed. Shorter delays are waited out in full.
+rather than that a request failed. Shorter delays are waited out in full. Both
+forms RFC 9110 allows are understood — delta-seconds and an HTTP-date — because a
+server picks the form, and a client that understood only one read the other as
+"no instruction at all" and went straight back to its own backoff.
+
+**And the pause belongs to the KEY.** A 429 is answered to the key, not to the
+request that happened to receive it, so every `Retry-After` this client is told
+holds back every other read on that quota — the next row of this preview, and a
+preview for another branch running at the same moment. Holding back only the
+refused row sent the next one straight into the limiter it had just tripped. When
+the pause reaches past what a row may wait, the row is withheld as
+`easyweek_campaign_api_throttled` with nothing sent.
+
+**The booking-creation path has its own bounded wait.** The two write paths —
+`POST /bookings` and the cart mutation — must do neither of the tempting things
+with `Retry-After: 86400`: not sleep on it, which parks an operator's request for
+a day, and not repeat the POST before it elapses, which is the request the limiter
+just refused and the one mutation where a needless repeat can double a booking. A
+delay past the ceiling ends the attempt as a rate-limited retryable failure, with
+nothing created.
 
 The retry hook a caller installs to pay for its repeats lives in a context
 variable, per task, not on the client. One client is shared — one per preview,
@@ -693,9 +788,18 @@ re-queued is left exactly as it is. After a confirmed rollback there is no
 hanging run and no partial audience — the publication is one transaction, so
 either every row and counter is there or none is.
 
-Cancellation takes the same path, and now from **every** stage after the
-`running` row exists: segmentation, the wait for a read permit and a live GET
-included. It used to be caught only around the final transaction, and a
+Cancellation takes the same path, and now from **every** stage from the moment
+the `running` row has an id: the commit that creates it and the closing of the
+session that created it included, then segmentation, the wait for a read permit
+and a live GET.
+
+That first window is a real one. The id is recorded after the flush and before
+the commit, and the guard starts there, because a cancellation delivered inside
+the commit or while the creating session closed used to leave a committed
+`running` run with nobody holding its id — the one state nothing downstream can
+settle. What actually happened is read rather than guessed: if the commit landed,
+the run is settled to a terminal status; if it rolled back, there is nothing to
+find and nothing to do. It used to be caught only around the final transaction, and a
 cancellation is a `BaseException` that walks straight through `except Exception`
 — so a task cancelled while a request was in flight left the run `running` for
 ever, with no snapshot, no failure and nothing for an operator to retry. Such a

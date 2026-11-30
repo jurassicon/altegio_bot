@@ -58,14 +58,14 @@ import hashlib
 import json
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, Sequence
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_campaign_period import (
     campaign_period_label,
-    canonical_campaign_period,
+    entitlement_period_variants,
 )
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader
 from altegio_bot.campaigns.easyweek_manual_recipient import prove_customer
@@ -606,12 +606,11 @@ async def _historically_consumed(
     return False
 
 
-async def _entitlement_already_taken(
+async def entitlement_already_taken(
     session: AsyncSession,
     *,
     customer_uuids: list[str],
-    period_start: datetime,
-    period_end: datetime,
+    periods: Sequence[tuple[datetime, datetime]],
     exclude_batch_id: int | None,
 ) -> bool:
     """Does SOME OTHER production batch already hold this person's entitlement?
@@ -629,8 +628,19 @@ async def _entitlement_already_taken(
     Scoped to the campaign PERIOD, unlike the historical check above: inside
     this phase, a new wave is a new entitlement, which is the whole point of a
     monthly campaign.
+
+    ``periods`` is every pair of stored bounds that means those days — see
+    :func:`entitlement_period_variants`. Asking only about the value a new row
+    will hold missed a batch frozen under the previous code from the fixed form,
+    whose rows carry the branch-local bounds for a range that code did not
+    recognise as a month, and the person in it would have been handed a second
+    voucher for the same days.
+
+    Shared rather than private: the freeze transaction asks this again, under its
+    own locks, so the answer cannot be raced past by anything the index alone
+    does not compare.
     """
-    if not customer_uuids:
+    if not customer_uuids or not periods:
         return False
     statement = (
         select(EasyWeekVoucherProductionBatchItem.id)
@@ -638,8 +648,17 @@ async def _entitlement_already_taken(
         .where(EasyWeekVoucherProductionBatchItem.company_id == KARLSRUHE_COMPANY_ID)
         .where(EasyWeekVoucherProductionBatchItem.campaign_code == NEW_CLIENT_CAMPAIGN_CODE)
         .where(EasyWeekVoucherProductionBatchItem.easyweek_customer_uuid.in_(customer_uuids))
-        .where(EasyWeekVoucherProductionBatchItem.campaign_period_start == period_start)
-        .where(EasyWeekVoucherProductionBatchItem.campaign_period_end == period_end)
+        .where(
+            or_(
+                *(
+                    and_(
+                        EasyWeekVoucherProductionBatchItem.campaign_period_start == start,
+                        EasyWeekVoucherProductionBatchItem.campaign_period_end == end,
+                    )
+                    for start, end in periods
+                )
+            )
+        )
         .limit(1)
     )
     if exclude_batch_id is not None:
@@ -884,17 +903,14 @@ async def prove_production_composition(
         # that this phase never writes to, so this stays true before and after
         # the freeze.
         reasons.append(PREVIEW_ALREADY_CONSUMED)
-    entitlement_start, entitlement_end = canonical_campaign_period(run.period_start, run.period_end)
-    if await _entitlement_already_taken(
+    if await entitlement_already_taken(
         session,
         customer_uuids=customer_uuids,
-        # The campaign MONTH's identity, which is what the item rows store and
-        # what the unique constraint compares. Asking with the run's own bounds
-        # would miss a batch frozen from another representation of the same
-        # month — and then the named refusal would be replaced by a constraint
-        # violation, or by a second voucher.
-        period_start=entitlement_start,
-        period_end=entitlement_end,
+        # EVERY representation of these days that the ledger has ever held — the
+        # identity a new row will store, and the bounds a row frozen under the
+        # previous code holds. Asking about only one of them left the other as a
+        # second voucher rather than a named refusal.
+        periods=entitlement_period_variants(run.period_start, run.period_end),
         exclude_batch_id=exclude_batch_id,
     ):
         reasons.append(ENTITLEMENT_ALREADY_EXISTS)
