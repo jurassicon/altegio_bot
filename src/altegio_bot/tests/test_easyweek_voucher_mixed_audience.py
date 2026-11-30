@@ -483,6 +483,52 @@ async def test_earned_second_read_customer_drift_after_approval_causes_zero_muta
 
 
 @pytest.mark.parametrize(
+    "booking_fields",
+    [{}, {"data": None}, {"data": {"custom_field": "example"}}],
+    ids=["ordinary-booking", "booking-with-null-data", "booking-with-custom-data"],
+)
+async def test_final_earned_read_uses_the_booking_returned_by_the_http_client(
+    session_maker, production_configuration, monkeypatch, booking_fields
+):
+    monkeypatch.setattr(settings, "easyweek_allowed_service_categories", '["Wimpernverlängerung"]')
+    run_id, row_id = await earned.seed_recipient(session_maker, phone=PHONES[0])
+    async with session_maker() as session, session.begin():
+        row = await session.get(CampaignRecipient, row_id)
+        client = await session.get(Client, row.client_id)
+        client.easyweek_customer_uuid = uuid.UUID(CUSTOMER_UUIDS[0])
+
+    booking = earned.booking_payload(customer={"uuid": CUSTOMER_UUIDS[0]}, **booking_fields)
+    card = customer_payload(0)
+    paths = []
+    booking_path = f"/bookings/{earned.BOOKING_UUID}"
+    card_path = f"/customers/{CUSTOMER_UUIDS[0]}"
+    responses = {
+        booking_path: {"data": booking},
+        card_path: {"data": card},
+        "/bookings": earned.history_page([booking]),
+        "/customers": customers_page([card]),
+    }
+
+    def respond(request):
+        assert request.method == "GET"
+        path = request.url.path.removeprefix("/api/public/v2")
+        paths.append(path)
+        return httpx.Response(200, json=responses[path])
+
+    async with (
+        EasyWeekClient(api_key="fixture", workspace_slug="fixture", transport=httpx.MockTransport(respond)) as reader,
+        session_maker() as session,
+    ):
+        composition = await prove_production_composition(
+            session, preview_run_id=run_id, client_reader=reader, now=utcnow()
+        )
+    (line,) = await dispatch._composition_lines(session_maker, preview_run_id=run_id, composition=composition)
+    assert line.history_check["completed_visits_total"] == 1
+    assert composition.proven, line.origin_reason
+    assert paths == [booking_path, card_path, "/bookings", booking_path, "/customers", card_path]
+
+
+@pytest.mark.parametrize(
     ("changed_fields", "reason"),
     [
         ({"customer": {"uuid": CUSTOMER_UUIDS[2]}}, "easyweek_campaign_source_booking_owner_changed"),

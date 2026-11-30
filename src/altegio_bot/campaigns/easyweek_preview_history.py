@@ -657,25 +657,33 @@ async def verify_preview_candidates(
     for candidate in ordered:
         result = facts.get(candidate.client_id)
         progress = progress_by_client[candidate.client_id]
+        blocked_by_cooldown = progress.cooldown_while_queued or (
+            result is None and not progress.count and permits.pause_outlasts(quota_deadline)
+        )
         if result is None:
             # No verdict of its own: either the phase never reached this row, or
             # its task was cancelled part-way when the budget ran out. The
             # request count tells the two apart, and that is the difference
             # between "nobody asked" and "we asked and never found out".
             started = progress.count
-            if progress.cooldown_while_queued or (not started and permits.pause_outlasts(quota_deadline)):
-                reason = API_THROTTLED
-            elif started:
+            if started:
                 reason = HISTORY_CHECK_TIMED_OUT
             else:
                 reason = HISTORY_CHECK_DEADLINE if timed_out else HISTORY_CHECK_NOT_ATTEMPTED
             result = _not_attempted(reason, checked_at=checked_at, requests_started=started)
-        if progress.retry_status is not None and (
-            result.reason in (API_QUOTA_EXHAUSTED, HISTORY_CHECK_TIMED_OUT)
-            or (result.reason == API_THROTTLED and not progress.own_retry_after_blocks)
-        ):
-            # This row received a response, then a local limit stopped the
-            # repeat. A real second GET would have cleared the first status.
+        if blocked_by_cooldown:
+            # The quota refused the next GET even if the row or phase timer
+            # delivered the cancellation. Only this row can supply its status.
+            status = progress.retry_status
+            result = replace(
+                result,
+                reason=API_THROTTLED,
+                fact_source=FACT_SOURCE_EASYWEEK if progress.own_retry_after_blocks else FACT_SOURCE_LOCAL,
+                response_received=status is not None,
+                http_status=status,
+            )
+        elif progress.retry_status is not None and result.reason in (API_QUOTA_EXHAUSTED, HISTORY_CHECK_TIMED_OUT):
+            # A local limit stopped the repeat after this row's response.
             result = replace(
                 result, response_received=True, http_status=progress.retry_status, fact_source=FACT_SOURCE_LOCAL
             )
@@ -983,7 +991,7 @@ def history_check_view(meta: object) -> dict[str, object] | None:
         if response_received is True:
             detail = f" (HTTP {http_status})" if http_status is not None else ""
             parts.append(f"Решающая проверка получила ответ EasyWeek{detail}.")
-        elif response_received is False and fact_source != FACT_SOURCE_LOCAL:
+        elif response_received is False and (fact_source != FACT_SOURCE_LOCAL or reason == API_THROTTLED):
             parts.append("Для решающей проверки ответа EasyWeek нет.")
 
     return {

@@ -1194,6 +1194,8 @@ async def test_new_shared_retry_after_during_a_preview_wait(monkeypatch, waiting
     assert facts.reason == expected_reason
     assert not facts.ready
     assert facts.requests_started == len(requests) == expected_calls
+    if expected_reason == API_THROTTLED:
+        assert facts.fact_source == "local"
     if waiting_for in {"retry", "retry_permit"}:
         assert facts.response_received and facts.http_status == 429
     if waiting_for == "backoff":
@@ -1275,52 +1277,92 @@ async def test_retry_evidence_when_a_local_limit_stops_the_read(loop_clock, monk
         assert evidence["fact_source"] == (None if stop == "second_get" else "local")
 
 
-@pytest.mark.parametrize("stage", ["pacing", "retry", "in_flight"])
-async def test_cooldown_and_phase_deadline_on_same_turn(loop_clock, monkeypatch, stage):
-    """Another read learns of a pause just before this preview reaches its deadline."""
+@pytest.mark.parametrize("deadline", ["candidate", "phase"])
+@pytest.mark.parametrize("stage", ["pacing", "retry", "transport_backoff", "in_flight"])
+async def test_shared_cooldown_and_deadline_on_same_turn(loop_clock, monkeypatch, stage, deadline):
+    from altegio_bot.models.models import CampaignRecipient
+    from altegio_bot.ops.campaigns_api import _recipient_dict
+    from altegio_bot.ops.router import _history_check_cell
+
     monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 1)
+    if deadline == "candidate":
+        monkeypatch.setattr(preview_history, "PER_CANDIDATE_TIMEOUT_SECONDS", 2)
     quota = ReadQuota(clock=loop_clock.time)
+    other_booking = uuid.UUID(int=7, version=4)
+    waiting = asyncio.Event()
     requests = []
 
-    async def reach_deadline(seconds=0):
-        # Both the queued-wait wakeup and the global deadline are due when the
-        # loop next runs. No wall-clock sleeps or guessed scheduling margins.
-        quota.defer_for(60)
-        loop_clock.now += 6
+    defer = quota.defer_for
+
+    def advance_after_cooldown(seconds):
+        # Both callbacks become due before the waiting row can resume. The
+        # candidate case expires only its own timer, inside the phase budget.
+        until = defer(seconds)
+        loop_clock.now += 3 if deadline == "candidate" else 6
+        return until
+
+    monkeypatch.setattr(quota, "defer_for", advance_after_cooldown)
+
+    async def park(seconds=0):
+        waiting.set()
         await asyncio.Event().wait()
 
     async def pace(seconds):
         if stage == "pacing":
-            await reach_deadline()
+            await park()
 
     async def handler(request):
+        if request.url.path.endswith(str(other_booking)):
+            await waiting.wait()
+            return httpx.Response(429, headers={"Retry-After": "60"})
         requests.append(request.url.path)
         if request.url.path.endswith(str(BOOKING_UUID)):
             return httpx.Response(200, json={"data": _booking_body()})
         assert request.url.path.endswith(str(CUSTOMER_UUID))
         if stage == "retry":
             return httpx.Response(503)
+        if stage == "transport_backoff":
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
         assert stage == "in_flight"
-        await reach_deadline()
+        await park()
 
     async with EasyWeekClient(
         api_key="synthetic-key",
         workspace_slug="synthetic-workspace",
         base_url=CANONICAL_API_BASE_URL,
         transport=httpx.MockTransport(handler),
-        sleep=reach_deadline,
+        sleep=park,
     ) as client:
-        outcome = await _verify(quota=quota, api=client, budget=5, pause=pace)
+        outcome, sibling = await asyncio.gather(
+            _verify(quota=quota, api=client, budget=5, pause=pace),
+            _verify_many(quota=quota, api=client, budget=120, bookings=[(2, other_booking)]),
+        )
 
+    own = sibling.facts[2]
+    assert own.reason == API_THROTTLED and own.requests_started == 1
+    assert own.fact_source == "easyweek" and own.response_received and own.http_status == 429
     reason = preview_history.HISTORY_CHECK_TIMED_OUT if stage == "in_flight" else API_THROTTLED
     facts = outcome.facts[1]
     assert not facts.ready and outcome.reason_counts == {reason: 1}
-    assert facts.reason == reason
-    assert facts.requests_started == len(requests) == (1 if stage == "pacing" else 2)
-    assert facts.response_received is (stage == "retry")
-    assert facts.http_status == (503 if stage == "retry" else None)
-    if stage == "retry":
-        assert facts.fact_source == "local"
+    assert len(requests) == (1 if stage == "pacing" else 2)
+    stored = facts.as_safe_dict()
+    row = CampaignRecipient(
+        status="skipped", excluded_reason=reason, meta={preview_history.PREVIEW_HISTORY_META_KEY: stored}
+    )
+    view = _recipient_dict(row)["history_check"]
+    for evidence in (stored, view):
+        assert evidence["reason"] == reason
+        assert evidence["requests_started"] == len(requests)
+        assert evidence["fact_source"] == (None if stage == "in_flight" else "local")
+        assert evidence["response_received"] is (stage == "retry")
+        assert evidence["http_status"] == (503 if stage == "retry" else None)
+    html = _history_check_cell(row)
+    assert reason in html and view["summary"] in html
+    assert f"Запросов к EasyWeek по этой строке — {len(requests)}." in html
+    if stage != "in_flight":
+        assert "Решено по локальным данным" in html
+    assert ("HTTP 503" if stage == "retry" else "ответа EasyWeek нет") in html
+    assert "HTTP 429" not in html
 
 
 @pytest.mark.parametrize("shared_first", [True, False])

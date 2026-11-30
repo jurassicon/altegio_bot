@@ -188,7 +188,7 @@ class ReadQuota:
             for waiter, (deadline, progress) in self._waiting.items():
                 if until >= deadline and not waiter.expired():
                     if progress is not None:
-                        # The phase may cancel the task before its wakeup runs.
+                        # A deadline may cancel the task before its wakeup runs.
                         progress.cooldown_while_queued = True
                     waiter.reschedule(0)
         return until
@@ -209,6 +209,8 @@ class ReadQuota:
             yield
             return
         if self.pause_outlasts(deadline):
+            if progress is not None:
+                progress.cooldown_while_queued = True
             raise WorkspacePaused
         wakeup = asyncio.timeout(None)
         try:

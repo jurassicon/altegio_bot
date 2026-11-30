@@ -409,6 +409,11 @@ If the snapshot, local client and bound card agree on a number too short for
 the lookup, Ops shows `customer_phone_unusable` with local origin. The search
 stops before its GET. Earlier reads and confirmed visit counts remain visible.
 
+The final booking GET checks the booking and owner UUIDs on the object returned
+by `EasyWeekClient.get_booking()`. The client unwraps the response once. A valid
+booking can carry an extra `data: null` field alongside its UUID. An outer
+response of `{"data": null}` contains no booking and fails the check.
+
 On the final booking GET, a different booking UUID produces
 `easyweek_campaign_booking_uuid_mismatch`. For the requested booking, a
 missing customer UUID produces `easyweek_campaign_source_customer_uuid_unproven`
@@ -575,9 +580,17 @@ After retries are exhausted, the voucher screen and recipients JSON show a
 temporary provider error for a received HTTP error. A transport timeout shows
 that the deciding read received no response.
 
-When a row's own `Retry-After` rules out a repeat, the refusal comes from
-EasyWeek. When another request imposed the blocking pause, the local quota
-enforces it. The row keeps its own HTTP status in either order of arrival.
+When a row's own `Retry-After` rules out a repeat, it records
+`fact_source=easyweek` and its own HTTP status. When another request imposes
+a pause that rules out the row's next GET, the row records `fact_source=local`.
+The following examples start with a successful booking GET and show the
+recipients JSON for the row waiting to read the customer card.
+
+| When the shared cooldown blocks the next GET | `requests_started` | `response_received` | `http_status` |
+| --- | --- | --- | --- |
+| Before the first card GET | 1 | false | null |
+| After the card GET timed out, before its retry | 2 | false | null |
+| After the card GET returned HTTP 503, before its retry | 2 | true | 503 |
 
 Older snapshots may contain `requests_started: null` and a default
 `fact_source: "easyweek"` even when the reader could not open. The display
@@ -733,9 +746,11 @@ waiting and the known cooldown reaches or exceeds a second preview's deadline,
 a row waiting for a concurrency slot, quota permit or retry delay records
 `easyweek_campaign_api_throttled`. Each row retains its own number of GETs
 already started. The waiting row starts no further GET. A row that received the
-429 counts that GET. A waiting row retains the throttling reason even when the
-phase deadline cancels it before it processes the cooldown notification. A
-read already on the wire that expires at its own deadline keeps its timeout reason.
+429 counts that GET. A waiting row retains the throttling reason if either
+its own read timer or the overall preview deadline expires before it processes
+the cooldown notification. If either deadline expires while the row is awaiting
+an HTTP response to a GET on the wire, the row records
+`easyweek_campaign_history_check_timed_out`.
 
 **Migration stops on a long booking-creation cooldown.** For both single-booking
 and cart creation, a 429 with a delay greater than ten seconds (given in seconds

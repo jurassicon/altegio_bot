@@ -507,7 +507,7 @@ async def prove_recipient(
             )
 
     proof = earlier.with_additional_attempts(final_attempts())
-    binding = read_booking_binding(payload.get("data", payload) if isinstance(payload, dict) else payload)
+    binding = read_booking_binding(payload)
     if binding.booking_uuid != booking_uuid:
         checks["source_booking_current"] = False
         checks["customer_uuid_proven"] = False
