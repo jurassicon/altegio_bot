@@ -279,13 +279,10 @@ class DiagnosticReader:
         raised, so the shared proof keeps producing the outcome and this only
         supplies the detail an operator can quote.
         """
-        body: object = payload
-        if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-            body = payload["data"]
-        if not isinstance(body, dict):
+        if not isinstance(payload, dict):
             self._refuse(LOOKUP_CARD_MALFORMED)
             return
-        identity = canonical_uuid(body.get("uuid") or body.get("id"))
+        identity = canonical_uuid(payload.get("uuid") or payload.get("id"))
         if identity is None:
             self._refuse(LOOKUP_CARD_MALFORMED)
             return
@@ -299,8 +296,8 @@ class DiagnosticReader:
         # treating silence as a clearing would refuse a perfectly good answer.
         # Normalisation is the project's own, so "+49 151 0000 0001" and
         # "+4915100000001" are the same number and not a contradiction.
-        if self._phone is not None and "phone" in body:
-            if normalized_international_phone(body.get("phone")) != self._phone:
+        if self._phone is not None and "phone" in payload:
+            if normalized_international_phone(payload.get("phone")) != self._phone:
                 self.card_contact_changed = True
 
     # -- the strict part ---------------------------------------------------

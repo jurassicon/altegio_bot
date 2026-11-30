@@ -103,7 +103,7 @@ MANUAL_REMOVED: Final = "manual_removed"
 
 
 class CustomerReader(Protocol):
-    """The read-only slice of the EasyWeek client this module needs."""
+    """List calls return a page. A direct GET returns the customer card itself."""
 
     async def list_customers(self, *, params: dict[str, Any]) -> dict[str, Any]: ...
 
@@ -280,12 +280,7 @@ async def prove_customer_identity(
 
     try:
         payload = await reader.get_customer(lookup.uuid)
-        if not isinstance(payload, dict):
-            return CustomerProofOutcome(None, CUSTOMER_UNPROVEN)
-        if "data" in payload and not isinstance(payload["data"], dict):
-            return CustomerProofOutcome(None, CUSTOMER_UNPROVEN)
-        body = payload["data"] if "data" in payload else payload
-        card = read_customer_card(body, expected_phone=lookup.phone)
+        card = read_customer_card(payload, expected_phone=lookup.phone)
     except Exception as exc:  # noqa: BLE001 - every read failure is the same refusal
         return CustomerProofOutcome(None, CUSTOMER_UNPROVEN, retryable=bool(getattr(exc, "retryable", False)))
 

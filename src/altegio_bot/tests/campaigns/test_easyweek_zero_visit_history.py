@@ -4929,6 +4929,116 @@ async def test_a_repeat_card_for_another_customer_is_still_a_conflict(
     assert report.completed_visit_count is None
 
 
+_MATCHING_CARD = _customer_row(phone=Person(1).phone)
+_METADATA = {"data": {"custom_field": "example"}}
+_NEW_PHONE = Person(2).phone
+
+
+@pytest.mark.parametrize(
+    ("stored_uuid", "cards", "reason", "detail"),
+    [
+        pytest.param(None, [_MATCHING_CARD, _MATCHING_CARD], None, None, id="plain"),
+        pytest.param(None, [_MATCHING_CARD | {"data": None}, _MATCHING_CARD], None, None, id="first-null"),
+        pytest.param(None, [_MATCHING_CARD | _METADATA, _MATCHING_CARD], None, None, id="first-metadata"),
+        pytest.param(None, [_MATCHING_CARD, _MATCHING_CARD | {"data": None}], None, None, id="second-null"),
+        pytest.param(None, [_MATCHING_CARD, _MATCHING_CARD | _METADATA], None, None, id="second-metadata"),
+        pytest.param(
+            None,
+            [_MATCHING_CARD | {"uuid": str(OTHER_CUSTOMER_UUID), "data": _MATCHING_CARD}],
+            IDENTITY_UUID_CONFLICT,
+            LOOKUP_CARD_UUID_MISMATCH,
+            id="first-uuid-mismatch",
+        ),
+        pytest.param(
+            None,
+            [_MATCHING_CARD | {"phone": _NEW_PHONE, "data": _MATCHING_CARD}],
+            CUSTOMER_IDENTITY_UNPROVEN,
+            None,
+            id="first-phone-mismatch",
+        ),
+        pytest.param(
+            None,
+            [_MATCHING_CARD, _MATCHING_CARD | {"uuid": str(OTHER_CUSTOMER_UUID), "data": _MATCHING_CARD}],
+            IDENTITY_UUID_CONFLICT,
+            CUSTOMER_UUID_MISMATCH,
+            id="second-uuid-mismatch",
+        ),
+        pytest.param(
+            None,
+            [_MATCHING_CARD, _MATCHING_CARD | {"phone": _NEW_PHONE} | _METADATA],
+            CONTACT_PROOF_STALE,
+            LOOKUP_CARD_CONTACT_CHANGED,
+            id="second-phone-changed",
+        ),
+        pytest.param(
+            None,
+            [_MATCHING_CARD, _MATCHING_CARD | {"phone": None, "data": _MATCHING_CARD}],
+            CONTACT_PROOF_STALE,
+            LOOKUP_CARD_CONTACT_CHANGED,
+            id="second-phone-cleared",
+        ),
+        pytest.param(
+            None,
+            [_MATCHING_CARD, {"uuid": str(CUSTOMER_UUID), "data": _customer_row(phone=_NEW_PHONE)}],
+            None,
+            None,
+            id="second-phone-absent",
+        ),
+        pytest.param(
+            CUSTOMER_UUID,
+            [_MATCHING_CARD | {"phone": _NEW_PHONE} | _METADATA],
+            None,
+            None,
+            id="stored-uuid-phone-changed",
+        ),
+    ],
+)
+async def test_zero_counter_history_reads_the_customer_card_returned_by_the_http_client(
+    session_maker, monkeypatch, stored_uuid, cards, reason, detail
+) -> None:
+    run_id, recipient_id, person = await _preview_with_zero_row(session_maker, monkeypatch, customer_uuid=stored_uuid)
+    before = await _row(session_maker, recipient_id)
+    card_path = f"/customers/{CUSTOMER_UUID}"
+    booking_path = f"/bookings/{person.booking_uuid}"
+    calls = []
+    card_responses = iter(cards)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        path = request.url.path.removeprefix("/api/public/v2")
+        calls.append(path)
+        if path == card_path:
+            return httpx.Response(200, json={"data": next(card_responses, _MATCHING_CARD)})
+        if path == "/customers":
+            assert request.url.params["phone"] == person.phone
+            return httpx.Response(200, json=_customers_page([_customer_row(phone=person.phone)]))
+        if path == booking_path:
+            return httpx.Response(200, json={"data": _booking_response(booking_uuid=person.booking_uuid)})
+        assert path == "/bookings" and request.url.params["customer_uuid"] == str(CUSTOMER_UUID)
+        return httpx.Response(200, json=_history_page([_history_row(booking_uuid=person.booking_uuid)]))
+
+    async with EasyWeekClient(
+        api_key="synthetic-key", workspace_slug="synthetic", transport=httpx.MockTransport(respond)
+    ) as reader:
+        report = await _check(session_maker, run_id=run_id, recipient_id=recipient_id, reader=reader)
+
+    verified = reason is None
+    body = report.as_safe_dict()
+    assert (body["ok"], body["reason"], body["detail_reason"]) == (verified, reason, detail)
+    assert body["identity_source"] == (IDENTITY_VIA_STORED_UUID if stored_uuid else IDENTITY_VIA_CAPTURED_CONTACT)
+    assert calls.count(card_path) == len(cards)
+    assert calls.count("/bookings") == body["pages_read"] == (1 if verified else 0)
+    assert body["completed_visit_count"] == (1 if verified else None)
+    assert body["active_future_booking"] is (False if verified else None)
+    after = await _row(session_maker, recipient_id)
+    assert (after.status, after.excluded_reason, after.recipient_basis, after.meta) == (
+        before.status,
+        before.excluded_reason,
+        before.recipient_basis,
+        before.meta,
+    )
+
+
 # ===========================================================================
 # 31. The owner check before a retry is OUR phase — round 6
 # ===========================================================================

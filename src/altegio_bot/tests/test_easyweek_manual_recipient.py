@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
@@ -37,7 +37,7 @@ from altegio_bot.campaigns.easyweek_manual_recipient import (
     ACTION_UNCHANGED,
     add_manual_recipient,
 )
-from altegio_bot.easyweek_client import EasyWeekAuthError, EasyWeekError, EasyWeekRetryableError
+from altegio_bot.easyweek_client import EasyWeekAuthError, EasyWeekClient, EasyWeekError, EasyWeekRetryableError
 from altegio_bot.main import app
 from altegio_bot.models.models import (
     PROVIDER_ALTEGIO,
@@ -160,7 +160,7 @@ async def _rows(session_maker, run_id: int) -> list[CampaignRecipient]:
         )
 
 
-async def _add(session_maker, run_id: int, reader: _Reader | None = None, **kwargs: Any):
+async def _add(session_maker, run_id: int, reader: manual_module.CustomerReader | None = None, **kwargs: Any):
     return await add_manual_recipient(
         session_maker,
         run_id=run_id,
@@ -301,9 +301,6 @@ async def test_two_customers_on_one_number_are_refused_without_picking(session_m
         pytest.param(_row(uuid=OTHER_UUID), None, manual_module.CUSTOMER_UNPROVEN, id="uuid_mismatch"),
         pytest.param(_row(phone="+4915100009999"), None, manual_module.CUSTOMER_UNPROVEN, id="phone_mismatch"),
         pytest.param({"nonsense": True}, None, manual_module.CUSTOMER_UNPROVEN, id="malformed"),
-        pytest.param(_row(data=None), None, manual_module.CUSTOMER_UNPROVEN, id="null_data_envelope"),
-        pytest.param(_row(data=[]), None, manual_module.CUSTOMER_UNPROVEN, id="list_data_envelope"),
-        pytest.param(_row(data="invalid"), None, manual_module.CUSTOMER_UNPROVEN, id="text_data_envelope"),
         pytest.param([_row()], None, manual_module.CUSTOMER_UNPROVEN, id="list_top_level"),
         pytest.param(_row(first_name="   "), None, manual_module.CUSTOMER_NAME_MISSING, id="blank_name"),
         pytest.param(None, EasyWeekError("boom"), manual_module.CUSTOMER_UNPROVEN, id="transport"),
@@ -344,10 +341,34 @@ async def test_a_lookup_that_never_read_the_workspace_writes_nothing(session_mak
 
 
 @pytest.mark.asyncio
-async def test_a_valid_customer_data_envelope_is_accepted(session_maker, configuration) -> None:
+@pytest.mark.parametrize(
+    ("body", "accepted"),
+    [
+        pytest.param({"data": _row()}, True, id="card"),
+        pytest.param({"data": _row(data=None)}, True, id="card-with-null-field"),
+        pytest.param({"data": _row(data={"custom_field": "example"})}, True, id="card-with-metadata"),
+        pytest.param(_row(data=None), False, id="null_data_envelope"),
+        pytest.param(_row(data=[]), False, id="list_data_envelope"),
+        pytest.param(_row(data="invalid"), False, id="text_data_envelope"),
+    ],
+)
+async def test_manual_add_reads_the_card_from_the_http_envelope(session_maker, configuration, body, accepted) -> None:
     run_id = await _preview(session_maker)
-    outcome = await _add(session_maker, run_id, _Reader(card={"data": _row()}))
-    assert outcome.ok is True
+
+    def respond(request: Request) -> Response:
+        assert request.method == "GET"
+        if request.url.path.endswith("/customers"):
+            assert request.url.params["phone"] == PHONE
+            return Response(200, json=_page([_row()]))
+        assert request.url.path.endswith(f"/customers/{CUSTOMER_UUID}")
+        return Response(200, json=body)
+
+    async with EasyWeekClient(api_key="fixture", workspace_slug="fixture", transport=MockTransport(respond)) as reader:
+        outcome = await _add(session_maker, run_id, reader)
+    assert outcome.ok is accepted
+    if not accepted:
+        assert outcome.reason == manual_module.CUSTOMER_UNPROVEN
+        assert await _rows(session_maker, run_id) == []
 
 
 @pytest.mark.asyncio

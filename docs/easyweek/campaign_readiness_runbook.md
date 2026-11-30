@@ -263,12 +263,17 @@ its two failures are kept apart: a 200 whose body is not a readable card — `{}
 included — is a format problem, while a readable card for a different customer
 is an identity conflict. That holds for both of the direct card reads: the one
 the lookup makes and the one the history reader repeats before the first page.
+Both reads use the UUID and phone on the customer card returned by
+`EasyWeekClient.get_customer()`. A `data` field inside that card may be
+null or hold metadata. It supplies neither identity nor contact evidence.
 
 That repeat read can also answer with the same customer and a **different
 number**, and where the identity was proven from the contact a delivery
 captured, the number is the proof: the refusal is «контакт клиента в EasyWeek
 изменился, прежнее совпадение больше не доказывает личность», no history is
-read, and no count is shown. Only an explicit contradiction counts — the `phone`
+read, and no count is shown. The JSON reason is `zero_visit_check_contact_proof_stale`
+with detail `zero_visit_lookup_card_contact_changed` and `pages_read: 0`.
+Only an explicit contradiction counts — the `phone`
 key present and normalising to something else, a cleared `phone: null`
 included — and the comparison uses the project's own normalizer, so a different
 spelling of the same number is not a contradiction. A body that does not mention
