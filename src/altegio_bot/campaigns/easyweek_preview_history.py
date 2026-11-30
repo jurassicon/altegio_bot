@@ -54,7 +54,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import Counter
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import AsyncIterator, Awaitable, Callable, Final, Sequence
@@ -72,14 +72,23 @@ from altegio_bot.campaigns.easyweek_customer_history import (
     API_CONFIGURATION_UNAVAILABLE,
     API_QUOTA_EXHAUSTED,
     API_THROTTLED,
+    BOOKING_CANCELED,
+    BOOKING_LOCATION_MISMATCH,
+    BOOKING_NOT_FOUND,
+    BOOKING_SERVICE_COUNT_UNPROVEN,
+    BOOKING_UUID_MISMATCH,
     CANDIDATE_CONTACT_NOT_CONFIRMED,
     CANDIDATE_IDENTITY_AMBIGUOUS,
     CANDIDATE_IDENTITY_LISTING_INCOMPLETE,
+    CUSTOMER_NOT_FOUND,
+    CUSTOMER_UUID_MISMATCH,
     FACT_SOURCE_EASYWEEK,
     FACT_SOURCE_LOCAL,
     FACT_SOURCE_UNCHECKED,
     HISTORY_SOURCE_BOOKING_STATE_MISMATCH,
+    SOURCE_BOOKING_NOT_COMPLETED,
     SOURCE_BOOKING_OWNER_CHANGED,
+    SOURCE_CUSTOMER_UUID_UNPROVEN,
     ContactVerdict,
     CustomerHistoryReader,
     FirstVisitHistoryFacts,
@@ -87,7 +96,10 @@ from altegio_bot.campaigns.easyweek_customer_history import (
     LiveProofDisposition,
     classify_read_failure,
     prove_first_visit_composition,
+    read_error_fact_source,
+    read_error_http_status,
 )
+from altegio_bot.campaigns.easyweek_eligibility import REGISTRY_UNAVAILABLE
 from altegio_bot.campaigns.easyweek_read_quota import (
     QuotaExhausted,
     QuotaLimitedReader,
@@ -95,7 +107,7 @@ from altegio_bot.campaigns.easyweek_read_quota import (
     WorkspacePaused,
     workspace_read_quota,
 )
-from altegio_bot.db import SessionLocal
+from altegio_bot.db import LocalDatabaseUnavailable, SessionLocal, local_database_read
 from altegio_bot.easyweek_client import (
     EasyWeekClient,
     EasyWeekConfigError,
@@ -127,6 +139,8 @@ HISTORY_CHECK_DEADLINE: Final = "easyweek_campaign_history_check_deadline"
 # the answer is genuinely unknown rather than unasked, and an operator retrying
 # it is retrying something that was under way.
 HISTORY_CHECK_TIMED_OUT: Final = "easyweek_campaign_history_check_timed_out"
+
+LOCAL_DATABASE_UNAVAILABLE: Final = "easyweek_campaign_local_database_unavailable"
 
 # One preview's concurrency. Two, like the manual batch reader: enough to hide
 # per-request latency, small enough that one preview cannot be the reason a
@@ -312,13 +326,14 @@ async def default_contact_resolver(
     local transaction left open across that is a connection and a snapshot held
     for a minute for no reason. Nothing here writes, binds or locks either way.
     """
-    async with SessionLocal() as session:
-        local = await contact_route_local_refusal(
-            session,
-            numeric_customer_id=candidate.numeric_customer_id,
-            observed_customer_uuid=observed,
-            captured_contact=candidate.captured_contact,
-        )
+    with local_database_read():
+        async with SessionLocal() as session:
+            local = await contact_route_local_refusal(
+                session,
+                numeric_customer_id=candidate.numeric_customer_id,
+                observed_customer_uuid=observed,
+                captured_contact=candidate.captured_contact,
+            )
     if local is not None:
         return local
     contact = normalize_phone_candidate(candidate.captured_contact)
@@ -346,6 +361,7 @@ def _unavailable(exc: BaseException) -> FirstVisitHistoryFacts:
         checked_at=utcnow(),
         requests_started=0,
         fact_source=FACT_SOURCE_UNCHECKED,
+        response_received=False,
     )
 
 
@@ -357,10 +373,8 @@ def _not_attempted(reason: str, *, checked_at: datetime, requests_started: int =
         future_booking=FutureBookingState.UNCHECKED,
         checked_at=checked_at,
         requests_started=requests_started,
-        # Where the answer would have come from, had there been one. A row that
-        # did reach the provider and ran out of time is EasyWeek's silence; a row
-        # nothing was sent for is nobody's answer at all.
-        fact_source=FACT_SOURCE_EASYWEEK if requests_started else FACT_SOURCE_UNCHECKED,
+        fact_source=None if reason == HISTORY_CHECK_TIMED_OUT and requests_started else FACT_SOURCE_UNCHECKED,
+        response_received=False,
     )
 
 
@@ -441,9 +455,7 @@ def _count(outcome: PreviewHistoryOutcome, facts: FirstVisitHistoryFacts) -> Non
     # out of time was counted as never attempted.
     attempted = (facts.requests_started or 0) > 0
     if attempted:
-        # "Checked" means a request went out and an answer came back for THIS
-        # row. A row the phase never reached is counted below instead, so
-        # `history_checked_candidates` can be read as what it says.
+        # Coverage counts rows whose reads started, including unanswered reads.
         outcome.coverage["history_checked_candidates"] += 1
     else:
         outcome.coverage["history_not_attempted"] += 1
@@ -512,6 +524,10 @@ async def verify_preview_candidates(
     # where it matters most.
     counters: dict[int, _Attempts] = {}
 
+    async def pause_before_read(seconds: float) -> None:
+        async with permits.waiting_to_read(quota_deadline):
+            await sleeper(seconds)
+
     async def one(opened: CustomerHistoryReader, candidate: PreviewCandidate) -> None:
         # §44.2 in two stages. The first needs only the local database and runs
         # before the card is read; the second needs the card's own number and
@@ -521,7 +537,8 @@ async def verify_preview_candidates(
 
         async def owner_check(observed: uuid.UUID) -> str | None:
             nonlocal proven
-            verdict = await resolver(candidate, observed)
+            with local_database_read():
+                verdict = await resolver(candidate, observed)
             if verdict.refusal is not None:
                 return verdict.refusal
             proven = verdict.proven
@@ -545,10 +562,14 @@ async def verify_preview_candidates(
         # workspace slot while another branch's preview could not get one at all.
         # Held this way the only thing a queued task occupies is its own
         # preview's capacity, which is the capacity it is competing for anyway.
-        if permits.pause_outlasts(quota_deadline):
-            facts[candidate.client_id] = _not_attempted(API_THROTTLED, checked_at=utcnow())
-            return
-        async with local, shared:
+        async with AsyncExitStack() as slots:
+            try:
+                async with permits.waiting_to_read(quota_deadline):
+                    await slots.enter_async_context(local)
+                    await slots.enter_async_context(shared)
+            except WorkspacePaused:
+                facts[candidate.client_id] = _not_attempted(API_THROTTLED, checked_at=utcnow())
+                return
             attempts = _Attempts()
             counters[candidate.client_id] = attempts
             # The budget is built before the reader so the reader can stand it
@@ -577,10 +598,20 @@ async def verify_preview_candidates(
                         checked_at=utcnow(),
                         owner_check=owner_check,
                         contact_check=contact_check,
-                        pause=sleeper,
+                        pause=pause_before_read,
                         pause_sec=READ_PAUSE_SECONDS,
                     )
                 result = replace(result, requests_started=attempts.count)
+            except LocalDatabaseUnavailable:
+                result = FirstVisitHistoryFacts(
+                    disposition=LiveProofDisposition.RETRYABLE_UNCERTAINTY,
+                    reason=LOCAL_DATABASE_UNAVAILABLE,
+                    source_booking_current=True,
+                    checked_at=utcnow(),
+                    requests_started=attempts.count,
+                    fact_source=FACT_SOURCE_LOCAL,
+                    response_received=False,
+                )
             except TimeoutError:
                 # Two different facts, and they are reported as two. Reads that
                 # had started and did not finish are an unknown answer; a row
@@ -590,32 +621,32 @@ async def verify_preview_candidates(
                     checked_at=utcnow(),
                     requests_started=attempts.count,
                 )
-            except WorkspacePaused:
-                # EasyWeek asked the whole key to wait longer than this phase
-                # has. Its own reason: the key is being rate-limited, which is
-                # not this process running out of its own allowance and not a
-                # fact about the customer.
-                result = _not_attempted(API_THROTTLED, checked_at=utcnow(), requests_started=attempts.count)
-            except QuotaExhausted:
-                # Reached only when the permit could not be taken outside a read
-                # — the reads themselves answer this with the same code through
-                # `classify_read_failure`. Uncertainty either way: the row is not
-                # published and nothing is claimed about the customer.
-                result = _not_attempted(API_QUOTA_EXHAUSTED, checked_at=utcnow(), requests_started=attempts.count)
-            except EasyWeekError as exc:
+            except (QuotaExhausted, EasyWeekError) as exc:
+                # A shared pause can interrupt the pacing between reads. Only
+                # an actual response to this row carries an HTTP status.
                 reason, disposition = classify_read_failure(exc, stage="source")
+                source = read_error_fact_source(exc)
                 result = FirstVisitHistoryFacts(
                     disposition=disposition,
                     reason=reason,
                     checked_at=utcnow(),
                     requests_started=attempts.count,
+                    fact_source=source,
+                    response_received=source == FACT_SOURCE_EASYWEEK,
+                    http_status=read_error_http_status(exc),
                 )
         # Written after the gates are released, and only ever by this task for
         # this candidate: a cancelled sibling leaves no partial entry behind.
         facts[candidate.client_id] = result
 
-    try:
-        async with factory() as opened:
+    async with AsyncExitStack() as clients:
+        try:
+            opened = await clients.enter_async_context(factory())
+        except (EasyWeekError, OSError) as exc:
+            # Only a failure to open the shared client proves zero for every row.
+            shared_failure = _unavailable(exc)
+            facts.update((candidate.client_id, shared_failure) for candidate in ordered)
+        else:
             # Every GET of this phase takes a permit, the client's own retries
             # included; `one` wraps the shared reader per candidate so each row
             # can be told how long it waited and how many requests it made.
@@ -636,12 +667,6 @@ async def verify_preview_candidates(
                 # Joined before the reader closes, so no provider request can
                 # outlive this phase and overlap the write transaction.
                 await asyncio.gather(*tasks, return_exceptions=True)
-    except (EasyWeekError, OSError) as exc:
-        # The reader itself could not be opened or died outside a candidate's
-        # own read. Every candidate is unverified, with one honest reason.
-        shared_failure = _unavailable(exc)
-        for candidate in ordered:
-            facts.setdefault(candidate.client_id, shared_failure)
 
     checked_at = utcnow()
     for candidate in ordered:
@@ -709,7 +734,7 @@ __all__ = [
 _FACT_SOURCE_TEXT: Final = {
     FACT_SOURCE_EASYWEEK: "ответ EasyWeek",
     FACT_SOURCE_LOCAL: "локальные данные",
-    FACT_SOURCE_UNCHECKED: "не проверялось",
+    FACT_SOURCE_UNCHECKED: "решающая проверка не получила ответа EasyWeek",
 }
 
 _FUTURE_BOOKING_TEXT: Final = {
@@ -724,10 +749,12 @@ _REASON_TEXT: Final = {
     "easyweek_campaign_completed_visits_not_one": "Завершённых визитов не ровно один",
     "easyweek_campaign_source_visit_outside_period": "Исходный визит не входит в период кампании",
     "easyweek_campaign_active_future_booking": "Есть активная будущая запись",
-    "easyweek_campaign_source_booking_canceled": "Исходное бронирование отменено",
+    BOOKING_CANCELED: "Исходное бронирование отменено",
     "easyweek_campaign_source_booking_not_completed": "Исходное бронирование не завершено",
     "easyweek_campaign_source_booking_absent_from_history": "Исходной записи нет в истории клиента",
     "easyweek_campaign_source_booking_state_mismatch": "Состояние исходной записи не совпадает с историей",
+    "easyweek_campaign_source_booking_changed_during_check": "Исходное бронирование изменилось между двумя проверками",
+    "manual_recipient_local_client_ambiguous": "Локальные карточки не позволяют однозначно определить клиента",
     "easyweek_campaign_booking_uuid_mismatch": "Ответ относится к другому бронированию",
     "easyweek_campaign_booking_location_mismatch": "Бронирование относится к другому филиалу",
     "easyweek_campaign_booking_not_found": "Бронирование не найдено в EasyWeek",
@@ -746,7 +773,8 @@ _REASON_TEXT: Final = {
     "easyweek_campaign_history_duplicate_booking_uuid": "В истории повторяется одно бронирование",
     "easyweek_campaign_api_retryable_uncertainty": "EasyWeek временно не ответил",
     "easyweek_campaign_api_configuration_unavailable": "Доступ к EasyWeek не настроен",
-    "easyweek_campaign_registry_unavailable": "Филиал отсутствует в серверном реестре",
+    REGISTRY_UNAVAILABLE: "Филиал отсутствует в серверном реестре",
+    LOCAL_DATABASE_UNAVAILABLE: "Не удалось проверить владельца в локальной базе данных",
     SOURCE_BOOKING_OWNER_CHANGED: "Бронирование принадлежит другому клиенту",
     CANDIDATE_IDENTITY_AMBIGUOUS: "Идентичность клиента неоднозначна",
     CANDIDATE_IDENTITY_LISTING_INCOMPLETE: "Поиск клиента в EasyWeek прочитан не полностью",
@@ -784,6 +812,23 @@ def _plural_visits(count: int) -> str:
     if 2 <= last <= 4:
         return "визита"
     return "визитов"
+
+
+# These reasons require a specific booking/card response. The old serializer
+# also used a provider label for pre-read configuration failures and timeouts.
+_LEGACY_RESPONSE_REASONS = frozenset(
+    {
+        BOOKING_CANCELED,
+        BOOKING_LOCATION_MISMATCH,
+        BOOKING_NOT_FOUND,
+        BOOKING_SERVICE_COUNT_UNPROVEN,
+        BOOKING_UUID_MISMATCH,
+        CUSTOMER_NOT_FOUND,
+        CUSTOMER_UUID_MISMATCH,
+        SOURCE_BOOKING_NOT_COMPLETED,
+        SOURCE_CUSTOMER_UUID_UNPROVEN,
+    }
+)
 
 
 def history_check_view(meta: object) -> dict[str, object] | None:
@@ -824,17 +869,28 @@ def history_check_view(meta: object) -> dict[str, object] | None:
     started = count("requests_started")
     source = meta.get("fact_source")
     fact_source = source if source in _FACT_SOURCE_TEXT else None
-    # Older snapshots may have a returned page but no counter. If they carry
-    # neither a count nor evidence of a read, its occurrence remains unknown.
+    response_received = meta.get("response_received")
+    if type(response_received) is not bool:
+        # 5b8e86c serialized "easyweek" even if the client never opened.
+        # Preserve independently proven outcomes without inventing a response
+        # for a later stage merely because a previous GET succeeded.
+        if started == 0 or reason == REGISTRY_UNAVAILABLE or fact_source in (FACT_SOURCE_LOCAL, FACT_SOURCE_UNCHECKED):
+            response_received = False
+            if fact_source != FACT_SOURCE_LOCAL:
+                fact_source = FACT_SOURCE_UNCHECKED
+        elif complete or reason in _LEGACY_RESPONSE_REASONS:
+            response_received = True
+            fact_source = FACT_SOURCE_EASYWEEK
+        else:
+            response_received = None
+            fact_source = None
+
     attempted = None
     if started is not None:
         attempted = started > 0
-    elif (
-        complete
-        or count("pages_read")
-        or meta.get("source_booking_current") is True
-        or fact_source == FACT_SOURCE_EASYWEEK
-    ):
+    elif reason == REGISTRY_UNAVAILABLE:
+        attempted = False
+    elif response_received is True or count("pages_read") or meta.get("source_booking_current") is True:
         attempted = True
     if verified:
         stage = CHECK_STAGE_VERIFIED
@@ -852,14 +908,12 @@ def history_check_view(meta: object) -> dict[str, object] | None:
     if verified:
         parts.append("Подтверждён ровно один завершённый визит, и это исходный визит периода кампании.")
         parts.append(future_sentence)
-    elif fact_source == FACT_SOURCE_LOCAL:
-        # Decided before any request, by this workspace's own records. Checked
-        # ahead of the stage branches below, because the SOURCE is what changes
-        # the wording: "we could not read the history" is the wrong sentence for
-        # a row nobody needed to read a history for, and an operator who is told
-        # it goes looking at EasyWeek instead of at the local booking.
-        parts.append(f"Решено по локальным данным, без запросов к EasyWeek: {said}.")
-        parts.append("Историю EasyWeek по этой строке не читали.")
+    elif fact_source == FACT_SOURCE_LOCAL and not complete:
+        if attempted is False:
+            parts.append(f"Решено по локальным данным, без запросов к EasyWeek: {said}.")
+        else:
+            parts.append(f"Решено по локальным данным: {said}.")
+        parts.append("Число завершённых визитов неизвестно.")
         parts.append(future_sentence)
     elif stage == CHECK_STAGE_NOT_ATTEMPTED:
         # Nothing left this process about this person. Said in those words, so it
@@ -913,6 +967,20 @@ def history_check_view(meta: object) -> dict[str, object] | None:
         else:
             parts.append(future_sentence)
 
+    http_status = count("http_status") if response_received is True else None
+    if started is not None and started > 0 and stage != CHECK_STAGE_TIMED_OUT:
+        parts.append(f"Запросов к EasyWeek по этой строке — {started}.")
+    if attempted is None:
+        parts.append("Неизвестно, выполнялся ли запрос к EasyWeek.")
+    if complete and fact_source == FACT_SOURCE_LOCAL:
+        parts.append("Решающая причина установлена по локальным данным.")
+    if attempted and (not complete or http_status is not None or response_received is False):
+        if response_received is True:
+            detail = f" (HTTP {http_status})" if http_status is not None else ""
+            parts.append(f"Решающая проверка получила ответ EasyWeek{detail}.")
+        elif response_received is False and fact_source != FACT_SOURCE_LOCAL:
+            parts.append("Для решающей проверки ответа EasyWeek нет.")
+
     return {
         "checked": True,
         # Which of the four §47 outcomes this is, decided once on the server.
@@ -921,6 +989,8 @@ def history_check_view(meta: object) -> dict[str, object] | None:
         # "was it checked", kept apart from "what did the check conclude".
         "attempted": attempted,
         "requests_started": started,
+        "response_received": response_received,
+        "http_status": http_status,
         # Which system the deciding fact came from, and the operator's word for
         # it. ``None`` for a snapshot published before this was recorded.
         "fact_source": fact_source,

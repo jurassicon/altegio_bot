@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Sequence
@@ -67,8 +68,16 @@ from altegio_bot.campaigns.easyweek_campaign_period import (
     campaign_period_label,
     entitlement_period_variants,
 )
+from altegio_bot.campaigns.easyweek_candidate_owner import contact_route_lookup_refusal, lookup_workspace_contact
+from altegio_bot.campaigns.easyweek_customer_history import (
+    CANDIDATE_CONTACT_NOT_CONFIRMED,
+    CUSTOMER_RESPONSE_MALFORMED,
+    CUSTOMER_UUID_MISMATCH,
+    FACT_SOURCE_LOCAL,
+    SOURCE_BOOKING_CHANGED_DURING_CHECK,
+    ContactVerdict,
+)
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader
-from altegio_bot.campaigns.easyweek_manual_recipient import prove_customer
 from altegio_bot.campaigns.easyweek_manual_voucher import identity as manual_identity
 from altegio_bot.campaigns.easyweek_manual_voucher.eligibility import (
     FIRST_VISIT_NOT_APPLICABLE,
@@ -107,6 +116,12 @@ from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     production_marker,
 )
 from altegio_bot.campaigns.easyweek_voucher_production.read_sessions import release_reads_before_http
+from altegio_bot.easyweek_client import EasyWeekProtocolError, count_read_attempts
+from altegio_bot.easyweek_migration.customer_api import (
+    DETAIL_FILTER_UNVERIFIED,
+    CustomerLookupUndetermined,
+    read_customer_card,
+)
 from altegio_bot.easyweek_voucher_production_contract import (
     is_current_fixed_contract,
     production_contract,
@@ -532,6 +547,7 @@ class _ConsistentEarnedBookingReader:
     def __init__(self, reader: Any) -> None:
         self.reader = reader
         self.observed: dict[str, str] = {}
+        self.changed = False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.reader, name)
@@ -543,11 +559,47 @@ class _ConsistentEarnedBookingReader:
                 json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
             ).hexdigest()
         except (TypeError, ValueError):
-            raise ValueError("voucher_production_source_booking_unproven") from None
+            raise EasyWeekProtocolError("voucher_production_source_booking_unproven", operation="get_booking") from None
         previous = self.observed.setdefault(booking_uuid, fingerprint)
         if previous != fingerprint:
-            raise ValueError("voucher_production_source_booking_drift")
+            # Let the earned guard examine the actual final owner. A different
+            # payload still refuses when it names the same owner.
+            self.changed = True
         return payload
+
+
+async def _prove_earned_destination(reader: BookingReader, proof: RecipientProof) -> RecipientProof:
+    """Re-read the complete workspace listing and the unique destination card."""
+    phone, customer_uuid = proof.destination_phone, proof.easyweek_customer_uuid
+    assert phone is not None and customer_uuid is not None  # proven earned member
+    stage = "lookup"
+    with count_read_attempts() as attempts:
+        try:
+            listing = await lookup_workspace_contact(reader, phone)
+            verdict = contact_route_lookup_refusal(
+                listing, observed_customer_uuid=uuid.UUID(customer_uuid), observed_contact=phone, row_contact=phone
+            )
+            if verdict is None:
+                stage = "customer"
+                payload = await reader.get_customer(customer_uuid)
+                body = payload.get("data", payload) if isinstance(payload, dict) else payload
+                card = read_customer_card(body, expected_phone=phone)
+                if card.uuid != customer_uuid:
+                    verdict = ContactVerdict(CUSTOMER_UUID_MISMATCH)
+        except CustomerLookupUndetermined as exc:
+            verdict = ContactVerdict(
+                CANDIDATE_CONTACT_NOT_CONFIRMED
+                if exc.detail == DETAIL_FILTER_UNVERIFIED
+                else CUSTOMER_RESPONSE_MALFORMED
+            )
+        except Exception as exc:  # noqa: BLE001 - a failed final GET cannot establish the destination
+            verdict = ContactVerdict.from_read_error(exc, stage=stage)
+    if verdict is not None:
+        proof = proof.refuse_after_history(CUSTOMER_IDENTITY_NOT_CURRENT, verdict)
+    return replace(
+        proof.with_additional_attempts(attempts()),
+        checks={**(proof.checks or {}), "workspace_customer_destination_current": proof.proven},
+    )
 
 
 def source_proof_digest(recipient: CampaignRecipient) -> str:
@@ -774,28 +826,21 @@ async def prove_production_composition(
         basis = recipient.recipient_basis
         policy = recipient.manual_policy
         if basis == RECIPIENT_BASIS_EARNED:
+            booking_reader = _ConsistentEarnedBookingReader(client_reader)
             proof = await prove_recipient(
                 session,
                 preview_run_id=preview_run_id,
                 campaign_recipient_id=recipient_id,
                 expected_company_id=KARLSRUHE_COMPANY_ID,
-                client_reader=_ConsistentEarnedBookingReader(client_reader),
+                client_reader=booking_reader,
                 now=now,
             )
-            if proof.proven:
-                # Source/history UUIDs alone do not establish the destination.
-                # Legacy Clients may still have no UUID column populated, so
-                # local phone equality cannot substitute for this live bridge.
-                customer, _reason = await prove_customer(
-                    client_reader, phone=proof.destination_phone or "", require_name=False
+            if proof.proven and booking_reader.changed:
+                proof = proof.refuse_after_history(
+                    delivery_identity.SOURCE_BOOKING_NOT_CURRENT, ContactVerdict(SOURCE_BOOKING_CHANGED_DURING_CHECK)
                 )
-                destination_current = customer is not None and customer.uuid == proof.easyweek_customer_uuid
-                proof = replace(
-                    proof,
-                    proven=destination_current,
-                    reasons=() if destination_current else (CUSTOMER_IDENTITY_NOT_CURRENT,),
-                    checks={**(proof.checks or {}), "workspace_customer_destination_current": destination_current},
-                )
+            elif proof.proven:
+                proof = await _prove_earned_destination(client_reader, proof)
         else:
             proof = await prove_manual_recipient(
                 session,
@@ -814,7 +859,11 @@ async def prove_production_composition(
                 customer_uuid=proof.easyweek_customer_uuid,
             )
             if identity_reason or _client is None or _client.id != recipient.client_id:
-                proof = replace(proof, proven=False, reasons=(identity_reason or LOCAL_CLIENT_UNPROVEN,))
+                reason = identity_reason or LOCAL_CLIENT_UNPROVEN
+                if isinstance(proof, RecipientProof):
+                    proof = proof.refuse_after_history(reason, ContactVerdict(reason, fact_source=FACT_SOURCE_LOCAL))
+                else:
+                    proof = replace(proof, proven=False, reasons=(reason,))
         if proof.proven and not proof.client_display_name:
             proof = replace(proof, proven=False, reasons=(CUSTOMER_NAME_MISSING,))
         if policy is not None:

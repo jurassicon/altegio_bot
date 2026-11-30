@@ -297,6 +297,7 @@ async def _verify(
     api: Any,
     budget: float,
     client_id: int = 1,
+    pause=None,
 ) -> Any:
     async def accept(candidate: PreviewCandidate, observed: uuid.UUID) -> OwnerVerdict:
         # Identity is not what these tests are about: the link is stated as
@@ -314,6 +315,7 @@ async def _verify(
         owner_resolver=accept,
         quota=quota,
         budget_seconds=budget,
+        pause=pause,
     )
 
 
@@ -1112,4 +1114,116 @@ async def test_own_retry_after_past_the_phase_deadline_refuses_before_sleeping()
         outcome = await _verify(quota=ReadQuota(), api=client, budget=5)
     assert outcome.facts[1].reason == API_THROTTLED
     assert outcome.facts[1].requests_started == len(requests) == 1
+    assert outcome.facts[1].response_received and outcome.facts[1].http_status == 429
     assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("waiting_for", "expected_reason", "expected_calls"),
+    [
+        ("permit", API_THROTTLED, 1),
+        ("retry", API_THROTTLED, 2),
+        ("retry_permit", API_THROTTLED, 2),
+        ("backoff", API_THROTTLED, 2),
+        ("transport_backoff", API_THROTTLED, 2),
+        ("pacing", API_THROTTLED, 1),
+        ("response", preview_history.HISTORY_CHECK_TIMED_OUT, 2),
+    ],
+)
+async def test_new_shared_retry_after_during_a_preview_wait(monkeypatch, waiting_for, expected_reason, expected_calls):
+    """A sibling gets 429 after this row has started waiting for its card."""
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0)
+    other_started = asyncio.Event()
+    card_waiting = asyncio.Event()
+    requests = []
+    other_booking = str(uuid.UUID(int=42, version=4))
+
+    async def park(seconds):
+        card_waiting.set()
+        await asyncio.Event().wait()
+
+    async def handler(request):
+        if request.url.path.endswith(other_booking):
+            other_started.set()
+            await card_waiting.wait()
+            return httpx.Response(429, headers={"Retry-After": "60"})
+        requests.append(request.url.path)
+        if request.url.path.endswith(str(BOOKING_UUID)):
+            return httpx.Response(200, json={"data": _booking_body()})
+        assert request.url.path.endswith(str(CUSTOMER_UUID))
+        if waiting_for in {"retry", "retry_permit"}:
+            return httpx.Response(429, headers={"Retry-After": "1"})
+        if waiting_for == "backoff":
+            return httpx.Response(503)
+        if waiting_for == "transport_backoff":
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
+        assert waiting_for == "response"
+        card_waiting.set()
+        await asyncio.Event().wait()
+
+    # Two initial source reads fit; in the permit case the card queues next.
+    # The fixed quota clock keeps its window full until the sibling answers.
+    quota = ReadQuota(limit=2 if waiting_for == "permit" else 50, window=0.01, clock=lambda: 1000.0, sleep=park)
+    async with EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=_instant if waiting_for == "retry_permit" else park,
+    ) as client:
+        other = asyncio.create_task(
+            _verify_many(quota=quota, api=client, budget=10, bookings=[(2, uuid.UUID(other_booking))])
+        )
+        try:
+            await asyncio.wait_for(other_started.wait(), timeout=2)
+            outcome = await _verify(
+                quota=quota,
+                api=client,
+                budget=2 if waiting_for in {"retry", "retry_permit"} else 0.3,
+                pause=park if waiting_for == "pacing" else None,
+            )
+            sibling = await asyncio.wait_for(other, timeout=2)
+        finally:
+            other.cancel()
+            await asyncio.gather(other, return_exceptions=True)
+
+    assert sibling.facts[2].reason == API_THROTTLED
+    facts = outcome.facts[1]
+    assert facts.reason == expected_reason
+    assert not facts.ready
+    assert facts.requests_started == len(requests) == expected_calls
+    if waiting_for in {"retry", "retry_permit"}:
+        assert facts.response_received and facts.http_status == 429
+    if waiting_for == "backoff":
+        assert facts.response_received and facts.http_status == 503
+    if waiting_for == "transport_backoff":
+        assert not facts.response_received and facts.http_status is None
+
+
+async def test_preview_already_queued_for_a_workspace_slot_observes_new_cooldown(monkeypatch):
+    queued = asyncio.Event()
+
+    class OccupiedSlot(asyncio.Semaphore):
+        async def acquire(self):
+            if self.locked():
+                queued.set()
+            return await super().acquire()
+
+    slot = OccupiedSlot(1)
+    monkeypatch.setattr(preview_history, "_workspace_slots", slot)
+    api = _world()
+    quota = ReadQuota()
+    async with slot:
+        preview = asyncio.create_task(_verify(quota=quota, api=api, budget=30))
+        try:
+            await asyncio.wait_for(queued.wait(), timeout=2)
+            quota.defer_for(60)
+            # The slot remains occupied. The verdict already exists and cannot
+            # require the slot to become free or the 30-second deadline to pass.
+            outcome = await asyncio.wait_for(preview, timeout=2)
+        finally:
+            preview.cancel()
+            await asyncio.gather(preview, return_exceptions=True)
+    assert outcome.facts[1].reason == API_THROTTLED
+    assert outcome.facts[1].requests_started == 0
+    assert not api.booking_calls

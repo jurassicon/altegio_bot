@@ -2176,7 +2176,7 @@ function easyweekBlock(person) {
     body += "<div class=\"text-muted\">Время проверки: " + escapeHtml(String(facts.checked_at)) + "</div>";
   }
   const title = facts.history_complete ? "Подтверждено EasyWeek"
-    : (facts.fact_source === "easyweek" ? "EasyWeek ответил не полностью" : "Попытка чтения EasyWeek");
+    : (facts.response_received === true ? "EasyWeek ответил не полностью" : "Попытка чтения EasyWeek");
   return detailBlock(title, body);
 }
 
@@ -2204,7 +2204,7 @@ function originBlock(person) {
     ? "по локальным данным"
     : (person.origin_source === "easyweek"
         ? "по ответу EasyWeek"
-        : (person.origin_source === "unchecked" ? "без проверки" : ""));
+        : (person.origin_source === "unchecked" ? "без ответа EasyWeek на решающем этапе" : ""));
   const label = compositionReasonLabel(code);
   let body = "<div>" + escapeHtml(label) + " <code>" + escapeHtml(code) + "</code></div>";
   if (where) {
@@ -2367,6 +2367,7 @@ function compositionReasonLabel(code) {
   "easyweek_campaign_source_booking_state_mismatch":
     "Исходное бронирование и запись в истории расходятся по времени или состоянию",
   "easyweek_campaign_source_booking_owner_changed": "Бронирование принадлежит другому клиенту",
+  "easyweek_campaign_source_booking_changed_during_check": "Исходное бронирование изменилось между двумя проверками",
   "easyweek_campaign_candidate_identity_ambiguous": "Идентичность клиента не подтверждена",
   "easyweek_campaign_candidate_identity_listing_incomplete":
     "Поиск клиента в EasyWeek прочитан не полностью — личность не подтверждена",

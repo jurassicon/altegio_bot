@@ -397,9 +397,21 @@ check. Two customers sharing a phone cannot identify which customer owns the
 visit.
 
 With an independently established UUID binding, a new phone can be used for a
-new preview when the current EasyWeek card confirms that address. Each voucher
-recheck validates the address in the existing snapshot. Its final booking read
-must still name the same customer whose visit history passed.
+new preview when the current EasyWeek card confirms that address. The final
+check before freezing an earned recipient also verifies the outgoing address
+from the snapshot. It reads the complete workspace phone listing and the
+matching card, including when the customer's UUID is already bound. Two distinct
+customers sharing a number block the row. If two pages repeat the same UUID for
+a declared total of two, the listing is incomplete and the row also stays
+blocked. A proven change to the same customer's number is supported when the
+new preview and the current unique destination agree.
+
+If the final booking GET names a different customer, Ops shows
+`easyweek_campaign_source_booking_owner_changed`. If the owner stays the same
+and the booking payload changes, Ops shows
+`easyweek_campaign_source_booking_changed_during_check`. Both block the
+composition. Visit counts shown alongside either refusal belong to the history
+read earlier in this check.
 
 | Reason on the row | What the check established |
 | --- | --- |
@@ -540,12 +552,23 @@ So a row refused before its permit shows zero attempts and no GET, and one retry
 shows two. The number of requests and the number of CHECKED CLIENTS are separate
 figures and are reported separately.
 
-Older snapshots can lack `requests_started`. A complete history, a returned
-page or a recorded EasyWeek response establishes that a read took place. If
-the snapshot contains neither a count nor evidence of a read, Ops shows the
-attempt as unknown. In a §44.4 recheck, an error on the first booking lookup
-can supply its own transport attempt count. An error on a later lookup cannot
-establish the total for the whole recheck.
+Per-row JSON records `requests_started` across stages and retries.
+`response_received` refers to the **deciding stage**. A 404 or 429 received
+at that stage records an EasyWeek response and its HTTP status. A transport
+timeout records an attempt with no response. A completed booking GET followed by
+a local database connection refusal records that GET and the reason
+`easyweek_campaign_local_database_unavailable`, with local origin and no
+provider response to the deciding check. The preview withholds this row and
+retains independently verified rows. Failure to open the shared client records
+zero GETs for every candidate.
+
+Older snapshots may contain `requests_started: null` and a default
+`fact_source: "easyweek"` even when the reader could not open. The display
+preserves unknown attempts when the saved fields cannot settle the question.
+A proved source booking or a returned page establishes an earlier read. A
+saved 404 reason establishes a response at that stage. Losing the branch from
+the registry before any GET establishes that the row was never requested.
+Opening a historical snapshot reads its saved evidence without modifying it.
 
 The key is recorded for every new EasyWeek preview, including one with nobody to
 verify, which then says `history_candidates: 0`. That is why the key's absence
@@ -577,11 +600,12 @@ now runs through the voucher delivery proof: a refusal about the number of
 completed visits no longer carries `active_future_booking_present`, which was a
 reason derived from a default rather than from evidence.
 
-**Four outcomes, named on the server.** Every surface reads one `stage` value
-rather than deriving it from flags: `verified`, `proven_exclusion`, `timed_out`
-(reads had started and did not finish — the row cost the workspace requests and
-the answer is genuinely unknown) and `not_attempted` (no request ever left this
-process for this row). A fifth, `unverified`, is "read and could not conclude".
+**Check stages.** All surfaces use the server's `stage`. A verified recipient
+has `verified`. A proven business exclusion has `proven_exclusion`. An
+in-flight read that expired has `timed_out`. A row with zero requests has
+`not_attempted` unless local evidence already proved an exclusion.
+`unverified` covers inconclusive reads and older snapshots whose saved fields
+cannot establish whether a request was made.
 The badges on the recipients page and in the recipients table follow those
 values, so "we never asked" is never drawn like "we asked and were refused".
 
@@ -686,9 +710,11 @@ server picks the form, and a client that understood only one read the other as
 a permit or for a provider-requested delay pauses the per-customer read timer.
 The overall preview deadline keeps running. If a longer preview is already
 waiting and the known cooldown reaches or exceeds a second preview's deadline,
-the second preview immediately records `easyweek_campaign_api_throttled` for
-each untouched row, with zero GETs. A row that received the 429 counts the GET
-that reached EasyWeek.
+a row waiting for a concurrency slot, quota permit or retry delay records
+`easyweek_campaign_api_throttled`. Each row retains its own number of GETs
+already started. The waiting row starts no further GET. A row that received the
+429 counts that GET. A read already on the wire that expires at its own
+deadline keeps its timeout reason.
 
 **Migration stops on a long booking-creation cooldown.** For both single-booking
 and cart creation, a 429 with a delay greater than ten seconds (given in seconds

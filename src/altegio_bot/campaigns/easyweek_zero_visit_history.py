@@ -90,9 +90,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Final
 
-from asyncpg import PostgresError
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
 
 from altegio_bot.campaigns.easyweek_customer_history import (
     API_RETRYABLE_UNCERTAINTY,
@@ -128,6 +126,7 @@ from altegio_bot.campaigns.easyweek_zero_visit_lookup import (
     LOOKUP_CARD_UUID_MISMATCH,
     DiagnosticReader,
 )
+from altegio_bot.db import LocalDatabaseUnavailable, local_database_read
 from altegio_bot.easyweek_client import EasyWeekConfigError, EasyWeekError, EasyWeekProtocolError
 from altegio_bot.easyweek_locations import EasyWeekLocationRegistry, configured_easyweek_locations
 from altegio_bot.easyweek_normalizer import NormalizationError
@@ -331,43 +330,6 @@ class ZeroVisitHistoryReport:
         }
 
 
-class LocalDatabaseUnavailable(Exception):
-    """Our own database could not answer a read of our own rows.
-
-    Why a class of its own
-    ----------------------
-    SQLAlchemy wraps what fails THROUGH a connection, and a connection that
-    cannot be opened fails before that. Three real answers from the driver, none
-    of them a :class:`~sqlalchemy.exc.SQLAlchemyError`: PostgreSQL refusing one
-    client too many replies with SQLSTATE 53300, which asyncpg raises as
-    ``TooManyConnectionsError``; an endpoint that is not listening raises
-    ``OSError``; and a connect that never completes raises ``TimeoutError``.
-
-    Handed onward unchanged, each of them lands in front of a handler that means
-    something else entirely. Inside the retry barrier the shared history reader
-    turns any exception out of a read into an answer about EasyWeek — "the card
-    could not be read", "the history is incomplete". Outside it, the deadline
-    around the whole check catches ``TimeoutError`` and the Ops route catches it
-    again as the provider being unavailable, so a database that could not be
-    reached was reported as EasyWeek not answering.
-
-    So the origin is kept at the boundary instead, and the route answers with
-    the one reason it already has for exactly this: the database is unavailable,
-    nothing was concluded, try again.
-    """
-
-    def __init__(self, cause: BaseException) -> None:
-        super().__init__("local database unavailable")
-        self.cause = cause
-
-
-# Every way a read of our own rows can fail. ``TimeoutError`` is an ``OSError``
-# subclass, so the connect timeout is covered by the same entry. Cancellation is
-# a ``BaseException`` and deliberately absent: the general deadline keeps its own
-# reason, whichever half of the check it expires over.
-_LOCAL_DB_FAILURES: Final = (SQLAlchemyError, PostgresError, OSError)
-
-
 @asynccontextmanager
 async def _local_session(session_maker: Any):
     """The one boundary every read of OUR OWN rows goes through.
@@ -376,11 +338,9 @@ async def _local_session(session_maker: Any):
     are not SQLAlchemy's live, and the statements afterwards, which is the case
     that already worked. One origin, one answer, whichever half failed.
     """
-    try:
+    with local_database_read():
         async with session_maker() as session:
             yield session
-    except _LOCAL_DB_FAILURES as exc:
-        raise LocalDatabaseUnavailable(exc) from exc
 
 
 class _IdentityMovedOn(Exception):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable, Final, Iterable, Protocol
@@ -18,6 +18,7 @@ from altegio_bot.easyweek_client import (
     EasyWeekProtocolError,
     EasyWeekRetryableError,
     EasyWeekThrottledError,
+    count_read_attempts,
 )
 from altegio_bot.easyweek_locations import EasyWeekLocation
 
@@ -31,6 +32,7 @@ SOURCE_CUSTOMER_UUID_UNPROVEN: Final = "easyweek_campaign_source_customer_uuid_u
 # is mutable: EasyWeek can move it to another card, and the local proof that
 # selected this candidate was written when it still pointed at this person.
 SOURCE_BOOKING_OWNER_CHANGED: Final = "easyweek_campaign_source_booking_owner_changed"
+SOURCE_BOOKING_CHANGED_DURING_CHECK: Final = "easyweek_campaign_source_booking_changed_during_check"
 # Nothing proves the two are the same person, and nothing proves they are not.
 # Not an accusation and not a clearance: an identity that cannot be decided
 # gives no right to read a history or to publish a row.
@@ -155,6 +157,13 @@ class ContactVerdict:
 
     reason: str
     disposition: LiveProofDisposition = LiveProofDisposition.PERMANENT_REFUSAL
+    fact_source: str | None = FACT_SOURCE_EASYWEEK
+    http_status: int | None = None
+
+    @classmethod
+    def from_read_error(cls, exc: Exception, *, stage: str) -> ContactVerdict:
+        reason, disposition = classify_read_failure(exc, stage=stage)
+        return cls(reason, disposition, read_error_fact_source(exc), read_error_http_status(exc))
 
 
 class CustomerHistoryReader(Protocol):
@@ -298,6 +307,14 @@ def _api_refusal(exc: Exception, *, stage: str, pages_read: int = 0) -> Customer
         )
     if isinstance(exc, (EasyWeekConfigError, EasyWeekAuthError)):
         return _refusal(API_CONFIGURATION_UNAVAILABLE, pages_read=pages_read)
+    if stage == "lookup":
+        # A refused or malformed listing cannot establish which card owns the
+        # number, even when the card itself answered the preceding GET.
+        return _refusal(
+            CANDIDATE_IDENTITY_LISTING_INCOMPLETE,
+            disposition=LiveProofDisposition.RETRYABLE_UNCERTAINTY,
+            pages_read=pages_read,
+        )
     if stage == "customer" and isinstance(exc, EasyWeekNotFoundError):
         return _refusal(CUSTOMER_NOT_FOUND, source_booking_current=True, pages_read=pages_read)
     if stage == "customer":
@@ -437,13 +454,23 @@ def _meta_value(meta: dict[str, Any], key: str) -> int | None:
     return value if type(value) is int else None
 
 
+@dataclass(frozen=True)
+class _HistoryPages:
+    rows: dict[uuid.UUID, _Booking] | None
+    reason: str | None
+    disposition: LiveProofDisposition
+    pages_read: int
+    fact_source: str | None = FACT_SOURCE_EASYWEEK
+    http_status: int | None = None
+
+
 async def _collect_customer_history(
     reader: CustomerHistoryReader,
     *,
     customer_uuid: uuid.UUID,
     paced: Callable[[], Awaitable[None]],
     guard: Callable[[], Awaitable[str | None]] | None = None,
-) -> tuple[dict[uuid.UUID, _Booking] | None, str | None, LiveProofDisposition, int]:
+) -> _HistoryPages:
     """Every booking of one customer card, or why the set could not be trusted.
 
     Lifted out of :func:`prove_customer_booking_history` unchanged, so a second
@@ -472,6 +499,10 @@ async def _collect_customer_history(
     expected_last: int | None = None
     pages_read = 0
     page = 1
+
+    def invalid_response(reason: str) -> _HistoryPages:
+        return _HistoryPages(None, reason, LiveProofDisposition.PERMANENT_REFUSAL, pages_read)
+
     while True:
         await paced()
         if guard is not None:
@@ -484,7 +515,9 @@ async def _collect_customer_history(
                 # for. The page is then not fetched at all — an answer already
                 # known to be about somebody else is not worth somebody's rate
                 # budget, let alone an operator's screen.
-                return None, refused, LiveProofDisposition.PERMANENT_REFUSAL, pages_read
+                return _HistoryPages(
+                    None, refused, LiveProofDisposition.PERMANENT_REFUSAL, pages_read, FACT_SOURCE_LOCAL
+                )
         try:
             payload = await reader.list_customer_bookings(
                 str(customer_uuid), page=page, per_page=CUSTOMER_BOOKINGS_PER_PAGE
@@ -497,14 +530,21 @@ async def _collect_customer_history(
             raise
         except Exception as exc:  # noqa: BLE001 - only typed classes are inspected
             result = _api_refusal(exc, stage="history", pages_read=pages_read)
-            return None, result.reason, result.disposition, pages_read
+            return _HistoryPages(
+                None,
+                result.reason,
+                result.disposition,
+                pages_read,
+                read_error_fact_source(exc),
+                read_error_http_status(exc),
+            )
         pages_read += 1
         if (
             not isinstance(payload, dict)
             or not isinstance(payload.get("data"), list)
             or not isinstance(payload.get("meta"), dict)
         ):
-            return None, HISTORY_PAGINATION_INCOMPLETE, LiveProofDisposition.PERMANENT_REFUSAL, pages_read
+            return invalid_response(HISTORY_PAGINATION_INCOMPLETE)
         data = payload["data"]
         meta = payload["meta"]
         current = _meta_value(meta, "current_page")
@@ -520,35 +560,30 @@ async def _collect_customer_history(
             or total < 0
             or last != max(1, (total + CUSTOMER_BOOKINGS_PER_PAGE - 1) // CUSTOMER_BOOKINGS_PER_PAGE)
         ):
-            return None, HISTORY_PAGINATION_INCONSISTENT, LiveProofDisposition.PERMANENT_REFUSAL, pages_read
+            return invalid_response(HISTORY_PAGINATION_INCONSISTENT)
         if last > MAX_CUSTOMER_HISTORY_PAGES:
-            return None, HISTORY_PAGINATION_UNBOUNDED, LiveProofDisposition.PERMANENT_REFUSAL, pages_read
+            return invalid_response(HISTORY_PAGINATION_UNBOUNDED)
         if expected_total is None:
             expected_total, expected_last = total, last
         elif total != expected_total or last != expected_last:
-            return None, HISTORY_PAGINATION_INCONSISTENT, LiveProofDisposition.PERMANENT_REFUSAL, pages_read
+            return invalid_response(HISTORY_PAGINATION_INCONSISTENT)
         expected_count = 0 if total == 0 else min(CUSTOMER_BOOKINGS_PER_PAGE, total - (page - 1) * per_page)
         if expected_count < 0 or len(data) != expected_count:
-            return None, HISTORY_PAGINATION_INCOMPLETE, LiveProofDisposition.PERMANENT_REFUSAL, pages_read
+            return invalid_response(HISTORY_PAGINATION_INCOMPLETE)
         for raw_row in data:
             row, row_reason = _history_row(raw_row, customer_uuid=customer_uuid)
             if row is None:
-                return (
-                    None,
-                    row_reason or HISTORY_ROW_MALFORMED,
-                    LiveProofDisposition.PERMANENT_REFUSAL,
-                    pages_read,
-                )
+                return invalid_response(row_reason or HISTORY_ROW_MALFORMED)
             if row.booking_uuid in rows:
-                return None, HISTORY_DUPLICATE_BOOKING_UUID, LiveProofDisposition.PERMANENT_REFUSAL, pages_read
+                return invalid_response(HISTORY_DUPLICATE_BOOKING_UUID)
             rows[row.booking_uuid] = row
         if page == last:
             break
         page += 1
 
     if expected_total is None or len(rows) != expected_total:
-        return None, HISTORY_PAGINATION_INCOMPLETE, LiveProofDisposition.PERMANENT_REFUSAL, pages_read
-    return rows, None, LiveProofDisposition.READY, pages_read
+        return invalid_response(HISTORY_PAGINATION_INCOMPLETE)
+    return _HistoryPages(rows, None, LiveProofDisposition.READY, pages_read)
 
 
 class GuardFailed(Exception):
@@ -665,23 +700,21 @@ async def read_customer_bookings(
         # silently followed: §46.1 forbids substituting the addressee.
         return CustomerBookingSet(complete=False, identity_current=False, reason=CUSTOMER_UUID_MISMATCH)
 
-    rows, reason, disposition, pages_read = await _collect_customer_history(
-        reader, customer_uuid=customer_uuid, paced=paced, guard=guard
-    )
-    if rows is None:
+    pages = await _collect_customer_history(reader, customer_uuid=customer_uuid, paced=paced, guard=guard)
+    if pages.rows is None:
         return CustomerBookingSet(
             complete=False,
             identity_current=True,
-            reason=reason,
-            disposition=disposition,
-            pages_read=pages_read,
+            reason=pages.reason,
+            disposition=pages.disposition,
+            pages_read=pages.pages_read,
         )
     return CustomerBookingSet(
         complete=True,
         identity_current=True,
-        bookings=tuple(rows.values()),
+        bookings=tuple(pages.rows.values()),
         disposition=LiveProofDisposition.READY,
-        pages_read=pages_read,
+        pages_read=pages.pages_read,
     )
 
 
@@ -737,19 +770,24 @@ async def prove_customer_booking_history(
     was true when the preview was created, so it is both the cutoff the rule is
     applied against and the moment the read is recorded at.
     """
-    facts = await prove_first_visit_composition(
-        reader,
-        expected_booking_uuid=expected_booking_uuid,
-        location=location,
-        period_start=period_start,
-        period_end=period_end,
-        cutoff=now,
-        checked_at=now,
-        owner_check=owner_check,
-        contact_check=contact_check,
-        pause=pause,
-        pause_sec=pause_sec,
-    )
+    with count_read_attempts() as attempts:
+        facts = await prove_first_visit_composition(
+            reader,
+            expected_booking_uuid=expected_booking_uuid,
+            location=location,
+            period_start=period_start,
+            period_end=period_end,
+            cutoff=now,
+            checked_at=now,
+            owner_check=owner_check,
+            contact_check=contact_check,
+            pause=pause,
+            pause_sec=pause_sec,
+        )
+    # Injected readers may not use the native transport. Their call count by
+    # itself cannot distinguish a real attempt from a pre-wire refusal.
+    if attempts():
+        facts = replace(facts, requests_started=attempts())
     return CustomerLiveProof(
         source_booking_current=facts.source_booking_current,
         customer_identity_current=facts.customer_identity_current,
@@ -839,15 +877,13 @@ class FirstVisitHistoryFacts:
     # its third page was very much asked.
     #
     # ``None`` is "nobody counted", which is NOT zero. Only a caller that
-    # actually watches the transport reports a number here; the §44.4 re-check
-    # does not, and defaulting it to zero made every re-checked row — including
-    # rows whose history had just been read in full — print "no requests were
-    # made for this row".
+    # actually watches the transport reports a number here.
     requests_started: int | None = None
-    # Which system the deciding fact came from. ``local`` for a refusal the local
-    # chain reached without any HTTP at all, ``unchecked`` for a row nothing was
-    # read for, ``easyweek`` for everything the provider answered.
+    # Source of the deciding evidence, independent of earlier successful GETs.
     fact_source: str | None = FACT_SOURCE_EASYWEEK
+    # Did the provider answer the deciding stage (rather than a prior GET)?
+    response_received: bool = True
+    http_status: int | None = None
 
     @property
     def ready(self) -> bool:
@@ -883,6 +919,8 @@ class FirstVisitHistoryFacts:
             "pages_read": self.pages_read,
             "requests_started": self.requests_started,
             "fact_source": self.fact_source,
+            "response_received": self.response_received,
+            "http_status": self.http_status,
             "checked_at": self.checked_at.isoformat() if self.checked_at is not None else None,
         }
 
@@ -909,18 +947,28 @@ def local_refusal_facts(
         future_booking=FutureBookingState.UNCHECKED,
         requests_started=0,
         fact_source=FACT_SOURCE_LOCAL,
+        response_received=False,
         checked_at=checked_at,
     )
 
 
+def read_error_http_status(exc: BaseException) -> int | None:
+    """Status of an actual HTTP response, including a refused retry wait."""
+    return exc.status_code if isinstance(exc, (EasyWeekError, WorkspacePaused)) else None
+
+
+def read_error_fact_source(exc: BaseException) -> str | None:
+    """Where this failure was decided, regardless of earlier successful reads."""
+    if isinstance(exc, EasyWeekProtocolError) or read_error_http_status(exc) is not None:
+        return FACT_SOURCE_EASYWEEK
+    if isinstance(exc, (EasyWeekConfigError, QuotaExhausted)):
+        return FACT_SOURCE_UNCHECKED
+    return None
+
+
 def _facts_from_read_error(exc: Exception, *, stage: str, checked_at: datetime) -> FirstVisitHistoryFacts:
-    """A provider response and an unanswered request leave different evidence."""
     proof = _api_refusal(exc, stage=stage)
-    source = None
-    if isinstance(exc, EasyWeekProtocolError) or (isinstance(exc, EasyWeekError) and exc.status_code is not None):
-        source = FACT_SOURCE_EASYWEEK
-    elif isinstance(exc, (EasyWeekConfigError, QuotaExhausted)):
-        source = FACT_SOURCE_UNCHECKED
+    source = read_error_fact_source(exc)
     return FirstVisitHistoryFacts(
         disposition=proof.disposition,
         reason=proof.reason,
@@ -933,6 +981,8 @@ def _facts_from_read_error(exc: Exception, *, stage: str, checked_at: datetime) 
         # On a later call its own count would omit the earlier booking read.
         requests_started=exc.attempts if stage == "source" and isinstance(exc, EasyWeekError) else None,
         fact_source=source,
+        response_received=source == FACT_SOURCE_EASYWEEK,
+        http_status=read_error_http_status(exc),
         checked_at=checked_at,
     )
 
@@ -992,6 +1042,8 @@ async def prove_first_visit_composition(
             return FirstVisitHistoryFacts(
                 disposition=LiveProofDisposition.PERMANENT_REFUSAL,
                 reason=owner_reason,
+                fact_source=FACT_SOURCE_LOCAL,
+                response_received=False,
                 source_booking_current=True,
                 checked_at=checked_at,
             )
@@ -1031,12 +1083,14 @@ async def prove_first_visit_composition(
         try:
             contact_verdict = await contact_check(source.customer_uuid, _customer_contact(customer_payload))
         except (EasyWeekError, QuotaExhausted, WorkspacePaused) as exc:
-            reason, disposition = classify_read_failure(exc, stage="customer")
-            contact_verdict = ContactVerdict(reason, disposition)
+            contact_verdict = ContactVerdict.from_read_error(exc, stage="lookup")
         if contact_verdict is not None:
             return FirstVisitHistoryFacts(
                 disposition=contact_verdict.disposition,
                 reason=contact_verdict.reason,
+                fact_source=contact_verdict.fact_source,
+                response_received=contact_verdict.fact_source == FACT_SOURCE_EASYWEEK,
+                http_status=contact_verdict.http_status,
                 source_booking_current=True,
                 # The card read back as the customer the booking names — but
                 # whether that customer is THIS row's is precisely what could not
@@ -1048,21 +1102,22 @@ async def prove_first_visit_composition(
                 checked_at=checked_at,
             )
 
-    rows_or_none, collect_reason, collect_disposition, pages_read = await _collect_customer_history(
-        reader, customer_uuid=source.customer_uuid, paced=paced
-    )
-    if rows_or_none is None:
+    pages = await _collect_customer_history(reader, customer_uuid=source.customer_uuid, paced=paced)
+    if pages.rows is None:
         return FirstVisitHistoryFacts(
-            disposition=collect_disposition,
-            reason=collect_reason or HISTORY_PAGINATION_INCOMPLETE,
+            disposition=pages.disposition,
+            reason=pages.reason or HISTORY_PAGINATION_INCOMPLETE,
             source_booking_current=True,
             customer_identity_current=True,
             history_complete=False,
-            pages_read=pages_read,
+            pages_read=pages.pages_read,
+            fact_source=pages.fact_source,
+            response_received=pages.fact_source == FACT_SOURCE_EASYWEEK,
+            http_status=pages.http_status,
             checked_at=checked_at,
         )
 
-    rows = rows_or_none
+    rows = pages.rows
     start = _as_utc(period_start)
     end = _as_utc(period_end)
     moment = _as_utc(cutoff)
@@ -1110,7 +1165,7 @@ async def prove_first_visit_composition(
             completed_visits_after_period=after,
             source_visit_in_period=source_in_period,
             future_booking=future_booking,
-            pages_read=pages_read,
+            pages_read=pages.pages_read,
             checked_at=checked_at,
         )
 

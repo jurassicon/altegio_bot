@@ -4440,7 +4440,7 @@ function historyCell(check) {{
                 : '<span class="badge bg-secondary">не проверено</span>')));
   const code = check.reason ? '<div class="text-muted"><code>' + escHtml(check.reason) + '</code></div>' : "";
   const at = check.checked_at
-    ? '<div class="text-muted">прочитано: ' + escHtml(String(check.checked_at)) + '</div>'
+    ? '<div class="text-muted">время проверки: ' + escHtml(String(check.checked_at)) + '</div>'
     : "";
   return badge + '<div>' + escHtml(String(check.summary || "")) + '</div>' + code + at;
 }}
@@ -5913,7 +5913,9 @@ def _history_check_cell(recipient: CampaignRecipient) -> str:
     )
     code = f'<div class="small text-muted"><code>{_esc(str(view["reason"]))}</code></div>' if view["reason"] else ""
     read_at = (
-        f'<div class="small text-muted">прочитано: {_esc(str(view["checked_at"]))}</div>' if view["checked_at"] else ""
+        f'<div class="small text-muted">время проверки: {_esc(str(view["checked_at"]))}</div>'
+        if view["checked_at"]
+        else ""
     )
     return f'{badge}<div class="small">{_esc(str(view["summary"]))}</div>{counts}{code}{read_at}'
 

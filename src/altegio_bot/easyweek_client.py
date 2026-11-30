@@ -44,7 +44,7 @@ import math
 import random
 import time
 import uuid as uuid_module
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -125,6 +125,26 @@ _retry_barrier: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("e
 # asked of EasyWeek for this row" and "how much of the allowance did it cost".
 _attempt_observer: ContextVar[Callable[[], None] | None] = ContextVar("easyweek_attempt_observer", default=None)
 
+
+@contextmanager
+def count_read_attempts() -> Iterator[Callable[[], int]]:
+    """Count actual GETs in one proof, forwarding to any enclosing observer."""
+    outer = _attempt_observer.get()
+    count = 0
+
+    def record() -> None:
+        nonlocal count
+        count += 1
+        if outer is not None:
+            outer()
+
+    token = _attempt_observer.set(record)
+    try:
+        yield lambda: count
+    finally:
+        _attempt_observer.reset(token)
+
+
 # Called with every ``Retry-After`` this client is told, in seconds, whether or
 # not it then waits on it. A workspace that says "come back in a minute" is
 # saying it to the KEY, not to one request: the caller uses this to hold back
@@ -135,7 +155,7 @@ _retry_after_observer: ContextVar[Callable[[float], None] | None] = ContextVar(
 )
 
 # Suspend the calling preview's per-customer timer during a provider-ordered delay.
-_pause_observer: ContextVar[Callable[[], AbstractContextManager[None]] | None] = ContextVar(
+_pause_observer: ContextVar[Callable[[int | None, bool], AbstractAsyncContextManager[None]] | None] = ContextVar(
     "easyweek_pause_observer", default=None
 )
 
@@ -589,7 +609,7 @@ class EasyWeekClient:
         *,
         on_attempt: Callable[[], None] | None = None,
         on_retry_after: Callable[[float], None] | None = None,
-        on_pause: Callable[[], AbstractContextManager[None]] | None = None,
+        on_pause: Callable[[int | None, bool], AbstractAsyncContextManager[None]] | None = None,
     ) -> Iterator[None]:
         """Watch this task's requests: each transport attempt, each Retry-After.
 
@@ -659,6 +679,7 @@ class EasyWeekClient:
         last_error: EasyWeekError | None = None
 
         for attempt in range(1, self._max_attempts + 1):
+            retry_after = None
             barrier = _retry_barrier.get()
             if attempt > 1 and barrier is not None:
                 # After the delay and before the repeat request, so a caller
@@ -749,15 +770,10 @@ class EasyWeekClient:
                         attempts=attempt,
                         retry_after=retry_after,
                     )
-                if attempt < self._max_attempts:
-                    # Only reached for a delay this client will wait for: a
-                    # longer one has already abandoned the attempt above.
-                    if retry_after is not None:
-                        await self._wait_retry_after(retry_after)
-                        continue
 
             if attempt < self._max_attempts:
-                await self._sleep(_backoff_delay(attempt))
+                delay = retry_after if retry_after is not None else _backoff_delay(attempt)
+                await self._wait_before_retry(delay, last_error.status_code, mandatory=retry_after is not None)
 
         assert last_error is not None  # loop always sets it before exhausting
         logger.error(
@@ -768,13 +784,13 @@ class EasyWeekClient:
         )
         raise last_error
 
-    async def _wait_retry_after(self, seconds: float) -> None:
-        """Exclude a mandatory provider delay from a preview's per-customer timer."""
+    async def _wait_before_retry(self, seconds: float, status_code: int | None, *, mandatory: bool) -> None:
+        """Allow the caller to stop waiting if another request learns of a longer pause."""
         pause = _pause_observer.get()
         if pause is None:
             await self._sleep(seconds)
         else:
-            with pause():
+            async with pause(status_code, mandatory):
                 await self._sleep(seconds)
 
     @staticmethod

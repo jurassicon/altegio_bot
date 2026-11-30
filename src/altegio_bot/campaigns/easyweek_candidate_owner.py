@@ -82,6 +82,7 @@ from altegio_bot.campaigns.easyweek_customer_history import (
     CANDIDATE_CONTACT_NOT_CONFIRMED,
     CANDIDATE_IDENTITY_AMBIGUOUS,
     CANDIDATE_IDENTITY_LISTING_INCOMPLETE,
+    FACT_SOURCE_LOCAL,
     SOURCE_BOOKING_OWNER_CHANGED,
     ContactVerdict,
     CustomerHistoryReader,
@@ -215,11 +216,11 @@ async def contact_route_local_refusal(
 ) -> ContactVerdict | None:
     """Check local conflicts before the caller closes its short read transaction."""
     if numeric_customer_id is None:
-        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
+        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS, fact_source=FACT_SOURCE_LOCAL)
     contact = normalize_phone_candidate(captured_contact)
     if contact is None:
         # Nothing was independently captured, so there is no second route.
-        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
+        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS, fact_source=FACT_SOURCE_LOCAL)
     if await phone_identity_conflict(
         session,
         phone=contact,
@@ -227,7 +228,7 @@ async def contact_route_local_refusal(
         customer_uuid=observed_customer_uuid,
     ):
         # A number two numeric customers share identifies neither of them.
-        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
+        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS, fact_source=FACT_SOURCE_LOCAL)
     return None
 
 
@@ -245,7 +246,9 @@ def contact_route_lookup_refusal(
         if lookup.detail == DETAIL_TRANSPORT:
             # EasyWeek did not answer. A temporary inability to read, which is a
             # different thing to report and a different thing to do next.
-            return ContactVerdict(API_RETRYABLE_UNCERTAINTY, LiveProofDisposition.RETRYABLE_UNCERTAINTY)
+            return ContactVerdict(
+                API_RETRYABLE_UNCERTAINTY, LiveProofDisposition.RETRYABLE_UNCERTAINTY, fact_source=None
+            )
         return ContactVerdict(CANDIDATE_IDENTITY_LISTING_INCOMPLETE, LiveProofDisposition.RETRYABLE_UNCERTAINTY)
     if lookup.outcome not in _IDENTIFYING_LOOKUP_OUTCOMES or lookup.match_count != 1 or lookup.uuid is None:
         # Ambiguous, absent, or a number this contract cannot read at all.

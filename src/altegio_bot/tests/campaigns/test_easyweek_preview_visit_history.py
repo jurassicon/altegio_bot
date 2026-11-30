@@ -751,6 +751,50 @@ async def test_a_branch_removed_after_segmentation_records_zero_requests(session
     assert run.meta["live_history_check"]["coverage"]["history_not_attempted"] == 1
 
 
+@pytest.mark.parametrize("boundary,expected_reads", [("owner_binding_verdict", 1), ("contact_route_local_refusal", 2)])
+async def test_local_database_outage_after_booking_read_keeps_each_rows_evidence(
+    session_maker, monkeypatch, boundary, expected_reads
+) -> None:
+    from altegio_bot.ops.campaigns_api import _recipient_dict
+    from altegio_bot.ops.router import _history_check_cell
+
+    people = [await _earned(session_maker, index) for index in (1, 2, 3)]
+    api = _world(*[(person, START, LOCATION_UUID) for person in people])
+    original = getattr(preview_history, boundary)
+
+    async def read(session, **identity):
+        if identity["numeric_customer_id"] != people[0].customer_id:
+            raise ConnectionRefusedError("synthetic local database failure")
+        return await original(session, **identity)
+
+    # One completed candidate, one local connection refusal, then a waiting row
+    # which must get its own eligibility decision. No scheduling assumptions.
+    monkeypatch.setattr(preview_history, "MAX_CONCURRENT_CANDIDATE_READS", 1)
+    monkeypatch.setattr(preview_history, boundary, read)
+    run = await _preview(session_maker, monkeypatch, api)
+    ready, *unproven = await _rows(session_maker, run.id)
+    assert ready.client_id == people[0].client_id and ready.status == "candidate"
+    assert run.candidates_count == 1 and len(unproven) == 2
+    reason = "easyweek_campaign_local_database_unavailable"
+    for row in unproven:
+        assert row.status == "skipped" and row.excluded_reason == reason
+        view = _recipient_dict(row)["history_check"]
+        assert view["reason"] == reason
+        assert view["attempted"] is True and view["requests_started"] == expected_reads
+        assert view["fact_source"] == "local" and view["response_received"] is False
+        assert not view["proven_exclusion"] and not view["verified"]
+        assert view["completed_visits_total"] is None
+        assert "локальн" in view["reason_text"]
+        assert view["reason_text"] in _history_check_cell(row)
+    assert api.booking_calls == [str(p.booking_uuid) for p in people]
+    assert len(api.history_calls) == 1
+    live = run.meta["live_history_check"]
+    assert live["reason_counts"] == {reason: 2}
+    assert live["coverage"]["history_checked_candidates"] == 3
+    assert live["coverage"]["history_verified_first_visit"] == 1
+    assert live["coverage"]["history_unverified_candidates"] == 2
+
+
 async def test_an_incomplete_pagination_is_not_an_empty_history(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
     """A page that does not match its own declared total makes the set unusable."""
     person = await _earned(session_maker, 1)
@@ -843,6 +887,10 @@ async def test_the_phase_deadline_withholds_what_it_could_not_read(
     facts = _facts(rows[second.client_id])
     assert facts["completed_visits_total"] is None
     assert facts["requests_started"] == 1
+    view = preview_history.history_check_view(facts)
+    assert view["fact_source"] is None
+    assert view["response_received"] is False and view["http_status"] is None
+    assert "ответа EasyWeek нет" in view["summary"]
     blocked.set()
 
 
@@ -1269,3 +1317,52 @@ def test_historical_incomplete_check_without_attempt_evidence_is_unknown() -> No
     assert view["requests_started"] is None
     assert view["attempted"] is None
     assert view["stage"] == "unverified"
+
+
+@pytest.mark.parametrize(
+    "reason,changes,expected",
+    [
+        (API_CONFIGURATION_UNAVAILABLE, {}, (None, None, None)),
+        (REGISTRY_UNAVAILABLE, {}, (False, "unchecked", False)),
+        ("easyweek_campaign_booking_not_found", {}, (True, "easyweek", True)),
+        (API_RETRYABLE_UNCERTAINTY, {"source_booking_current": True}, (True, None, None)),
+        (API_RETRYABLE_UNCERTAINTY, {"pages_read": 1}, (True, None, None)),
+        (
+            API_CONFIGURATION_UNAVAILABLE,
+            {"requests_started": 0, "fact_source": "unchecked"},
+            (False, "unchecked", False),
+        ),
+    ],
+)
+def test_read_historical_5b8e86c_serializer_without_rewriting_row(reason, changes, expected):
+    from altegio_bot.ops.campaigns_api import _recipient_dict
+    from altegio_bot.ops.router import _history_check_cell
+
+    # Exact keys/defaults emitted by 5b8e86c's as_safe_dict, including the
+    # misleading default 'easyweek' even when the client never opened.
+    stored = {
+        "disposition": "permanent_refusal" if reason != API_RETRYABLE_UNCERTAINTY else "retryable_uncertainty",
+        "reason": reason,
+        "source_booking_current": False,
+        "customer_identity_current": False,
+        "history_complete": False,
+        "completed_visits_total": None,
+        "completed_visits_before_period": None,
+        "completed_visits_in_period": None,
+        "completed_visits_after_period": None,
+        "source_visit_in_period": None,
+        "future_booking": "unchecked",
+        "pages_read": 0,
+        "requests_started": None,
+        "fact_source": "easyweek",
+        "checked_at": "2026-11-28T12:00:00+00:00",
+        **changes,
+    }
+    original = dict(stored)
+    row = CampaignRecipient(status="skipped", excluded_reason=reason, meta={PREVIEW_HISTORY_META_KEY: stored})
+    view = _recipient_dict(row)["history_check"]
+    assert (view["attempted"], view["fact_source"]) == expected[:2]
+    assert view["response_received"] is expected[2]
+    if expected[0] is None:
+        assert "неизвестно, выполнялся ли запрос" in _history_check_cell(row).lower()
+    assert stored == original

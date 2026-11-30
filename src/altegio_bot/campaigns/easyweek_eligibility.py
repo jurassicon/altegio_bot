@@ -20,6 +20,7 @@ from altegio_bot.campaigns.easyweek_candidate_owner import (
 from altegio_bot.campaigns.easyweek_customer_history import (
     CANDIDATE_IDENTITY_AMBIGUOUS,
     FACT_SOURCE_LOCAL,
+    FACT_SOURCE_UNCHECKED,
     ContactVerdict,
     CustomerHistoryReader,
     FutureBookingState,
@@ -520,7 +521,7 @@ async def evaluate_recipient(
             # §44.2's route needs the workspace's own answer about who holds the
             # captured number. A reader that cannot ask is not a licence to skip
             # the question: the route then simply does not succeed.
-            return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
+            return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS, fact_source=FACT_SOURCE_UNCHECKED)
         contact = normalize_phone_candidate(captured)
         assert contact is not None  # the local half refuses an unusable number
         return contact_route_lookup_refusal(

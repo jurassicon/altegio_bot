@@ -23,6 +23,10 @@ from altegio_bot.campaigns.easyweek_customer_history import (
     API_CONFIGURATION_UNAVAILABLE,
     API_RETRYABLE_UNCERTAINTY,
     API_THROTTLED,
+    CANDIDATE_IDENTITY_AMBIGUOUS,
+    CANDIDATE_IDENTITY_LISTING_INCOMPLETE,
+    CUSTOMER_NOT_FOUND,
+    HISTORY_UNREADABLE,
 )
 from altegio_bot.campaigns.easyweek_eligibility import (
     BOOKING_CANCELED,
@@ -822,28 +826,51 @@ async def test_preflight_classifies_api_without_writes_or_attempts(
 
 
 @pytest.mark.parametrize(
-    ("status", "reason"),
-    [(404, BOOKING_NOT_FOUND), (429, API_THROTTLED), (None, API_RETRYABLE_UNCERTAINTY)],
-    ids=["not-found", "throttled", "transport-timeout"],
+    ("stage", "not_found_reason"),
+    [
+        ("booking", BOOKING_NOT_FOUND),
+        ("card", CUSTOMER_NOT_FOUND),
+        ("lookup", CANDIDATE_IDENTITY_LISTING_INCOMPLETE),
+        ("history", HISTORY_UNREADABLE),
+    ],
 )
+@pytest.mark.parametrize("status", [404, 429, None], ids=["not-found", "throttled", "transport-timeout"])
 async def test_recheck_distinguishes_http_refusals_from_an_unanswered_request(
-    session_maker, monkeypatch: pytest.MonkeyPatch, status: int | None, reason: str
+    session_maker, monkeypatch: pytest.MonkeyPatch, stage: str, not_found_reason: str, status: int | None
 ) -> None:
     run = await _preview(session_maker, monkeypatch)
+    stages = ["booking", "card", "lookup", "history"]
+    paths = [f"/bookings/{BOOKING_UUID}", f"/customers/{CUSTOMER_UUID}", "/customers", "/bookings"]
     requests = []
+    card = {"uuid": str(CUSTOMER_UUID), "phone": CLIENT_PHONE, "first_name": "Fixture"}
+    responses = {
+        "booking": _api(),
+        "card": card,
+        "lookup": {"data": [card], "meta": {"current_page": 1, "last_page": 1, "total": 1}},
+    }
 
     def respond(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
+        assert request.method == "GET"
+        current = next(
+            stage_name for stage_name, path in zip(stages, paths, strict=True) if request.url.path.endswith(path)
+        )
+        requests.append(current)
+        if current != stage:
+            return httpx.Response(200, json=responses[current])
         if status is None:
             raise httpx.ReadTimeout("synthetic timeout", request=request)
         return httpx.Response(status, headers={"Retry-After": "3600"} if status == 429 else {})
+
+    async def no_delay(_: float) -> None:
+        pass
 
     async with (
         EasyWeekClient(
             api_key="fixture-key",
             workspace_slug="fixture",
             transport=httpx.MockTransport(respond),
-            max_attempts=1,
+            max_attempts=2,
+            sleep=no_delay,
         ) as reader,
         session_maker() as session,
     ):
@@ -858,12 +885,67 @@ async def test_recheck_distinguishes_http_refusals_from_an_unanswered_request(
             client_reader=reader,
             now=NOW,
         )
-    assert [r.method for r in requests] == ["GET"]
+    expected = stages[: stages.index(stage) + 1]
+    if status is None:
+        expected.append(stage)  # The timeout retries once at the actual transport boundary.
+    assert requests == expected
     assert not result.live_guard_ready
-    assert result.origin_reason == reason
+    assert result.origin_reason == {404: not_found_reason, 429: API_THROTTLED, None: API_RETRYABLE_UNCERTAINTY}[status]
     view = preview_history.history_check_view(result.history_facts)
     assert view is not None and view["attempted"] is True
     assert result.origin_source == view["fact_source"] == ("easyweek" if status is not None else None)
+    assert result.history_facts["requests_started"] == view["requests_started"] == len(requests)
+    assert result.history_facts["response_received"] is view["response_received"] is (status is not None)
+    assert view["http_status"] == status
+    assert f"Запросов к EasyWeek по этой строке — {len(requests)}." in view["summary"]
+    assert (f"HTTP {status}" if status is not None else "ответа EasyWeek нет") in view["summary"]
+
+
+async def test_recheck_reports_local_contact_conflict_after_booking_and_card_gets(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = await _preview(session_maker, monkeypatch)
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path.endswith(f"/bookings/{BOOKING_UUID}"):
+            return httpx.Response(200, json=_api())
+        assert request.url.path.endswith(f"/customers/{CUSTOMER_UUID}")
+        return httpx.Response(200, json={"uuid": str(CUSTOMER_UUID), "phone": CLIENT_PHONE})
+
+    async with (
+        EasyWeekClient(
+            api_key="fixture-key", workspace_slug="fixture", transport=httpx.MockTransport(respond)
+        ) as reader,
+        session_maker() as session,
+    ):
+        session.add(
+            Client(
+                provider=PROVIDER_EASYWEEK,
+                company_id=OTHER_COMPANY_ID,
+                altegio_client_id=CUSTOMER_ID + 1,
+                phone_e164=CLIENT_PHONE,
+                raw={},
+            )
+        )
+        await session.flush()
+        recipient = await session.scalar(select(CampaignRecipient).where(CampaignRecipient.campaign_run_id == run.id))
+        result = await evaluate_recipient(
+            session,
+            run=run,
+            recipient=recipient,
+            registry=_registry(),
+            allowed_categories_raw=json.dumps(["Wimpernverlängerung"]),
+            client_reader=reader,
+            now=NOW,
+        )
+    assert len(requests) == 2 and not result.live_guard_ready
+    assert result.origin_reason == CANDIDATE_IDENTITY_AMBIGUOUS
+    view = preview_history.history_check_view(result.history_facts)
+    assert result.origin_source == view["fact_source"] == "local"
+    assert view["requests_started"] == 2 and view["response_received"] is False
+    assert "по локальным данным" in view["summary"] and "без запросов" not in view["summary"]
 
 
 async def test_preflight_success_is_partial_truncatable_and_never_send_ready(

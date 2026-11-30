@@ -490,6 +490,7 @@ async def _verify_easyweek_candidates(
                 reason=REGISTRY_UNAVAILABLE,
                 requests_started=0,
                 fact_source=FACT_SOURCE_UNCHECKED,
+                response_received=False,
                 checked_at=outcome.finished_at,
             )
             outcome.facts[client_id] = facts
