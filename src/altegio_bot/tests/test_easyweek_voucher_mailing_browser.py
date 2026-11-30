@@ -2297,6 +2297,58 @@ async def test_a_refused_check_shows_every_row_with_its_own_reason(
     assert_no_page_errors(page)
 
 
+@pytest.mark.parametrize("status", [429, 503, None], ids=["429", "503", "transport-timeout"])
+async def test_retryable_voucher_check_reports_the_same_response_in_ops_and_json(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, monkeypatch, status
+):
+    import httpx
+
+    from altegio_bot.easyweek_client import CANONICAL_API_BASE_URL, EasyWeekClient
+    from altegio_bot.tests.easyweek_voucher_delivery_fixtures import BOOKING_UUID, seed_recipient
+
+    monkeypatch.setattr(settings_module.settings, "easyweek_allowed_service_categories", '["Wimpernverlängerung"]')
+    run_id, _ = await seed_recipient(session_maker)
+    await seed_template_and_sender(session_maker)
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        if status is None:
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
+        return httpx.Response(status)
+
+    async with EasyWeekClient(
+        api_key="synthetic",
+        workspace_slug="synthetic",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(respond),
+        sleep=lambda _: asyncio.sleep(0),
+        max_attempts=3,
+    ) as client:
+        transports.use(reader=client)
+        await page.goto(f"/ops/voucher-mailings/prepare?preview_run_id={run_id}")
+        async with page.expect_response("**/api/composition") as pending:
+            await page.click("#btn-load")
+        response = await pending.value
+        (row,) = (await response.json())["recipients"]
+        await page.wait_for_selector("#composition-table")
+
+    assert len(paths) == 3 and all(path.endswith(str(BOOKING_UUID)) for path in paths)
+    facts = row["history_check"]
+    assert row["origin_reason"] == facts["reason"] == "easyweek_campaign_api_retryable_uncertainty"
+    assert facts["requests_started"] == 3 and facts["http_status"] == status
+    assert facts["response_received"] is (status is not None)
+    table = await page.inner_text("#composition-table")
+    assert facts["summary"] in table and facts["reason_text"] in table
+    if status is None:
+        assert "ответа EasyWeek нет" in table and "HTTP " not in table
+    else:
+        assert f"HTTP {status}" in table
+        assert "не ответил" not in table and "ответа EasyWeek нет" not in table
+    assert await page.is_hidden("#freeze-panel")
+    assert_no_page_errors(page)
+
+
 async def test_a_hostile_name_is_shown_as_text_in_the_browser(
     session_maker, production_configuration, binding_key, executor_enabled, page, transports
 ):

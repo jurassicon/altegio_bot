@@ -34,10 +34,13 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_customer_history import (
+    BOOKING_UUID_MISMATCH,
     FACT_SOURCE_EASYWEEK,
+    SOURCE_BOOKING_MALFORMED,
     SOURCE_BOOKING_OWNER_CHANGED,
     SOURCE_CUSTOMER_UUID_UNPROVEN,
     ContactVerdict,
+    read_booking_binding,
 )
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader, FutureBookingState, evaluate_recipient
 from altegio_bot.campaigns.easyweek_voucher_delivery.identity import (
@@ -192,14 +195,7 @@ def _canonical(value: object) -> str | None:
 
 
 def _booking_customer_uuid(payload: object, *, expected_booking_uuid: uuid_module.UUID) -> str | None:
-    """The customer this booking names, or ``None``.
-
-    A minimal, strict projection on top of an already-proven booking: the body
-    must be the booking we asked for, and it must carry a canonical customer
-    uuid. The heavy proof — location, cancellation, service count, whole
-    history — has already happened in ``evaluate_recipient``; this only answers
-    *which customer the voucher belongs to*, and refuses to guess.
-    """
+    """Return the normalized owner UUID for the webhook identity lookup."""
     if not isinstance(payload, dict):
         return None
     inner = payload.get("data")
@@ -511,8 +507,14 @@ async def prove_recipient(
             )
 
     proof = earlier.with_additional_attempts(final_attempts())
-    customer_uuid = _booking_customer_uuid(payload, expected_booking_uuid=booking_uuid)
-    same_owner = customer_uuid is not None and customer_uuid == str(result.proven_customer_uuid)
+    binding = read_booking_binding(payload.get("data", payload) if isinstance(payload, dict) else payload)
+    if binding.booking_uuid != booking_uuid:
+        checks["source_booking_current"] = False
+        checks["customer_uuid_proven"] = False
+        reason = SOURCE_BOOKING_MALFORMED if binding.booking_uuid is None else BOOKING_UUID_MISMATCH
+        return proof.refuse_after_history(SOURCE_BOOKING_NOT_CURRENT, ContactVerdict(reason))
+    customer_uuid = binding.customer_uuid
+    same_owner = customer_uuid is not None and customer_uuid == result.proven_customer_uuid
     checks["customer_uuid_proven"] = same_owner
     if not same_owner:
         return proof.refuse_after_history(
@@ -525,7 +527,7 @@ async def prove_recipient(
         proven=True,
         recipient_basis=VOUCHER_DELIVERY_BASIS_EARNED,
         proven_at=now,
-        easyweek_customer_uuid=customer_uuid,
+        easyweek_customer_uuid=str(customer_uuid),
         source_booking_uuid=str(booking_uuid),
         company_id=recipient.company_id,
         destination_phone=destination,

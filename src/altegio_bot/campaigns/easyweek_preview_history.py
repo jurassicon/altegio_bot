@@ -71,6 +71,7 @@ from altegio_bot.campaigns.easyweek_candidate_owner import (
 from altegio_bot.campaigns.easyweek_customer_history import (
     API_CONFIGURATION_UNAVAILABLE,
     API_QUOTA_EXHAUSTED,
+    API_RETRYABLE_UNCERTAINTY,
     API_THROTTLED,
     BOOKING_CANCELED,
     BOOKING_LOCATION_MISMATCH,
@@ -85,6 +86,12 @@ from altegio_bot.campaigns.easyweek_customer_history import (
     FACT_SOURCE_EASYWEEK,
     FACT_SOURCE_LOCAL,
     FACT_SOURCE_UNCHECKED,
+    HISTORY_DUPLICATE_BOOKING_UUID,
+    HISTORY_IDENTITY_MISMATCH,
+    HISTORY_PAGINATION_INCOMPLETE,
+    HISTORY_PAGINATION_INCONSISTENT,
+    HISTORY_PAGINATION_UNBOUNDED,
+    HISTORY_ROW_MALFORMED,
     HISTORY_SOURCE_BOOKING_STATE_MISMATCH,
     SOURCE_BOOKING_NOT_COMPLETED,
     SOURCE_BOOKING_OWNER_CHANGED,
@@ -103,6 +110,7 @@ from altegio_bot.campaigns.easyweek_eligibility import REGISTRY_UNAVAILABLE
 from altegio_bot.campaigns.easyweek_read_quota import (
     QuotaExhausted,
     QuotaLimitedReader,
+    ReadProgress,
     ReadQuota,
     WorkspacePaused,
     workspace_read_quota,
@@ -425,26 +433,6 @@ class _ReadBudget:
             return
 
 
-class _Attempts:
-    """How many requests really went out for one candidate.
-
-    A number, not a wrapper. It used to be a reader that counted its own CALLS,
-    which answers a different question: a call the quota refused before it
-    reached the network looked like a request, and three attempts the client made
-    behind one call looked like one. So the client reports each request as it
-    hands it to the transport — its own repeats included — and this holds the
-    tally for the row the reads belong to.
-    """
-
-    __slots__ = ("count",)
-
-    def __init__(self) -> None:
-        self.count = 0
-
-    def record(self) -> None:
-        self.count += 1
-
-
 def _count(outcome: PreviewHistoryOutcome, facts: FirstVisitHistoryFacts) -> None:
     outcome.coverage["history_candidates"] += 1
     # Decided by whether a request actually started for THIS row, not by which
@@ -518,17 +506,16 @@ async def verify_preview_candidates(
     timed_out = False
     shared = _slots()
     facts: dict[int, FirstVisitHistoryFacts] = {}
-    # How many requests each row actually made, readable even for a row whose
-    # task was cancelled when the phase ran out of budget: such a task never
-    # reaches its own bookkeeping, and the count would otherwise be lost exactly
-    # where it matters most.
-    counters: dict[int, _Attempts] = {}
-
-    async def pause_before_read(seconds: float) -> None:
-        async with permits.waiting_to_read(quota_deadline):
-            await sleeper(seconds)
+    # Retain transport and queue state even when the phase cancels the task.
+    progress_by_client = {candidate.client_id: ReadProgress() for candidate in ordered}
 
     async def one(opened: CustomerHistoryReader, candidate: PreviewCandidate) -> None:
+        progress = progress_by_client[candidate.client_id]
+
+        async def pause_before_read(seconds: float) -> None:
+            async with permits.waiting_to_read(quota_deadline, progress):
+                await sleeper(seconds)
+
         # §44.2 in two stages. The first needs only the local database and runs
         # before the card is read; the second needs the card's own number and
         # runs before any history page. A candidate the first stage PROVED skips
@@ -564,14 +551,12 @@ async def verify_preview_candidates(
         # preview's capacity, which is the capacity it is competing for anyway.
         async with AsyncExitStack() as slots:
             try:
-                async with permits.waiting_to_read(quota_deadline):
+                async with permits.waiting_to_read(quota_deadline, progress):
                     await slots.enter_async_context(local)
                     await slots.enter_async_context(shared)
             except WorkspacePaused:
                 facts[candidate.client_id] = _not_attempted(API_THROTTLED, checked_at=utcnow())
                 return
-            attempts = _Attempts()
-            counters[candidate.client_id] = attempts
             # The budget is built before the reader so the reader can stand it
             # down, and armed below once the timeout exists.
             budget = _ReadBudget(asyncio.get_running_loop().time)
@@ -580,7 +565,7 @@ async def verify_preview_candidates(
                 quota=permits,
                 deadline=quota_deadline,
                 budget=budget,
-                on_attempt=attempts.record,
+                progress=progress,
             )
             try:
                 async with asyncio.timeout(PER_CANDIDATE_TIMEOUT_SECONDS) as reading:
@@ -601,14 +586,14 @@ async def verify_preview_candidates(
                         pause=pause_before_read,
                         pause_sec=READ_PAUSE_SECONDS,
                     )
-                result = replace(result, requests_started=attempts.count)
+                result = replace(result, requests_started=progress.count)
             except LocalDatabaseUnavailable:
                 result = FirstVisitHistoryFacts(
                     disposition=LiveProofDisposition.RETRYABLE_UNCERTAINTY,
                     reason=LOCAL_DATABASE_UNAVAILABLE,
                     source_booking_current=True,
                     checked_at=utcnow(),
-                    requests_started=attempts.count,
+                    requests_started=progress.count,
                     fact_source=FACT_SOURCE_LOCAL,
                     response_received=False,
                 )
@@ -617,9 +602,9 @@ async def verify_preview_candidates(
                 # had started and did not finish are an unknown answer; a row
                 # the reads never reached was never asked about.
                 result = _not_attempted(
-                    HISTORY_CHECK_TIMED_OUT if attempts.count else HISTORY_CHECK_NOT_ATTEMPTED,
+                    HISTORY_CHECK_TIMED_OUT if progress.count else HISTORY_CHECK_NOT_ATTEMPTED,
                     checked_at=utcnow(),
-                    requests_started=attempts.count,
+                    requests_started=progress.count,
                 )
             except (QuotaExhausted, EasyWeekError) as exc:
                 # A shared pause can interrupt the pacing between reads. Only
@@ -630,7 +615,7 @@ async def verify_preview_candidates(
                     disposition=disposition,
                     reason=reason,
                     checked_at=utcnow(),
-                    requests_started=attempts.count,
+                    requests_started=progress.count,
                     fact_source=source,
                     response_received=source == FACT_SOURCE_EASYWEEK,
                     http_status=read_error_http_status(exc),
@@ -671,19 +656,29 @@ async def verify_preview_candidates(
     checked_at = utcnow()
     for candidate in ordered:
         result = facts.get(candidate.client_id)
+        progress = progress_by_client[candidate.client_id]
         if result is None:
             # No verdict of its own: either the phase never reached this row, or
             # its task was cancelled part-way when the budget ran out. The
             # request count tells the two apart, and that is the difference
             # between "nobody asked" and "we asked and never found out".
-            started = counters[candidate.client_id].count if candidate.client_id in counters else 0
-            if not started and permits.pause_outlasts(quota_deadline):
+            started = progress.count
+            if progress.cooldown_while_queued or (not started and permits.pause_outlasts(quota_deadline)):
                 reason = API_THROTTLED
             elif started:
                 reason = HISTORY_CHECK_TIMED_OUT
             else:
                 reason = HISTORY_CHECK_DEADLINE if timed_out else HISTORY_CHECK_NOT_ATTEMPTED
             result = _not_attempted(reason, checked_at=checked_at, requests_started=started)
+        if progress.retry_status is not None and (
+            result.reason in (API_QUOTA_EXHAUSTED, HISTORY_CHECK_TIMED_OUT)
+            or (result.reason == API_THROTTLED and not progress.own_retry_after_blocks)
+        ):
+            # This row received a response, then a local limit stopped the
+            # repeat. A real second GET would have cleared the first status.
+            result = replace(
+                result, response_received=True, http_status=progress.retry_status, fact_source=FACT_SOURCE_LOCAL
+            )
         outcome.facts[candidate.client_id] = result
         _count(outcome, result)
     outcome.finished_at = utcnow()
@@ -756,6 +751,7 @@ _REASON_TEXT: Final = {
     "easyweek_campaign_source_booking_changed_during_check": "Исходное бронирование изменилось между двумя проверками",
     "manual_recipient_local_client_ambiguous": "Локальные карточки не позволяют однозначно определить клиента",
     "easyweek_campaign_booking_uuid_mismatch": "Ответ относится к другому бронированию",
+    "customer_phone_unusable": "Номер телефона не подходит для поиска в EasyWeek",
     "easyweek_campaign_booking_location_mismatch": "Бронирование относится к другому филиалу",
     "easyweek_campaign_booking_not_found": "Бронирование не найдено в EasyWeek",
     "easyweek_campaign_booking_service_count_unproven": "Состав услуг бронирования не доказан",
@@ -771,7 +767,7 @@ _REASON_TEXT: Final = {
     "easyweek_campaign_history_row_malformed": "Строка истории не соответствует контракту",
     "easyweek_campaign_history_identity_mismatch": "В истории встретился другой клиент",
     "easyweek_campaign_history_duplicate_booking_uuid": "В истории повторяется одно бронирование",
-    "easyweek_campaign_api_retryable_uncertainty": "EasyWeek временно не ответил",
+    API_RETRYABLE_UNCERTAINTY: "Не удалось завершить чтение EasyWeek",
     "easyweek_campaign_api_configuration_unavailable": "Доступ к EasyWeek не настроен",
     REGISTRY_UNAVAILABLE: "Филиал отсутствует в серверном реестре",
     LOCAL_DATABASE_UNAVAILABLE: "Не удалось проверить владельца в локальной базе данных",
@@ -814,8 +810,8 @@ def _plural_visits(count: int) -> str:
     return "визитов"
 
 
-# These reasons require a specific booking/card response. The old serializer
-# also used a provider label for pre-read configuration failures and timeouts.
+# In 5b8e86c these reasons required a booking, card or history response.
+# A previous history page alone cannot establish that the next page answered.
 _LEGACY_RESPONSE_REASONS = frozenset(
     {
         BOOKING_CANCELED,
@@ -825,6 +821,12 @@ _LEGACY_RESPONSE_REASONS = frozenset(
         BOOKING_UUID_MISMATCH,
         CUSTOMER_NOT_FOUND,
         CUSTOMER_UUID_MISMATCH,
+        HISTORY_DUPLICATE_BOOKING_UUID,
+        HISTORY_IDENTITY_MISMATCH,
+        HISTORY_PAGINATION_INCOMPLETE,
+        HISTORY_PAGINATION_INCONSISTENT,
+        HISTORY_PAGINATION_UNBOUNDED,
+        HISTORY_ROW_MALFORMED,
         SOURCE_BOOKING_NOT_COMPLETED,
         SOURCE_CUSTOMER_UUID_UNPROVEN,
     }
@@ -902,7 +904,10 @@ def history_check_view(meta: object) -> dict[str, object] | None:
         stage = CHECK_STAGE_NOT_ATTEMPTED
     else:
         stage = CHECK_STAGE_UNVERIFIED
-    said = _REASON_TEXT.get(reason or "", reason or "причина не указана")
+    reason_text = _REASON_TEXT.get(reason or "")
+    if reason == API_RETRYABLE_UNCERTAINTY and response_received is True:
+        reason_text = "EasyWeek вернул временную ошибку"
+    said = reason_text or reason or "причина не указана"
 
     parts: list[str] = []
     if verified:
@@ -922,7 +927,7 @@ def history_check_view(meta: object) -> dict[str, object] | None:
         parts.append("Число завершённых визитов неизвестно.")
         parts.append(future_sentence)
     elif stage == CHECK_STAGE_TIMED_OUT:
-        parts.append(f"{said}: выполнено запросов — {started if started is not None else '—'}, результат неизвестен.")
+        parts.append(f"{said}.")
         parts.append("Число завершённых визитов неизвестно.")
         parts.append(future_sentence)
     elif not complete:
@@ -968,7 +973,7 @@ def history_check_view(meta: object) -> dict[str, object] | None:
             parts.append(future_sentence)
 
     http_status = count("http_status") if response_received is True else None
-    if started is not None and started > 0 and stage != CHECK_STAGE_TIMED_OUT:
+    if started is not None and started > 0:
         parts.append(f"Запросов к EasyWeek по этой строке — {started}.")
     if attempted is None:
         parts.append("Неизвестно, выполнялся ли запрос к EasyWeek.")
@@ -999,7 +1004,7 @@ def history_check_view(meta: object) -> dict[str, object] | None:
         "proven_exclusion": proven_exclusion,
         "history_complete": complete,
         "reason": reason,
-        "reason_text": _REASON_TEXT.get(reason or "") if reason else None,
+        "reason_text": reason_text,
         "completed_visits_total": total,
         "completed_visits_before_period": before,
         "completed_visits_in_period": inside,

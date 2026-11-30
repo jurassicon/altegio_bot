@@ -1093,13 +1093,14 @@ async def test_parallel_short_preview_refuses_a_known_cooldown_while_a_long_prev
     assert not untouched.booking_calls
 
 
-async def test_own_retry_after_past_the_phase_deadline_refuses_before_sleeping():
+@pytest.mark.parametrize("retry_after", [8, 60])
+async def test_own_retry_after_past_the_phase_deadline_refuses_before_sleeping(retry_after):
     requests = []
     sleeps = []
 
     def handler(request):
         requests.append(request)
-        return httpx.Response(429, headers={"Retry-After": "8"})
+        return httpx.Response(429, headers={"Retry-After": str(retry_after)})
 
     async def sleep(seconds):
         sleeps.append(seconds)
@@ -1115,6 +1116,7 @@ async def test_own_retry_after_past_the_phase_deadline_refuses_before_sleeping()
     assert outcome.facts[1].reason == API_THROTTLED
     assert outcome.facts[1].requests_started == len(requests) == 1
     assert outcome.facts[1].response_received and outcome.facts[1].http_status == 429
+    assert outcome.facts[1].fact_source == "easyweek"
     assert sleeps == []
 
 
@@ -1227,3 +1229,149 @@ async def test_preview_already_queued_for_a_workspace_slot_observes_new_cooldown
     assert outcome.facts[1].reason == API_THROTTLED
     assert outcome.facts[1].requests_started == 0
     assert not api.booking_calls
+
+
+@pytest.mark.parametrize("status", [503, 429])
+@pytest.mark.parametrize("stop", ["phase_deadline", "read_deadline", "quota", "second_get"])
+async def test_retry_evidence_when_a_local_limit_stops_the_read(loop_clock, monkeypatch, status, stop):
+    requests = []
+    phase_budget = 5
+    if stop == "read_deadline":
+        monkeypatch.setattr(preview_history, "PER_CANDIDATE_TIMEOUT_SECONDS", 2)
+
+    async def expire(seconds):
+        loop_clock.now += 3 if stop == "read_deadline" else phase_budget + 1
+        await asyncio.Event().wait()
+
+    async def handler(request):
+        requests.append(request.url.path)
+        if len(requests) == 1:
+            return httpx.Response(status)
+        assert stop == "second_get"
+        await expire(0)
+
+    quota = ReadQuota(limit=1 if stop == "quota" else 50, clock=loop_clock.time)
+    async with EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=expire if stop in ("phase_deadline", "read_deadline") else _instant,
+    ) as client:
+        outcome = await _verify(quota=quota, api=client, budget=phase_budget)
+
+    facts = outcome.facts[1]
+    expected_reason = API_QUOTA_EXHAUSTED if stop == "quota" else preview_history.HISTORY_CHECK_TIMED_OUT
+    expected_requests = 2 if stop == "second_get" else 1
+    assert len(requests) == expected_requests
+    assert not facts.ready and outcome.reason_counts == {expected_reason: 1}
+    metadata = facts.as_safe_dict()
+    view = preview_history.history_check_view(metadata)
+    for evidence in (metadata, view):
+        assert evidence["reason"] == expected_reason
+        assert evidence["requests_started"] == expected_requests
+        assert evidence["response_received"] is (stop != "second_get")
+        assert evidence["http_status"] == (None if stop == "second_get" else status)
+        assert evidence["fact_source"] == (None if stop == "second_get" else "local")
+
+
+@pytest.mark.parametrize("stage", ["pacing", "retry", "in_flight"])
+async def test_cooldown_and_phase_deadline_on_same_turn(loop_clock, monkeypatch, stage):
+    """Another read learns of a pause just before this preview reaches its deadline."""
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 1)
+    quota = ReadQuota(clock=loop_clock.time)
+    requests = []
+
+    async def reach_deadline(seconds=0):
+        # Both the queued-wait wakeup and the global deadline are due when the
+        # loop next runs. No wall-clock sleeps or guessed scheduling margins.
+        quota.defer_for(60)
+        loop_clock.now += 6
+        await asyncio.Event().wait()
+
+    async def pace(seconds):
+        if stage == "pacing":
+            await reach_deadline()
+
+    async def handler(request):
+        requests.append(request.url.path)
+        if request.url.path.endswith(str(BOOKING_UUID)):
+            return httpx.Response(200, json={"data": _booking_body()})
+        assert request.url.path.endswith(str(CUSTOMER_UUID))
+        if stage == "retry":
+            return httpx.Response(503)
+        assert stage == "in_flight"
+        await reach_deadline()
+
+    async with EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=reach_deadline,
+    ) as client:
+        outcome = await _verify(quota=quota, api=client, budget=5, pause=pace)
+
+    reason = preview_history.HISTORY_CHECK_TIMED_OUT if stage == "in_flight" else API_THROTTLED
+    facts = outcome.facts[1]
+    assert not facts.ready and outcome.reason_counts == {reason: 1}
+    assert facts.reason == reason
+    assert facts.requests_started == len(requests) == (1 if stage == "pacing" else 2)
+    assert facts.response_received is (stage == "retry")
+    assert facts.http_status == (503 if stage == "retry" else None)
+    if stage == "retry":
+        assert facts.fact_source == "local"
+
+
+@pytest.mark.parametrize("shared_first", [True, False])
+@pytest.mark.parametrize(("status", "own_retry_after"), [(503, None), (429, None), (429, "1")])
+async def test_shared_cooldown_is_the_source_in_either_response_order(shared_first, status, own_retry_after):
+    quota = ReadQuota()
+    other_booking = uuid.UUID(int=7, version=4)
+    other_in_flight, release_other, other_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def handler(request):
+        if request.url.path.endswith(str(other_booking)):
+            other_in_flight.set()
+            await release_other.wait()
+            return httpx.Response(429, headers={"Retry-After": "60"})
+        requests.append(request.url.path)
+        assert request.url.path.endswith(str(BOOKING_UUID))
+        await other_in_flight.wait()
+        if shared_first:
+            release_other.set()
+            await other_finished.wait()
+        headers = {"Retry-After": own_retry_after} if own_retry_after else {}
+        return httpx.Response(status, headers=headers)
+
+    async def sleep(seconds):
+        assert not shared_first
+        release_other.set()
+        await asyncio.Event().wait()  # A new workspace pause wakes this retry.
+
+    async with EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=sleep,
+    ) as client:
+
+        async def sibling():
+            outcome = await _verify_many(quota=quota, api=client, budget=5, bookings=[(2, other_booking)])
+            other_finished.set()
+            return outcome
+
+        ours, other = await asyncio.wait_for(
+            asyncio.gather(_verify(quota=quota, api=client, budget=5), sibling()), timeout=2
+        )
+
+    assert other.facts[2].reason == API_THROTTLED and other.facts[2].fact_source == "easyweek"
+    facts = ours.facts[1]
+    assert not facts.ready and ours.reason_counts == {API_THROTTLED: 1}
+    assert facts.requests_started == len(requests) == 1
+    for evidence in (facts.as_safe_dict(), preview_history.history_check_view(facts.as_safe_dict())):
+        assert evidence["response_received"] is True
+        assert evidence["http_status"] == status
+        assert evidence["fact_source"] == "local"

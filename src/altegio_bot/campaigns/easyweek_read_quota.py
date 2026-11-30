@@ -38,6 +38,7 @@ import asyncio
 import time
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Final, Iterator, Mapping, Protocol
 
 from altegio_bot.easyweek_client import CUSTOMER_BOOKINGS_PER_PAGE
@@ -96,6 +97,22 @@ class WorkspacePaused(QuotaExhausted):
         self.status_code = status_code
 
 
+@dataclass
+class ReadProgress:
+    """Transport evidence for one row, retained if its task is cancelled."""
+
+    count: int = 0
+    retry_status: int | None = None
+    own_retry_after_blocks: bool = False
+    cooldown_while_queued: bool = False
+
+    def record_attempt(self) -> None:
+        self.count += 1
+        # A new physical GET needs its own response, even on the same URL.
+        self.retry_status = None
+        self.own_retry_after_blocks = False
+
+
 class ReadQuota:
     """A sliding-window permit pool for outbound EasyWeek reads.
 
@@ -126,7 +143,7 @@ class ReadQuota:
         # — or a parallel preview for another branch — straight back into the
         # limiter it just tripped.
         self._paused_until = float("-inf")
-        self._waiting: dict[asyncio.Timeout, float] = {}
+        self._waiting: dict[asyncio.Timeout, tuple[float, ReadProgress | None]] = {}
         # Serialises the decision AND the wait, so waiters are admitted in order
         # and two tasks cannot both read "one permit left" and both take it.
         self._gate = asyncio.Lock()
@@ -154,21 +171,27 @@ class ReadQuota:
         self._prune(self._clock())
         return len(self._grants)
 
-    def defer_for(self, seconds: float) -> None:
+    def defer_for(self, seconds: float) -> float | None:
         """Hold every read on this key back for *seconds* from now.
 
         Called with each ``Retry-After`` the client is told, whether or not that
         request then waits on it. Only ever moves the barrier later: two 429s in
         flight must not let the shorter one shorten the longer one's pause.
+        Return the end of this particular instruction, even when the shared
+        barrier is already later, so its recipient can attribute its own stop.
         """
         if seconds <= 0:
-            return
+            return None
         until = self._clock() + float(seconds)
         if until > self._paused_until:
             self._paused_until = until
-            for waiter, deadline in self._waiting.items():
+            for waiter, (deadline, progress) in self._waiting.items():
                 if until >= deadline and not waiter.expired():
+                    if progress is not None:
+                        # The phase may cancel the task before its wakeup runs.
+                        progress.cooldown_while_queued = True
                     waiter.reschedule(0)
+        return until
 
     def paused_for(self) -> float:
         """Seconds until this key may be read again; ``0.0`` when it may now."""
@@ -178,7 +201,9 @@ class ReadQuota:
         return deadline is not None and self._paused_until >= deadline
 
     @asynccontextmanager
-    async def waiting_to_read(self, deadline: float | None) -> AsyncIterator[None]:
+    async def waiting_to_read(
+        self, deadline: float | None, progress: ReadProgress | None = None
+    ) -> AsyncIterator[None]:
         """Abandon a queued wait when a newly announced pause rules out its next GET."""
         if deadline is None:
             yield
@@ -188,7 +213,7 @@ class ReadQuota:
         wakeup = asyncio.timeout(None)
         try:
             async with wakeup:
-                self._waiting[wakeup] = deadline
+                self._waiting[wakeup] = (deadline, progress)
                 yield
                 # A gate may have been released in the same event-loop turn
                 # as the 429, before the scheduled wakeup ran.
@@ -206,6 +231,7 @@ class ReadQuota:
         *,
         deadline: float | None = None,
         budget: SupportsSuspend | None = None,
+        progress: ReadProgress | None = None,
     ) -> float:
         """Take one permit, waiting for it if the window is full.
 
@@ -239,7 +265,7 @@ class ReadQuota:
         if budget is not None:
             budget.suspend()
         try:
-            async with self.waiting_to_read(deadline), self._gate:
+            async with self.waiting_to_read(deadline, progress), self._gate:
                 while True:
                     now = self._clock()
                     # The workspace's own instruction comes first: a key that has
@@ -303,18 +329,26 @@ class QuotaLimitedReader:
         deadline: float | None = None,
         budget: SupportsSuspend | None = None,
         on_attempt: Callable[[], None] | None = None,
+        progress: ReadProgress | None = None,
     ) -> None:
         self._inner = inner
         self._quota = quota
         self._deadline = deadline
         self._budget = budget
         self._on_attempt = on_attempt
+        self._progress = progress
 
     async def _permit(self) -> None:
         # The caller's read budget is stood down for the whole of the wait, from
         # its first instant. The phase's overall deadline is NOT: that is the
         # bound §47.1 asks for and it is what keeps this bounded.
-        await self._quota.acquire(deadline=self._deadline, budget=self._budget)
+        await self._quota.acquire(deadline=self._deadline, budget=self._budget, progress=self._progress)
+
+    def _record_attempt(self) -> None:
+        if self._progress is not None:
+            self._progress.record_attempt()
+        if self._on_attempt is not None:
+            self._on_attempt()
 
     @contextmanager
     def _observing(self) -> Iterator[None]:
@@ -328,23 +362,31 @@ class QuotaLimitedReader:
         """
         hook = getattr(self._inner, "observing", None)
         if hook is None:
-            if self._on_attempt is not None:
-                self._on_attempt()
+            self._record_attempt()
             yield
             return
         last_status: int | None = None
+
+        def observe_retry_after(seconds: float) -> None:
+            own_until = self._quota.defer_for(seconds)
+            if self._progress is not None:
+                self._progress.own_retry_after_blocks = (
+                    own_until is not None and self._deadline is not None and own_until >= self._deadline
+                )
 
         @asynccontextmanager
         async def before_retry(status_code: int | None, mandatory: bool) -> AsyncIterator[None]:
             nonlocal last_status
             last_status = status_code
-            async with self._quota.waiting_to_read(self._deadline):
+            if self._progress is not None:
+                self._progress.retry_status = status_code
+            async with self._quota.waiting_to_read(self._deadline, self._progress):
                 with _suspended(self._budget) if mandatory and self._budget is not None else nullcontext():
                     yield
 
         with hook(
-            on_attempt=self._on_attempt,
-            on_retry_after=self._quota.defer_for,
+            on_attempt=self._record_attempt,
+            on_retry_after=observe_retry_after,
             # Both retry waits observe new workspace cooldowns. Only a delay
             # required by the provider is outside the candidate's read budget.
             on_pause=before_retry,
@@ -400,6 +442,7 @@ __all__ = [
     "QuotaLimitedReader",
     "SupportsSuspend",
     "WorkspacePaused",
+    "ReadProgress",
     "ReadQuota",
     "reset_workspace_read_quota",
     "workspace_read_quota",

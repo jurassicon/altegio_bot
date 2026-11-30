@@ -45,8 +45,14 @@ from altegio_bot.campaigns.easyweek_customer_history import (
     CUSTOMER_UUID_MISMATCH,
     HISTORY_ACTIVE_FUTURE_BOOKING,
     HISTORY_COMPLETED_VISITS_NOT_ONE,
+    HISTORY_DUPLICATE_BOOKING_UUID,
+    HISTORY_IDENTITY_MISMATCH,
     HISTORY_PAGINATION_INCOMPLETE,
+    HISTORY_PAGINATION_INCONSISTENT,
+    HISTORY_PAGINATION_UNBOUNDED,
+    HISTORY_ROW_MALFORMED,
     HISTORY_SOURCE_VISIT_OUTSIDE_PERIOD,
+    HISTORY_UNREADABLE,
     FutureBookingState,
     LiveProofDisposition,
 )
@@ -1319,6 +1325,9 @@ def test_historical_incomplete_check_without_attempt_evidence_is_unknown() -> No
     assert view["stage"] == "unverified"
 
 
+_HISTORICAL_PAGE_READ = {"source_booking_current": True, "customer_identity_current": True, "pages_read": 1}
+
+
 @pytest.mark.parametrize(
     "reason,changes,expected",
     [
@@ -1327,11 +1336,23 @@ def test_historical_incomplete_check_without_attempt_evidence_is_unknown() -> No
         ("easyweek_campaign_booking_not_found", {}, (True, "easyweek", True)),
         (API_RETRYABLE_UNCERTAINTY, {"source_booking_current": True}, (True, None, None)),
         (API_RETRYABLE_UNCERTAINTY, {"pages_read": 1}, (True, None, None)),
+        (HISTORY_UNREADABLE, _HISTORICAL_PAGE_READ, (True, None, None)),
         (
             API_CONFIGURATION_UNAVAILABLE,
             {"requests_started": 0, "fact_source": "unchecked"},
             (False, "unchecked", False),
         ),
+    ]
+    + [
+        (reason, _HISTORICAL_PAGE_READ, (True, "easyweek", True))
+        for reason in (
+            HISTORY_DUPLICATE_BOOKING_UUID,
+            HISTORY_IDENTITY_MISMATCH,
+            HISTORY_PAGINATION_INCOMPLETE,
+            HISTORY_PAGINATION_INCONSISTENT,
+            HISTORY_PAGINATION_UNBOUNDED,
+            HISTORY_ROW_MALFORMED,
+        )
     ],
 )
 def test_read_historical_5b8e86c_serializer_without_rewriting_row(reason, changes, expected):
@@ -1363,6 +1384,10 @@ def test_read_historical_5b8e86c_serializer_without_rewriting_row(reason, change
     view = _recipient_dict(row)["history_check"]
     assert (view["attempted"], view["fact_source"]) == expected[:2]
     assert view["response_received"] is expected[2]
+    assert view["http_status"] is None  # The old serializer did not retain a status.
+    assert view["requests_started"] == stored["requests_started"]
+    cell = _history_check_cell(row).lower()
+    assert ("решающая проверка получила ответ easyweek" in cell) is (expected[2] is True)
     if expected[0] is None:
-        assert "неизвестно, выполнялся ли запрос" in _history_check_cell(row).lower()
+        assert "неизвестно, выполнялся ли запрос" in cell
     assert stored == original

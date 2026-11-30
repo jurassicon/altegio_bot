@@ -2205,7 +2205,8 @@ function originBlock(person) {
     : (person.origin_source === "easyweek"
         ? "по ответу EasyWeek"
         : (person.origin_source === "unchecked" ? "без ответа EasyWeek на решающем этапе" : ""));
-  const label = compositionReasonLabel(code);
+  const facts = person.history_check;
+  const label = (facts && facts.reason === code && facts.reason_text) || compositionReasonLabel(code);
   let body = "<div>" + escapeHtml(label) + " <code>" + escapeHtml(code) + "</code></div>";
   if (where) {
     body += "<div class=\"text-muted\">Установлено " + escapeHtml(where) + ".</div>";
@@ -2367,6 +2368,8 @@ function compositionReasonLabel(code) {
   "easyweek_campaign_source_booking_state_mismatch":
     "Исходное бронирование и запись в истории расходятся по времени или состоянию",
   "easyweek_campaign_source_booking_owner_changed": "Бронирование принадлежит другому клиенту",
+  "easyweek_campaign_booking_uuid_mismatch": "Ответ относится к другому бронированию",
+  "customer_phone_unusable": "Номер телефона не подходит для поиска в EasyWeek",
   "easyweek_campaign_source_booking_changed_during_check": "Исходное бронирование изменилось между двумя проверками",
   "easyweek_campaign_candidate_identity_ambiguous": "Идентичность клиента не подтверждена",
   "easyweek_campaign_candidate_identity_listing_incomplete":
@@ -2376,7 +2379,7 @@ function compositionReasonLabel(code) {
   "easyweek_campaign_source_customer_uuid_unproven": "Бронирование не называет клиента",
   "easyweek_campaign_api_quota_exhausted": "Исчерпан лимит запросов к EasyWeek",
   "easyweek_campaign_api_throttled": "EasyWeek просит подождать дольше, чем допускает проверка",
-  "easyweek_campaign_api_retryable_uncertainty": "EasyWeek временно не ответил",
+  "easyweek_campaign_api_retryable_uncertainty": "Не удалось завершить чтение EasyWeek",
   "easyweek_campaign_customer_history_unreadable": "Историю клиента не удалось прочитать",
   "easyweek_campaign_history_pagination_incomplete": "История прочитана не полностью",
   "easyweek_campaign_opted_out": "Клиент отказался от сообщений WhatsApp"

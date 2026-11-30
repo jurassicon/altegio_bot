@@ -405,13 +405,17 @@ customers sharing a number block the row. If two pages repeat the same UUID for
 a declared total of two, the listing is incomplete and the row also stays
 blocked. A proven change to the same customer's number is supported when the
 new preview and the current unique destination agree.
+If the snapshot, local client and bound card agree on a number too short for
+the lookup, Ops shows `customer_phone_unusable` with local origin. The search
+stops before its GET. Earlier reads and confirmed visit counts remain visible.
 
-If the final booking GET names a different customer, Ops shows
-`easyweek_campaign_source_booking_owner_changed`. If the owner stays the same
-and the booking payload changes, Ops shows
-`easyweek_campaign_source_booking_changed_during_check`. Both block the
-composition. Visit counts shown alongside either refusal belong to the history
-read earlier in this check.
+On the final booking GET, a different booking UUID produces
+`easyweek_campaign_booking_uuid_mismatch`. For the requested booking, a
+missing customer UUID produces `easyweek_campaign_source_customer_uuid_unproven`
+and a different customer produces `easyweek_campaign_source_booking_owner_changed`.
+If the same owner is present but other booking fields changed, Ops shows
+`easyweek_campaign_source_booking_changed_during_check`. Each refusal blocks
+the composition and retains the visit counts established earlier in the check.
 
 | Reason on the row | What the check established |
 | --- | --- |
@@ -562,12 +566,28 @@ provider response to the deciding check. The preview withholds this row and
 retains independently verified rows. Failure to open the shared client records
 zero GETs for every candidate.
 
+After HTTP 429 or 503, a deadline or a local quota limit can stop the next
+attempt during the retry delay or the permit wait. If the repeat never left,
+the row keeps the received HTTP status and reports why it stopped. Once a new
+GET starts, its own outcome determines the response fields. A repeat that
+times out on the wire has no response, even if the previous GET returned 503.
+After retries are exhausted, the voucher screen and recipients JSON show a
+temporary provider error for a received HTTP error. A transport timeout shows
+that the deciding read received no response.
+
+When a row's own `Retry-After` rules out a repeat, the refusal comes from
+EasyWeek. When another request imposed the blocking pause, the local quota
+enforces it. The row keeps its own HTTP status in either order of arrival.
+
 Older snapshots may contain `requests_started: null` and a default
 `fact_source: "easyweek"` even when the reader could not open. The display
 preserves unknown attempts when the saved fields cannot settle the question.
 A proved source booking or a returned page establishes an earlier read. A
-saved 404 reason establishes a response at that stage. Losing the branch from
-the registry before any GET establishes that the row was never requested.
+saved 404 reason establishes a response at that stage. A duplicate booking UUID
+detected while parsing a history page also establishes receipt of that page.
+The HTTP status stays unknown when the snapshot did not record it. A successful
+earlier page alone says nothing about the response to the next GET. Losing the
+branch from the registry before any GET establishes that the row was never requested.
 Opening a historical snapshot reads its saved evidence without modifying it.
 
 The key is recorded for every new EasyWeek preview, including one with nobody to
@@ -713,8 +733,9 @@ waiting and the known cooldown reaches or exceeds a second preview's deadline,
 a row waiting for a concurrency slot, quota permit or retry delay records
 `easyweek_campaign_api_throttled`. Each row retains its own number of GETs
 already started. The waiting row starts no further GET. A row that received the
-429 counts that GET. A read already on the wire that expires at its own
-deadline keeps its timeout reason.
+429 counts that GET. A waiting row retains the throttling reason even when the
+phase deadline cancels it before it processes the cooldown notification. A
+read already on the wire that expires at its own deadline keeps its timeout reason.
 
 **Migration stops on a long booking-creation cooldown.** For both single-booking
 and cart creation, a 429 with a delay greater than ten seconds (given in seconds

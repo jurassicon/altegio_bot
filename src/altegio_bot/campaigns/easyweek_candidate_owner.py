@@ -100,6 +100,7 @@ from altegio_bot.easyweek_migration.customer_api import (
     DETAIL_TRANSPORT,
     LOOKUP_FIRST_NAME_MISSING,
     LOOKUP_FOUND,
+    LOOKUP_PHONE_UNUSABLE,
     LOOKUP_UNDETERMINED,
     CustomerLookup,
     lookup_customer_by_phone,
@@ -240,6 +241,9 @@ def contact_route_lookup_refusal(
     row_contact: str | None,
 ) -> ContactVerdict | None:
     """Bind the unique workspace listing, direct card and published address."""
+    if lookup.outcome == LOOKUP_PHONE_UNUSABLE:
+        # The lookup validated its input and never called list_customers.
+        return ContactVerdict(LOOKUP_PHONE_UNUSABLE, fact_source=FACT_SOURCE_LOCAL)
     if lookup.outcome == LOOKUP_UNDETERMINED:
         if lookup.detail == DETAIL_ACCESS_DENIED:
             return ContactVerdict(API_CONFIGURATION_UNAVAILABLE)
@@ -251,7 +255,7 @@ def contact_route_lookup_refusal(
             )
         return ContactVerdict(CANDIDATE_IDENTITY_LISTING_INCOMPLETE, LiveProofDisposition.RETRYABLE_UNCERTAINTY)
     if lookup.outcome not in _IDENTIFYING_LOOKUP_OUTCOMES or lookup.match_count != 1 or lookup.uuid is None:
-        # Ambiguous, absent, or a number this contract cannot read at all.
+        # Ambiguous or absent after reading the workspace.
         return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
     # Canonical lowercase text on both sides, compared as text on purpose: a
     # non-canonical spelling fails to match rather than being normalised into one.

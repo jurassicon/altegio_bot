@@ -418,8 +418,10 @@ async def _assert_legacy_earned_identity(session_maker, recipient_id):
         assert client.easyweek_customer_uuid is None
 
 
-def _change_second_booking_read(reader, monkeypatch, *, change_owner=True):
+def _change_second_booking_read(reader, monkeypatch, *, changed_fields=None):
     calls = 0
+    if changed_fields is None:
+        changed_fields = {"customer": {"uuid": CUSTOMER_UUIDS[2]}}
 
     async def get_booking(booking_uuid):
         nonlocal calls
@@ -427,10 +429,7 @@ def _change_second_booking_read(reader, monkeypatch, *, change_owner=True):
         calls += 1
         payload = copy.deepcopy(reader.booking)
         if calls % 2 == 0:
-            if change_owner:
-                payload["customer"] = {"uuid": CUSTOMER_UUIDS[2]}
-            else:
-                payload["is_canceled"] = True
+            payload.update(changed_fields)
         return payload
 
     monkeypatch.setattr(reader, "get_booking", get_booking)
@@ -484,17 +483,19 @@ async def test_earned_second_read_customer_drift_after_approval_causes_zero_muta
 
 
 @pytest.mark.parametrize(
-    ("change_owner", "reason"),
+    ("changed_fields", "reason"),
     [
-        (True, "easyweek_campaign_source_booking_owner_changed"),
-        (False, "easyweek_campaign_source_booking_changed_during_check"),
+        ({"customer": {"uuid": CUSTOMER_UUIDS[2]}}, "easyweek_campaign_source_booking_owner_changed"),
+        ({"customer": {}}, "easyweek_campaign_source_customer_uuid_unproven"),
+        ({"uuid": str(uuid.UUID(int=1000))}, "easyweek_campaign_booking_uuid_mismatch"),
+        ({"is_canceled": True}, "easyweek_campaign_source_booking_changed_during_check"),
     ],
 )
 async def test_final_earned_booking_reread_preserves_history_and_explains_drift_in_ops(
-    session_maker, production_configuration, monkeypatch, change_owner, reason
+    session_maker, production_configuration, monkeypatch, changed_fields, reason
 ):
     run_id, ids, reader = await mixed_preview(session_maker, monkeypatch)
-    _change_second_booking_read(reader, monkeypatch, change_owner=change_owner)
+    _change_second_booking_read(reader, monkeypatch, changed_fields=changed_fields)
     async with session_maker() as session:
         composition = await prove_production_composition(
             session, preview_run_id=run_id, client_reader=reader, now=utcnow()
@@ -552,24 +553,27 @@ async def test_stored_owner_still_requires_a_distinct_complete_final_phone_looku
 
 
 @pytest.mark.parametrize(
-    ("failed_read", "http_status", "reason"),
+    ("failed_read", "http_status", "local_issue", "reason"),
     [
-        (4, 404, "easyweek_campaign_booking_not_found"),
-        (5, 404, "easyweek_campaign_candidate_identity_listing_incomplete"),
-        (5, 429, "easyweek_campaign_api_throttled"),
-        (6, None, "easyweek_campaign_api_retryable_uncertainty"),
-        (None, None, "manual_recipient_local_client_ambiguous"),
+        (4, 404, None, "easyweek_campaign_booking_not_found"),
+        (5, 404, None, "easyweek_campaign_candidate_identity_listing_incomplete"),
+        (5, 429, None, "easyweek_campaign_api_throttled"),
+        (6, None, None, "easyweek_campaign_api_retryable_uncertainty"),
+        (None, None, "local_conflict", "manual_recipient_local_client_ambiguous"),
+        (None, None, "short_phone", "customer_phone_unusable"),
     ],
 )
 async def test_final_earned_reads_keep_their_own_response_and_all_transport_attempts(
-    session_maker, production_configuration, monkeypatch, failed_read, http_status, reason
+    session_maker, production_configuration, monkeypatch, failed_read, http_status, local_issue, reason
 ):
     run_id, ids, fixture = await mixed_preview(session_maker, monkeypatch)
+    destination = "+4912" if local_issue == "short_phone" else PHONES[0]
     async with session_maker() as session, session.begin():
         earned_row = await session.get(CampaignRecipient, ids[0])
         client = await session.get(Client, earned_row.client_id)
         client.easyweek_customer_uuid = uuid.UUID(CUSTOMER_UUIDS[0])
-        if failed_read is None:
+        client.phone_e164 = earned_row.phone_e164 = destination
+        if local_issue == "local_conflict":
             # A second local identity using the same phone. The actual
             # workspace listing still identifies one card on its final GET.
             session.add(
@@ -585,7 +589,7 @@ async def test_final_earned_reads_keep_their_own_response_and_all_transport_atte
         manual = await session.get(CampaignRecipient, ids[1])
         manual.status = "skipped"
     paths = []
-    card = customer_payload(0)
+    card = customer_payload(0, phone=destination)
     booking_path = f"/bookings/{earned.BOOKING_UUID}"
     card_path = f"/customers/{CUSTOMER_UUIDS[0]}"
     expected_paths = [booking_path, card_path, "/bookings", booking_path, "/customers", card_path]
@@ -620,7 +624,7 @@ async def test_final_earned_reads_keep_their_own_response_and_all_transport_atte
             session, preview_run_id=run_id, client_reader=reader, now=utcnow()
         )
     assert not composition.proven
-    expected = expected_paths[:failed_read]
+    expected = expected_paths[:4] if local_issue == "short_phone" else expected_paths[:failed_read]
     assert len(paths) == len(expected)
     assert all(path.endswith(suffix) for path, suffix in zip(paths, expected, strict=True))
     (line,) = await dispatch._composition_lines(session_maker, preview_run_id=run_id, composition=composition)
@@ -630,7 +634,7 @@ async def test_final_earned_reads_keep_their_own_response_and_all_transport_atte
     assert line.history_check["response_received"] is (http_status is not None)
     assert line.history_check["http_status"] == http_status
     assert line.history_check["completed_visits_total"] == 1
-    if failed_read is None:
+    if local_issue is not None:
         assert line.origin_source == "local" and line.history_check["verified"] is False
         assert "1 завершённый визит" in line.history_check["summary"]
     else:
