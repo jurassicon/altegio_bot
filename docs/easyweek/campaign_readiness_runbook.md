@@ -409,6 +409,14 @@ If the snapshot, local client and bound card agree on a number too short for
 the lookup, Ops shows `customer_phone_unusable` with local origin. The search
 stops before its GET. Earlier reads and confirmed visit counts remain visible.
 
+The preview and the final earned-recipient check read the UUID and phone
+directly from the customer card returned by `EasyWeekClient.get_customer()`.
+The client has already removed the HTTP envelope. A `data` field inside the
+card can be null or contain other fields without affecting the decision.
+An outer response of `{"data": null}` contains no card and blocks admission.
+If the final card identifies a different customer or fails to confirm the
+destination phone, Ops retains the visit counts and blocks the composition.
+
 The final booking GET checks the booking and owner UUIDs on the object returned
 by `EasyWeekClient.get_booking()`. The client unwraps the response once. A valid
 booking can carry an extra `data: null` field alongside its UUID. An outer

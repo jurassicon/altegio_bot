@@ -942,7 +942,11 @@ class EasyWeekClient:
         return payload
 
     async def get_customer(self, customer_uuid: str) -> dict[str, Any]:
-        """``GET /customers/{uuid}`` with strict, pre-wire identity validation."""
+        """Return the customer object from ``GET /customers/{uuid}``.
+
+        This method unwraps the HTTP envelope. Callers read the card's fields
+        directly, including when the card itself has a field named ``data``.
+        """
         canonical = _canonical_customer_uuid(customer_uuid, operation="get_customer")
         payload = await self._get_json(_PATH_CUSTOMERS, canonical, operation="get_customer")
         if isinstance(payload, dict) and "data" in payload:

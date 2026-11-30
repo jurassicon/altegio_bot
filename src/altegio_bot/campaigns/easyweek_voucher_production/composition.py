@@ -582,8 +582,7 @@ async def _prove_earned_destination(reader: BookingReader, proof: RecipientProof
             if verdict is None:
                 stage = "customer"
                 payload = await reader.get_customer(customer_uuid)
-                body = payload.get("data", payload) if isinstance(payload, dict) else payload
-                card = read_customer_card(body, expected_phone=phone)
+                card = read_customer_card(payload, expected_phone=phone)
                 if card.uuid != customer_uuid:
                     verdict = ContactVerdict(CUSTOMER_UUID_MISMATCH)
         except CustomerLookupUndetermined as exc:

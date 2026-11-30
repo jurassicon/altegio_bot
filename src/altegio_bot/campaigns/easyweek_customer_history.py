@@ -171,7 +171,9 @@ class CustomerHistoryReader(Protocol):
 
     async def get_booking(self, booking_uuid: str) -> dict[str, Any]: ...
 
-    async def get_customer(self, customer_uuid: str) -> dict[str, Any]: ...
+    async def get_customer(self, customer_uuid: str) -> dict[str, Any]:
+        """Return the customer object after the HTTP client unwraps the response."""
+        ...
 
     async def list_customer_bookings(
         self, customer_uuid: str, page: int, per_page: int = CUSTOMER_BOOKINGS_PER_PAGE
@@ -410,21 +412,11 @@ def read_booking_binding(payload: object) -> BookingBinding:
 
 
 def _customer_uuid(payload: object) -> uuid.UUID | None:
-    if isinstance(payload, dict) and "data" in payload:
-        payload = payload.get("data")
     return _canonical_uuid(payload.get("uuid")) if isinstance(payload, dict) else None
 
 
 def _customer_contact(payload: object) -> str | None:
-    """The card's own number as the provider sent it, or ``None``.
-
-    Raw on purpose: the identity judgement owns the normalisation, so there is
-    exactly one place where "these two numbers are the same number" is decided.
-    Reads the same ``phone`` field and the same ``data`` envelope the UUID is
-    read from, and never logs or returns it anywhere else.
-    """
-    if isinstance(payload, dict) and "data" in payload:
-        payload = payload.get("data")
+    """Read the card's own phone. The identity check normalises it."""
     if not isinstance(payload, dict):
         return None
     raw = payload.get("phone")

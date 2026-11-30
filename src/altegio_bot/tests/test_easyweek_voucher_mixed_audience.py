@@ -483,12 +483,29 @@ async def test_earned_second_read_customer_drift_after_approval_causes_zero_muta
 
 
 @pytest.mark.parametrize(
-    "booking_fields",
-    [{}, {"data": None}, {"data": {"custom_field": "example"}}],
-    ids=["ordinary-booking", "booking-with-null-data", "booking-with-custom-data"],
+    ("booking_fields", "final_card_fields", "reason"),
+    [
+        pytest.param({}, {}, None, id="ordinary"),
+        pytest.param({"data": None}, {}, None, id="booking-with-null-data"),
+        pytest.param({"data": {"custom_field": "example"}}, {}, None, id="booking-with-custom-data"),
+        pytest.param({}, {"data": None}, None, id="final-card-with-null-data"),
+        pytest.param({}, {"data": {"custom_field": "example"}}, None, id="final-card-with-custom-data"),
+        pytest.param(
+            {},
+            {"uuid": CUSTOMER_UUIDS[1], "data": customer_payload(0)},
+            "easyweek_campaign_customer_uuid_mismatch",
+            id="final-card-different-uuid",
+        ),
+        pytest.param(
+            {},
+            {"phone": PHONES[1], "data": customer_payload(0)},
+            "easyweek_campaign_candidate_contact_not_confirmed",
+            id="final-card-different-phone",
+        ),
+    ],
 )
-async def test_final_earned_read_uses_the_booking_returned_by_the_http_client(
-    session_maker, production_configuration, monkeypatch, booking_fields
+async def test_final_earned_reads_use_the_booking_and_card_returned_by_the_http_client(
+    session_maker, production_configuration, monkeypatch, booking_fields, final_card_fields, reason
 ):
     monkeypatch.setattr(settings, "easyweek_allowed_service_categories", '["Wimpernverlängerung"]')
     run_id, row_id = await earned.seed_recipient(session_maker, phone=PHONES[0])
@@ -513,6 +530,8 @@ async def test_final_earned_read_uses_the_booking_returned_by_the_http_client(
         assert request.method == "GET"
         path = request.url.path.removeprefix("/api/public/v2")
         paths.append(path)
+        if path == card_path and paths.count(card_path) == 2:
+            return httpx.Response(200, json={"data": card | final_card_fields})
         return httpx.Response(200, json=responses[path])
 
     async with (
@@ -523,9 +542,19 @@ async def test_final_earned_read_uses_the_booking_returned_by_the_http_client(
             session, preview_run_id=run_id, client_reader=reader, now=utcnow()
         )
     (line,) = await dispatch._composition_lines(session_maker, preview_run_id=run_id, composition=composition)
-    assert line.history_check["completed_visits_total"] == 1
-    assert composition.proven, line.origin_reason
     assert paths == [booking_path, card_path, "/bookings", booking_path, "/customers", card_path]
+    ready = reason is None
+    assert composition.proven is ready
+    assert composition.as_safe_dict()["composition_proven"] is ready
+    assert line.state == (dispatch.LINE_PROVEN if ready else dispatch.LINE_REFUSED)
+    assert line.origin_reason == reason
+    facts = composition.members[0].proof.history_facts
+    row = line.as_ui_dict()
+    assert row["history_check"]["verified"] is ready
+    assert facts["reason"] == row["history_check"]["reason"] == reason
+    assert facts["requests_started"] == row["history_check"]["requests_started"] == len(paths)
+    assert facts["completed_visits_total"] == row["history_check"]["completed_visits_total"] == 1
+    assert facts["history_complete"] is row["history_check"]["history_complete"] is True
 
 
 @pytest.mark.parametrize(

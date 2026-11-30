@@ -33,6 +33,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import func, select
 
@@ -42,6 +43,8 @@ import altegio_bot.campaigns.runner as runner
 from altegio_bot.campaigns.easyweek_customer_history import (
     API_CONFIGURATION_UNAVAILABLE,
     API_RETRYABLE_UNCERTAINTY,
+    CANDIDATE_CONTACT_NOT_CONFIRMED,
+    CUSTOMER_RESPONSE_MALFORMED,
     CUSTOMER_UUID_MISMATCH,
     HISTORY_ACTIVE_FUTURE_BOOKING,
     HISTORY_COMPLETED_VISITS_NOT_ONE,
@@ -53,6 +56,7 @@ from altegio_bot.campaigns.easyweek_customer_history import (
     HISTORY_ROW_MALFORMED,
     HISTORY_SOURCE_VISIT_OUTSIDE_PERIOD,
     HISTORY_UNREADABLE,
+    CustomerHistoryReader,
     FutureBookingState,
     LiveProofDisposition,
 )
@@ -70,6 +74,7 @@ from altegio_bot.campaigns.easyweek_preview_history import (
 from altegio_bot.campaigns.easyweek_zero_visit import ZERO_VISITS_REPORTED
 from altegio_bot.campaigns.runner import PUBLICATION_ROLLED_BACK, RunParams
 from altegio_bot.easyweek_client import (
+    EasyWeekClient,
     EasyWeekConfigError,
     EasyWeekNotFoundError,
     EasyWeekRetryableError,
@@ -87,6 +92,7 @@ from altegio_bot.tests.easyweek_preview_history_fixtures import (
     patch_preview_reader,
     patch_preview_sessions,
     refuse_preview_reader,
+    synthetic_card_phone,
 )
 from altegio_bot.tests.easyweek_zero_visit_fixtures import (
     COMPANY_ID,
@@ -144,7 +150,7 @@ async def _earned(session_maker, index: int = 1, **changes: Any) -> Person:
 async def _preview(
     session_maker,
     monkeypatch: pytest.MonkeyPatch,
-    api: SyntheticEasyWeek | None = None,
+    api: CustomerHistoryReader | None = None,
     *,
     period_start: datetime = PERIOD_START,
     period_end: datetime = PERIOD_END,
@@ -196,6 +202,74 @@ def _facts(row: CampaignRecipient) -> dict[str, Any]:
     stored = (row.meta or {}).get(PREVIEW_HISTORY_META_KEY)
     assert isinstance(stored, dict), f"row {row.id} carries no §47.1 facts"
     return stored
+
+
+@pytest.mark.parametrize(
+    ("card_overrides", "reason"),
+    [
+        pytest.param({}, None, id="plain-card"),
+        pytest.param({"data": None}, None, id="null-extension"),
+        pytest.param({"data": {"custom_field": "example"}}, None, id="object-extension"),
+        pytest.param(None, CUSTOMER_RESPONSE_MALFORMED, id="empty-http-envelope"),
+        pytest.param(
+            {
+                "uuid": str(customer_uuid_for(2)),
+                "data": {"uuid": str(customer_uuid_for(1)), "phone": synthetic_card_phone(1)},
+            },
+            CUSTOMER_UUID_MISMATCH,
+            id="wrong-card-uuid",
+        ),
+        pytest.param(
+            {
+                "phone": synthetic_card_phone(2),
+                "data": {"uuid": str(customer_uuid_for(1)), "phone": synthetic_card_phone(1)},
+            },
+            CANDIDATE_CONTACT_NOT_CONFIRMED,
+            id="wrong-card-phone",
+        ),
+    ],
+)
+async def test_preview_verifies_the_card_returned_by_the_http_client(
+    session_maker, monkeypatch: pytest.MonkeyPatch, card_overrides, reason
+) -> None:
+    from altegio_bot.ops.campaigns_api import _recipient_dict
+    from altegio_bot.ops.router import _history_check_cell
+
+    customer_uuid = customer_uuid_for(1)
+    person = await _earned(session_maker, 1, customer_uuid=customer_uuid)
+    world = _world((person, START, LOCATION_UUID))
+    card = None if card_overrides is None else {"uuid": str(customer_uuid), "phone": person.phone, **card_overrides}
+    calls = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        resource = request.url.path.rsplit("/", 1)[-1]
+        calls.append(resource)
+        if resource == str(person.booking_uuid):
+            body = {"data": await world.get_booking(resource)}
+        elif resource == str(customer_uuid):
+            body = {"data": card}
+        else:
+            assert resource == "bookings" and request.url.params["customer_uuid"] == str(customer_uuid)
+            body = await world.list_customer_bookings(str(customer_uuid), int(request.url.params["page"]))
+        return httpx.Response(200, json=body)
+
+    async with EasyWeekClient(
+        api_key="synthetic-key", workspace_slug="synthetic-workspace", transport=httpx.MockTransport(handle)
+    ) as client:
+        run = await _preview(session_maker, monkeypatch, client)
+    row = await _only_row(session_maker, run.id)
+    eligible = reason is None
+    assert row.excluded_reason == reason
+    assert row.status == ("candidate" if eligible else "skipped")
+    assert calls == [str(person.booking_uuid), str(customer_uuid)] + (["bookings"] if eligible else [])
+    view = _recipient_dict(row)["history_check"]
+    assert view["reason"] == reason
+    assert view["verified"] is eligible
+    assert view["requests_started"] == len(calls)
+    assert view["completed_visits_total"] == (1 if eligible else None)
+    assert view["future_booking"] == ("absent" if eligible else "unchecked")
+    assert view["summary"] in _history_check_cell(row)
 
 
 # ===========================================================================
