@@ -11,13 +11,16 @@ Two things are proven here, and they are the two that matter most:
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+
 import httpx
 import pytest
 
 from altegio_bot.easyweek_client import (
     EasyWeekAuthError,
     EasyWeekPermanentError,
-    EasyWeekRetryableError,
+    EasyWeekThrottledError,
 )
 from altegio_bot.easyweek_migration.branch_identity import BranchIdentityResult
 from altegio_bot.easyweek_migration.canary import CanaryVerdict
@@ -533,7 +536,8 @@ def test_the_gate_records_what_it_proved(manifest, directory):
 # ---------------------------------------------------------------------------
 
 
-async def test_a_day_long_retry_after_neither_sleeps_nor_reposts():
+@pytest.mark.parametrize("max_attempts", [1, 3])
+async def test_a_day_long_retry_after_neither_sleeps_nor_reposts(max_attempts):
     """``Retry-After: 86400`` on ``POST /bookings``: both answers are wrong.
 
     Sleeping on it parks the operator's request for a day. Repeating the POST
@@ -549,27 +553,31 @@ async def test_a_day_long_retry_after_neither_sleeps_nor_reposts():
         posts.append(1)
         return httpx.Response(429, headers={"Retry-After": "86400"})
 
-    async with make_client(handler, max_attempts=3, sleeps=sleeps) as client:
-        with pytest.raises(EasyWeekRetryableError):
+    async with make_client(handler, max_attempts=max_attempts, sleeps=sleeps) as client:
+        with pytest.raises(EasyWeekThrottledError):
             await client.create_booking(booking_body())
 
     assert len(posts) == 1, "the POST was repeated inside a delay the server set"
     assert all(delay < 60.0 for delay in sleeps), f"the client slept on a delay it cannot honour: {sleeps}"
 
 
-async def test_a_day_long_retry_after_on_the_cart_path_behaves_the_same():
+@pytest.mark.parametrize("max_attempts", [1, 3])
+@pytest.mark.parametrize("header_form", ["seconds", "http-date"])
+async def test_a_day_long_retry_after_on_the_cart_path_behaves_the_same(max_attempts, header_form):
     """The second creation path, with the same rule. Two paths, one behaviour."""
     from altegio_bot.tests.test_easyweek_migration_cart import cart_body
 
     posts: list[int] = []
     sleeps: list[float] = []
+    until = datetime.now(timezone.utc) + timedelta(days=1)
+    header = "86400" if header_form == "seconds" else format_datetime(until, usegmt=True)
 
     def handler(request: httpx.Request) -> httpx.Response:
         posts.append(1)
-        return httpx.Response(429, headers={"Retry-After": "86400"})
+        return httpx.Response(429, headers={"Retry-After": header})
 
-    async with make_client(handler, max_attempts=3, sleeps=sleeps) as client:
-        with pytest.raises(EasyWeekRetryableError):
+    async with make_client(handler, max_attempts=max_attempts, sleeps=sleeps) as client:
+        with pytest.raises(EasyWeekThrottledError):
             await client.create_cart_booking(cart_body())
 
     assert len(posts) == 1

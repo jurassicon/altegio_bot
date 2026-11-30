@@ -58,6 +58,7 @@ from altegio_bot.easyweek_client import (
     EasyWeekPermanentError,
     EasyWeekProtocolError,
     EasyWeekRetryableError,
+    EasyWeekThrottledError,
     _backoff_delay,
     _canonical_booking_uuid,
     _normalize_base_url,
@@ -544,6 +545,22 @@ class EasyWeekMigrationWriteClient:
             "Content-Type": "application/json",
         }
 
+    async def _wait_for_creation_retry(self, response: httpx.Response, *, operation: str, attempt: int) -> None:
+        """Only a definite 429 permits repeating a creation. A live cooldown also applies to the next row."""
+        retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+        delay = bounded_retry_delay(retry_after, attempt=attempt)
+        if delay is None or (attempt >= self._max_attempts and retry_after):
+            raise EasyWeekThrottledError(
+                "workspace cooldown exceeds the available retries",
+                operation=operation,
+                status_code=429,
+                attempts=attempt,
+                retry_after=retry_after,
+            )
+        if attempt >= self._max_attempts:
+            raise EasyWeekRetryableError("rate limited", operation=operation, status_code=429, attempts=attempt)
+        await self._sleep(delay)
+
     async def create_booking(self, body: dict[str, Any]) -> BookingCreated:
         """``POST /bookings``. Returns only on a PROVEN creation.
 
@@ -570,9 +587,8 @@ class EasyWeekMigrationWriteClient:
         process, stated by the rate limiter before the handler runs.
         """
         url = "/".join([self._base_url, _PATH_BOOKINGS])
-        last_retryable: EasyWeekError | None = None
-
-        for attempt in range(1, self._max_attempts + 1):
+        attempt = 1
+        while True:
             await self._limiter.acquire()
             try:
                 response = await self._client.post(url, headers=self._headers(), json=body)
@@ -620,30 +636,9 @@ class EasyWeekMigrationWriteClient:
                 )
 
             if status == 429:
-                # The only safe retry. A rate limiter refuses the request before
-                # the handler runs, so nothing was created.
-                last_retryable = EasyWeekRetryableError(
-                    "rate limited",
-                    operation="create_booking",
-                    status_code=status,
-                    attempts=attempt,
-                )
-                if attempt < self._max_attempts:
-                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    delay = bounded_retry_delay(retry_after, attempt=attempt)
-                    if delay is None:
-                        # The workspace asked for longer than this client waits.
-                        # A booking creation must do NEITHER of the two things
-                        # that were tempting here: not sleep on it — a literal
-                        # ``Retry-After: 86400`` is a day with the operator's
-                        # request still open — and not repeat the POST early,
-                        # which is the request the rate limiter just refused.
-                        # So the attempt ends as a rate-limited retryable
-                        # failure, and nothing was created.
-                        break
-                    await self._sleep(delay)
-                    continue
-                break
+                await self._wait_for_creation_retry(response, operation="create_booking", attempt=attempt)
+                attempt += 1
+                continue
 
             # Permanent 4xx: the request was rejected, nothing was created, and
             # repeating it cannot change the answer.
@@ -678,9 +673,6 @@ class EasyWeekMigrationWriteClient:
             raise EasyWeekPermanentError(
                 "permanent client error", operation="create_booking", status_code=status, attempts=attempt
             )
-
-        assert last_retryable is not None
-        raise last_retryable
 
     @staticmethod
     def _booking_uuid_from(response: httpx.Response) -> str:
@@ -733,9 +725,8 @@ class EasyWeekMigrationWriteClient:
         to look at what was actually created before anything else happens.
         """
         url = "/".join([self._base_url, _PATH_BOOKINGS, _PATH_CART])
-        last_retryable: EasyWeekError | None = None
-
-        for attempt in range(1, self._max_attempts + 1):
+        attempt = 1
+        while True:
             await self._limiter.acquire()
             try:
                 response = await self._client.post(url, headers=self._headers(), json=body)
@@ -779,28 +770,9 @@ class EasyWeekMigrationWriteClient:
                 )
 
             if status == 429:
-                last_retryable = EasyWeekRetryableError(
-                    "rate limited",
-                    operation="create_cart_booking",
-                    status_code=status,
-                    attempts=attempt,
-                )
-                if attempt < self._max_attempts:
-                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    delay = bounded_retry_delay(retry_after, attempt=attempt)
-                    if delay is None:
-                        # The workspace asked for longer than this client waits.
-                        # A booking creation must do NEITHER of the two things
-                        # that were tempting here: not sleep on it — a literal
-                        # ``Retry-After: 86400`` is a day with the operator's
-                        # request still open — and not repeat the POST early,
-                        # which is the request the rate limiter just refused.
-                        # So the attempt ends as a rate-limited retryable
-                        # failure, and nothing was created.
-                        break
-                    await self._sleep(delay)
-                    continue
-                break
+                await self._wait_for_creation_retry(response, operation="create_cart_booking", attempt=attempt)
+                attempt += 1
+                continue
 
             # Permanent 4xx. The request was rejected and nothing was created —
             # including the conflict a taken slot produces, which is how an
@@ -814,9 +786,6 @@ class EasyWeekMigrationWriteClient:
                 status_code=status,
                 attempts=attempt,
             )
-
-        assert last_retryable is not None
-        raise last_retryable
 
     @staticmethod
     def _cart_booking_uuid_from(response: httpx.Response) -> str:

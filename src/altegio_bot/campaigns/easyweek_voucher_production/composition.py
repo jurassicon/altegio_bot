@@ -60,7 +60,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Sequence
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_campaign_period import (
@@ -119,6 +119,7 @@ from altegio_bot.models.models import (
     CampaignRun,
     EasyWeekCampaignVoucherDeliveryLedger,
     EasyWeekManualVoucherDeliveryLedger,
+    EasyWeekVoucherProductionBatch,
     EasyWeekVoucherProductionBatchItem,
     EasyWeekVoucherSnapshotBatchItem,
 )
@@ -606,64 +607,50 @@ async def _historically_consumed(
     return False
 
 
-async def entitlement_already_taken(
+async def available_entitlement_keys(
     session: AsyncSession,
     *,
     customer_uuids: list[str],
     periods: Sequence[tuple[datetime, datetime]],
     exclude_batch_id: int | None,
-) -> bool:
-    """Does SOME OTHER production batch already hold this person's entitlement?
+) -> dict[str, tuple[datetime, datetime]] | None:
+    """Return a free indexed key per customer, or refuse the entire wave.
 
-    Checked here as well as by the unique constraint, so a refusal reads as a
-    named reason rather than as an IntegrityError an operator has to decode.
-    The constraint remains the arbiter: two operators freezing two previews at
-    the same moment race, and only one of them can win.
-
-    ``exclude_batch_id`` is what makes this usable after the freeze. Once a
-    batch exists, its own slots hold exactly these entitlements — that is what
-    freezing means — and counting them would make every later stage report the
-    batch as a conflict with itself.
-
-    Scoped to the campaign PERIOD, unlike the historical check above: inside
-    this phase, a new wave is a new entitlement, which is the whole point of a
-    monthly campaign.
-
-    ``periods`` is every pair of stored bounds that means those days — see
-    :func:`entitlement_period_variants`. Asking only about the value a new row
-    will hold missed a batch frozen under the previous code from the fixed form,
-    whose rows carry the branch-local bounds for a range that code did not
-    recognise as a month, and the person in it would have been handed a second
-    voucher for the same days.
-
-    Shared rather than private: the freeze transaction asks this again, under its
-    own locks, so the answer cannot be raced past by anything the index alone
-    does not compare.
+    The immutable header records the operator's actual interval. Some older
+    1–28 October items occupy a full-month key while their header still says
+    1–28. Such a header bars a second short wave. For a genuine full month
+    the old item's physical key remains occupied, so use the other recognised
+    representation of 1–31 for that customer. New freezes prefer the canonical
+    key whenever it is free. The same selection runs under the customer locks
+    at FREEZE; the existing unique constraint protects the selected keys.
     """
-    if not customer_uuids or not periods:
-        return False
-    statement = (
-        select(EasyWeekVoucherProductionBatchItem.id)
-        .where(EasyWeekVoucherProductionBatchItem.provider == PROVIDER_EASYWEEK)
-        .where(EasyWeekVoucherProductionBatchItem.company_id == KARLSRUHE_COMPANY_ID)
-        .where(EasyWeekVoucherProductionBatchItem.campaign_code == NEW_CLIENT_CAMPAIGN_CODE)
-        .where(EasyWeekVoucherProductionBatchItem.easyweek_customer_uuid.in_(customer_uuids))
+    item = EasyWeekVoucherProductionBatchItem
+    header = EasyWeekVoucherProductionBatch
+    same_wave = tuple_(header.campaign_period_start, header.campaign_period_end).in_(periods)
+    occupied_key = tuple_(item.campaign_period_start, item.campaign_period_end).in_(periods)
+    query = (
+        select(item.easyweek_customer_uuid, item.campaign_period_start, item.campaign_period_end, same_wave)
+        .join(header, header.id == item.batch_id)
         .where(
-            or_(
-                *(
-                    and_(
-                        EasyWeekVoucherProductionBatchItem.campaign_period_start == start,
-                        EasyWeekVoucherProductionBatchItem.campaign_period_end == end,
-                    )
-                    for start, end in periods
-                )
-            )
+            item.provider == PROVIDER_EASYWEEK,
+            item.company_id == KARLSRUHE_COMPANY_ID,
+            item.campaign_code == NEW_CLIENT_CAMPAIGN_CODE,
+            item.easyweek_customer_uuid.in_(customer_uuids),
+            or_(same_wave, occupied_key),
         )
-        .limit(1)
     )
     if exclude_batch_id is not None:
-        statement = statement.where(EasyWeekVoucherProductionBatchItem.batch_id != exclude_batch_id)
-    return (await session.scalar(statement)) is not None
+        query = query.where(item.batch_id != exclude_batch_id)
+
+    available = {customer_uuid: list(periods) for customer_uuid in customer_uuids}
+    for customer_uuid, start, end, already_entitled in await session.execute(query):
+        if already_entitled:
+            return None
+        keys = available[str(customer_uuid)]
+        keys.remove((start, end))
+        if not keys:
+            return None
+    return {customer_uuid: keys[0] for customer_uuid, keys in available.items()}
 
 
 async def active_recipient_ids(session: AsyncSession, *, preview_run_id: int) -> tuple[list[int], list[str]]:
@@ -903,16 +890,13 @@ async def prove_production_composition(
         # that this phase never writes to, so this stays true before and after
         # the freeze.
         reasons.append(PREVIEW_ALREADY_CONSUMED)
-    if await entitlement_already_taken(
+    available = await available_entitlement_keys(
         session,
         customer_uuids=customer_uuids,
-        # EVERY representation of these days that the ledger has ever held — the
-        # identity a new row will store, and the bounds a row frozen under the
-        # previous code holds. Asking about only one of them left the other as a
-        # second voucher rather than a named refusal.
         periods=entitlement_period_variants(run.period_start, run.period_end),
         exclude_batch_id=exclude_batch_id,
-    ):
+    )
+    if available is None:
         reasons.append(ENTITLEMENT_ALREADY_EXISTS)
 
     unique = tuple(dict.fromkeys(reasons))

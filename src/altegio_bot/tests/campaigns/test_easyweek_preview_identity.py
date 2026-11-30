@@ -44,9 +44,14 @@ import altegio_bot.campaigns.easyweek_preview_history as preview_history
 import altegio_bot.campaigns.easyweek_read_quota as read_quota
 import altegio_bot.campaigns.easyweek_segment as segment
 import altegio_bot.campaigns.runner as runner
-from altegio_bot.campaigns.easyweek_candidate_owner import owner_refusal
+from altegio_bot.campaigns.easyweek_candidate_owner import owner_binding_verdict
 from altegio_bot.campaigns.easyweek_customer_history import (
+    API_CONFIGURATION_UNAVAILABLE,
+    API_RETRYABLE_UNCERTAINTY,
+    API_THROTTLED,
+    CANDIDATE_CONTACT_NOT_CONFIRMED,
     CANDIDATE_IDENTITY_AMBIGUOUS,
+    CANDIDATE_IDENTITY_LISTING_INCOMPLETE,
     HISTORY_ACTIVE_FUTURE_BOOKING,
     HISTORY_COMPLETED_VISITS_NOT_ONE,
     HISTORY_SOURCE_VISIT_OUTSIDE_PERIOD,
@@ -64,7 +69,9 @@ from altegio_bot.campaigns.easyweek_preview_history import (
     verify_preview_candidates,
 )
 from altegio_bot.campaigns.easyweek_read_quota import ReadQuota
+from altegio_bot.campaigns.easyweek_voucher_delivery.eligibility import prove_recipient
 from altegio_bot.campaigns.runner import PUBLICATION_ROLLED_BACK, RunParams
+from altegio_bot.easyweek_client import EasyWeekAuthError, EasyWeekRetryableError, EasyWeekThrottledError
 from altegio_bot.models.models import (
     PROVIDER_EASYWEEK,
     CampaignRecipient,
@@ -151,10 +158,11 @@ async def _preview(
     *,
     period_start: datetime = PERIOD_START,
     period_end: datetime = PERIOD_END,
+    identity_sessions=None,
 ) -> CampaignRun:
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
-    patch_preview_sessions(monkeypatch, session_maker)
+    patch_preview_sessions(monkeypatch, session_maker if identity_sessions is None else identity_sessions)
     patch_preview_reader(monkeypatch, api)
     return await runner.run_preview(
         RunParams(
@@ -481,15 +489,13 @@ async def test_the_bindings_are_checked_in_both_directions_with_a_filled_uuid(
         customer_uuid=customer_uuid_for(1),
     )
     async with session_maker() as session:
-        assert (
-            await owner_refusal(
-                session,
-                stored_customer_uuid=customer_uuid_for(1),
-                numeric_customer_id=person.customer_id,
-                observed_customer_uuid=customer_uuid_for(1),
-            )
-            == SOURCE_BOOKING_OWNER_CHANGED
+        verdict = await owner_binding_verdict(
+            session,
+            stored_customer_uuid=customer_uuid_for(1),
+            numeric_customer_id=person.customer_id,
+            observed_customer_uuid=customer_uuid_for(1),
         )
+        assert verdict.refusal == SOURCE_BOOKING_OWNER_CHANGED
 
 
 async def test_two_uuids_against_one_numeric_customer_is_ambiguous_not_a_guess(
@@ -523,15 +529,13 @@ async def test_two_uuids_against_one_numeric_customer_is_ambiguous_not_a_guess(
 async def test_a_card_binding_nothing_identifies_nobody(session_maker) -> None:
     """A card with neither a UUID nor a numeric id, asked of the rule directly."""
     async with session_maker() as session:
-        assert (
-            await owner_refusal(
-                session,
-                stored_customer_uuid=None,
-                numeric_customer_id=None,
-                observed_customer_uuid=customer_uuid_for(1),
-            )
-            == CANDIDATE_IDENTITY_AMBIGUOUS
+        verdict = await owner_binding_verdict(
+            session,
+            stored_customer_uuid=None,
+            numeric_customer_id=None,
+            observed_customer_uuid=customer_uuid_for(1),
         )
+        assert verdict.refusal == CANDIDATE_IDENTITY_AMBIGUOUS
 
 
 # ===========================================================================
@@ -964,12 +968,14 @@ async def test_a_read_that_started_and_timed_out_is_checked_but_unverified(
                 booking_uuid=person.booking_uuid,
                 numeric_customer_id=person.customer_id,
                 captured_contact=person.phone,
+                row_contact=person.phone,
             ),
             PreviewCandidate(
                 client_id=(person.client_id or 0) + 10_000,
                 booking_uuid=stuck,
                 numeric_customer_id=person.customer_id,
                 captured_contact=person.phone,
+                row_contact=person.phone,
             ),
         ],
         location=registry().locations[COMPANY_ID],
@@ -1020,18 +1026,21 @@ async def test_a_row_nobody_reached_is_not_counted_as_checked(session_maker, mon
                 booking_uuid=first_stuck,
                 numeric_customer_id=person.customer_id,
                 captured_contact=person.phone,
+                row_contact=person.phone,
             ),
             PreviewCandidate(
                 client_id=base + 2,
                 booking_uuid=second_stuck,
                 numeric_customer_id=person.customer_id,
                 captured_contact=person.phone,
+                row_contact=person.phone,
             ),
             PreviewCandidate(
                 client_id=base + 3,
                 booking_uuid=person.booking_uuid,
                 numeric_customer_id=person.customer_id,
                 captured_contact=person.phone,
+                row_contact=person.phone,
             ),
         ],
         location=registry().locations[COMPANY_ID],
@@ -1149,8 +1158,196 @@ async def test_a_number_the_workspace_cannot_read_is_not_a_confirmation(
     run = await _preview(session_maker, monkeypatch, api)
     row = await _only_row(session_maker, run.id)
 
-    assert row.excluded_reason == CANDIDATE_IDENTITY_AMBIGUOUS
+    assert row.excluded_reason == CANDIDATE_IDENTITY_LISTING_INCOMPLETE
+    assert row.meta[PREVIEW_HISTORY_META_KEY]["disposition"] == LiveProofDisposition.RETRYABLE_UNCERTAINTY.value
     assert api.history_calls == []
+
+
+async def test_drifting_customer_pages_refuse_but_a_nameless_complete_card_passes(session_maker, monkeypatch):
+    person = await _earned(session_maker, 1)
+    owner = customer_uuid_for(1)
+    api = _reassigned_world(person, owner=owner, card_phone=person.phone)
+    card = {"uuid": str(owner), "phone": person.phone}
+    pages = []
+
+    async def listing(*, params):
+        pages.append(params["page"])
+        # The first page promised another row. The second silently lowers the total.
+        return {
+            "meta": {
+                "current_page": params["page"],
+                "last_page": 2,
+                "per_page": 1,
+                "total": 2 if params["page"] == 1 else 1,
+            },
+            "data": [card] if params["page"] == 1 else [],
+        }
+
+    monkeypatch.setattr(api, "list_customers", listing)
+    run = await _preview(session_maker, monkeypatch, api)
+    row = await _only_row(session_maker, run.id)
+    assert pages == [1, 2]
+    assert row.excluded_reason == CANDIDATE_IDENTITY_LISTING_INCOMPLETE
+    assert not api.history_calls
+
+    identity_reads = []
+
+    def tracked_session():
+        db = session_maker()
+        identity_reads.append(db)
+        return db
+
+    async def complete(*, params):
+        assert identity_reads
+        assert all(not db.in_transaction() for db in identity_reads)
+        return {"meta": {"current_page": 1, "last_page": 1, "total": 1}, "data": [card]}
+
+    monkeypatch.setattr(api, "list_customers", complete)
+    run = await _preview(session_maker, monkeypatch, api, identity_sessions=tracked_session)
+    row = await _only_row(session_maker, run.id)
+    assert row.status == "candidate"
+    assert row.phone_e164 == person.phone
+    assert api.history_calls == [(str(owner), 1)]
+
+
+@pytest.mark.parametrize(
+    ("bound", "provider_has_new_phone", "expected"),
+    [
+        (False, False, CANDIDATE_CONTACT_NOT_CONFIRMED),
+        (False, True, CANDIDATE_CONTACT_NOT_CONFIRMED),
+        (True, False, CANDIDATE_CONTACT_NOT_CONFIRMED),
+        (True, True, None),
+    ],
+)
+async def test_published_address_requires_current_proof(
+    session_maker, monkeypatch, bound, provider_has_new_phone, expected
+):
+    owner = customer_uuid_for(1)
+    person = await _earned(session_maker, customer_uuid=owner if bound else None)
+    new_phone = "+4915100099999"
+    old_api = _reassigned_world(person, owner=owner, card_phone=person.phone)
+    old_run = await _preview(session_maker, monkeypatch, old_api)
+    old_row = await _only_row(session_maker, old_run.id)
+    assert old_row.status == "candidate"
+    async with session_maker.begin() as session:
+        # An existing snapshot made by the old application can carry Y where
+        # the source event recorded X. Recheck must handle already-created rows.
+        saved_row = await session.get(CampaignRecipient, old_row.id)
+        saved_row.phone_e164 = new_phone
+        card = await session.get(Client, person.client_id)
+        card.phone_e164 = new_phone
+    api = _reassigned_world(person, owner=owner, card_phone=new_phone if provider_has_new_phone else person.phone)
+
+    async def list_old_number(*, params):
+        # An old listing confirms only X, even when the direct read has moved to Y.
+        assert params["phone"] == person.phone
+        return {
+            "meta": {"current_page": 1, "last_page": 1, "total": 1},
+            "data": [{"uuid": str(owner), "phone": person.phone}],
+        }
+
+    monkeypatch.setattr(api, "list_customers", list_old_number)
+    run = await _preview(session_maker, monkeypatch, api)
+    row = await _only_row(session_maker, run.id)
+    assert row.phone_e164 == new_phone
+    assert row.excluded_reason == expected
+    assert row.status == ("candidate" if expected is None else "skipped")
+    assert bool(api.history_calls) == (expected is None)
+    async with session_maker() as session:
+        recheck = await prove_recipient(
+            session,
+            preview_run_id=old_run.id,
+            campaign_recipient_id=old_row.id,
+            expected_company_id=COMPANY_ID,
+            client_reader=api,
+            now=datetime.now(timezone.utc),
+        )
+    assert recheck.proven == (expected is None)
+    assert recheck.origin_reason == expected
+    assert recheck.destination_phone == (new_phone if expected is None else None)
+
+
+@pytest.mark.parametrize(
+    ("error", "reason", "disposition"),
+    [
+        (
+            EasyWeekThrottledError("limited", status_code=429, retry_after=600),
+            API_THROTTLED,
+            LiveProofDisposition.RETRYABLE_UNCERTAINTY,
+        ),
+        (
+            EasyWeekRetryableError("outage", status_code=503),
+            API_RETRYABLE_UNCERTAINTY,
+            LiveProofDisposition.RETRYABLE_UNCERTAINTY,
+        ),
+        (
+            EasyWeekAuthError("forbidden", status_code=403),
+            API_CONFIGURATION_UNAVAILABLE,
+            LiveProofDisposition.PERMANENT_REFUSAL,
+        ),
+    ],
+)
+async def test_lookup_errors_reach_preview_and_voucher_recheck(session_maker, monkeypatch, error, reason, disposition):
+    person = await _earned(session_maker)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+    ready_run = await _preview(session_maker, monkeypatch, api)
+    candidate = await _only_row(session_maker, ready_run.id)
+    assert candidate.status == "candidate"
+
+    async def failed(*, params):
+        raise error
+
+    monkeypatch.setattr(api, "list_customers", failed)
+    run = await _preview(session_maker, monkeypatch, api)
+    row = await _only_row(session_maker, run.id)
+    assert row.status == "skipped"
+    assert row.excluded_reason == reason
+    assert row.meta[PREVIEW_HISTORY_META_KEY]["disposition"] == disposition.value
+    async with session_maker() as session:
+        proof = await prove_recipient(
+            session,
+            preview_run_id=ready_run.id,
+            campaign_recipient_id=candidate.id,
+            expected_company_id=COMPANY_ID,
+            client_reader=api,
+            now=datetime.now(timezone.utc),
+        )
+    assert not proof.proven
+    assert proof.origin_reason == reason
+
+
+async def test_final_voucher_booking_read_cannot_redirect_a_proven_customer(session_maker, monkeypatch):
+    person = await _earned(session_maker)
+    api = _reassigned_world(person, owner=customer_uuid_for(1), card_phone=person.phone)
+    run = await _preview(session_maker, monkeypatch, api)
+    row = await _only_row(session_maker, run.id)
+    assert row.status == "candidate"
+    actual_get = api.get_booking
+    count = 0
+
+    async def moved_during_check(booking_uuid):
+        nonlocal count
+        booking = await actual_get(booking_uuid)
+        count += 1
+        if count == 2:
+            booking["customer"]["uuid"] = str(customer_uuid_for(2))
+        return booking
+
+    monkeypatch.setattr(api, "get_booking", moved_during_check)
+    async with session_maker() as session:
+        proof = await prove_recipient(
+            session,
+            preview_run_id=run.id,
+            campaign_recipient_id=row.id,
+            expected_company_id=COMPANY_ID,
+            client_reader=api,
+            now=datetime.now(timezone.utc),
+        )
+    assert count == 2
+    assert not proof.proven
+    assert proof.origin_reason == SOURCE_BOOKING_OWNER_CHANGED
+    assert proof.easyweek_customer_uuid is None
+    assert proof.destination_phone is None
 
 
 async def test_a_cancellation_right_after_the_run_commits_leaves_no_orphan(

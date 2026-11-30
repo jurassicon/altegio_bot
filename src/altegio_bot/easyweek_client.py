@@ -40,10 +40,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import time
 import uuid as uuid_module
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -131,6 +132,11 @@ _attempt_observer: ContextVar[Callable[[], None] | None] = ContextVar("easyweek_
 # and a preview for another branch running at the same time.
 _retry_after_observer: ContextVar[Callable[[float], None] | None] = ContextVar(
     "easyweek_retry_after_observer", default=None
+)
+
+# Suspend the calling preview's per-customer timer during a provider-ordered delay.
+_pause_observer: ContextVar[Callable[[], AbstractContextManager[None]] | None] = ContextVar(
+    "easyweek_pause_observer", default=None
 )
 
 
@@ -451,7 +457,7 @@ def _parse_retry_after(raw: str | None, *, now: float | None = None) -> float | 
             parsed = parsed.replace(tzinfo=timezone.utc)
         reference = time.time() if now is None else now
         return max(0.0, parsed.timestamp() - reference)
-    if seconds < 0:
+    if not math.isfinite(seconds) or seconds < 0:
         return None
     return seconds
 
@@ -583,6 +589,7 @@ class EasyWeekClient:
         *,
         on_attempt: Callable[[], None] | None = None,
         on_retry_after: Callable[[float], None] | None = None,
+        on_pause: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> Iterator[None]:
         """Watch this task's requests: each transport attempt, each Retry-After.
 
@@ -594,11 +601,13 @@ class EasyWeekClient:
         """
         attempt_token = _attempt_observer.set(on_attempt)
         delay_token = _retry_after_observer.set(on_retry_after)
+        pause_token = _pause_observer.set(on_pause)
         try:
             yield
         finally:
             _attempt_observer.reset(attempt_token)
             _retry_after_observer.reset(delay_token)
+            _pause_observer.reset(pause_token)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -743,8 +752,9 @@ class EasyWeekClient:
                 if attempt < self._max_attempts:
                     # Only reached for a delay this client will wait for: a
                     # longer one has already abandoned the attempt above.
-                    await self._sleep(bounded_retry_delay(retry_after, attempt=attempt) or 0.0)
-                    continue
+                    if retry_after is not None:
+                        await self._wait_retry_after(retry_after)
+                        continue
 
             if attempt < self._max_attempts:
                 await self._sleep(_backoff_delay(attempt))
@@ -757,6 +767,15 @@ class EasyWeekClient:
             type(last_error).__name__,
         )
         raise last_error
+
+    async def _wait_retry_after(self, seconds: float) -> None:
+        """Exclude a mandatory provider delay from a preview's per-customer timer."""
+        pause = _pause_observer.get()
+        if pause is None:
+            await self._sleep(seconds)
+        else:
+            with pause():
+                await self._sleep(seconds)
 
     @staticmethod
     def _raise_for_permanent_status(status: int, *, operation: str, attempt: int) -> None:

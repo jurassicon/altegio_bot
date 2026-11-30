@@ -2159,6 +2159,9 @@ function easyweekBlock(person) {
        about. */
     return detailBlock("Проверка истории", escapeHtml(__HISTORY_CHECK_ABSENT_TEXT__));
   }
+  if (facts.attempted == null) {
+    return detailBlock("Проверка истории", escapeHtml(String(facts.summary || "")));
+  }
   if (!facts.attempted) {
     /* No request ever left this process for this row, so there is nothing
        EasyWeek confirmed and nothing it denied. */
@@ -2170,9 +2173,10 @@ function easyweekBlock(person) {
     /* This read's own moment. On an old preview the live answer may legitimately
        differ from the facts the snapshot was published on, so the screen has to
        say which moment it is showing. */
-    body += "<div class=\"text-muted\">Прочитано: " + escapeHtml(String(facts.checked_at)) + "</div>";
+    body += "<div class=\"text-muted\">Время проверки: " + escapeHtml(String(facts.checked_at)) + "</div>";
   }
-  const title = facts.history_complete ? "Подтверждено EasyWeek" : "EasyWeek ответил не полностью";
+  const title = facts.history_complete ? "Подтверждено EasyWeek"
+    : (facts.fact_source === "easyweek" ? "EasyWeek ответил не полностью" : "Попытка чтения EasyWeek");
   return detailBlock(title, body);
 }
 
@@ -2364,6 +2368,10 @@ function compositionReasonLabel(code) {
     "Исходное бронирование и запись в истории расходятся по времени или состоянию",
   "easyweek_campaign_source_booking_owner_changed": "Бронирование принадлежит другому клиенту",
   "easyweek_campaign_candidate_identity_ambiguous": "Идентичность клиента не подтверждена",
+  "easyweek_campaign_candidate_identity_listing_incomplete":
+    "Поиск клиента в EasyWeek прочитан не полностью — личность не подтверждена",
+  "easyweek_campaign_candidate_contact_not_confirmed":
+    "Телефон строки не подтверждён карточкой EasyWeek",
   "easyweek_campaign_source_customer_uuid_unproven": "Бронирование не называет клиента",
   "easyweek_campaign_api_quota_exhausted": "Исчерпан лимит запросов к EasyWeek",
   "easyweek_campaign_api_throttled": "EasyWeek просит подождать дольше, чем допускает проверка",

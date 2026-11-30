@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from altegio_bot.altegio_loyalty import AltegioLoyaltyClient
 from altegio_bot.campaigns.contracts import ClientCandidate, ClientSnapshot
 from altegio_bot.campaigns.easyweek_customer_history import (
+    FACT_SOURCE_UNCHECKED,
     FirstVisitHistoryFacts,
     LiveProofDisposition,
 )
@@ -464,6 +465,11 @@ async def _verify_easyweek_candidates(
                 # reached: the number this booking's own delivery captured, which
                 # is the only thing such a card can still be proven by.
                 captured_contact=candidate.source_captured_contact,
+                # The number this row would actually be published with. §44.2's
+                # contact route holds it against what the provider confirms for
+                # the proven identity: "we identified X" is no licence to send
+                # to Y.
+                row_contact=candidate.client.phone_e164,
             )
         )
     if not pending:
@@ -482,6 +488,8 @@ async def _verify_easyweek_candidates(
             facts = FirstVisitHistoryFacts(
                 disposition=LiveProofDisposition.PERMANENT_REFUSAL,
                 reason=REGISTRY_UNAVAILABLE,
+                requests_started=0,
+                fact_source=FACT_SOURCE_UNCHECKED,
                 checked_at=outcome.finished_at,
             )
             outcome.facts[client_id] = facts

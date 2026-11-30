@@ -923,6 +923,8 @@ async def test_without_a_barrier_the_retry_path_is_unchanged() -> None:
         # to wait are two different facts, and collapsing them is what turned a
         # sixty-second instruction into a ten-second retry.
         ("99999", 99999.0),
+        ("inf", None),
+        ("NaN", None),
         ("-5", None),  # negative ignored
         ("garbage", None),
         ("", None),

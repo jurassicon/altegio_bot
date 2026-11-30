@@ -84,6 +84,7 @@ from typing import Any, Collection, Final
 from sqlalchemy import func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from altegio_bot.campaigns.easyweek_campaign_period import campaign_period_label
 from altegio_bot.easyweek_locations import EasyWeekLocationRegistry, configured_easyweek_locations
 from altegio_bot.easyweek_normalizer import (
     PG_BIGINT_MAX,
@@ -1640,7 +1641,7 @@ async def build_report(
 
     period = None
     if header.campaign_period_start is not None and header.campaign_period_end is not None:
-        period = f"{header.campaign_period_start.date().isoformat()}..{header.campaign_period_end.date().isoformat()}"
+        period = campaign_period_label(header.campaign_period_start, header.campaign_period_end)
 
     return BookingReport(
         report_known=True,

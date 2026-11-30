@@ -236,29 +236,12 @@ def entitlement_period_variants(
     *,
     zone: ZoneInfo | None = None,
 ) -> tuple[tuple[datetime, datetime], ...]:
-    """Every pair of stored bounds that means these same two days.
+    """Physical representations of the chosen period, in stable preference order.
 
-    Why a set and not one value
-    ---------------------------
-    :func:`canonical_campaign_period` decides what a NEW row stores, and the
-    unique index compares exactly that — which closes the case of two new rows,
-    and the case of a new row against the legacy shape the old form wrote,
-    because the canonical value IS the legacy shape. It does not close the case
-    of a row already in the ledger that was written under the previous code from
-    the FIXED form: that code stored the run's own bounds for a range it did not
-    recognise as a month, so a 5–9 October batch frozen then holds the
-    branch-local half-open pair. Nothing about that row equals the canonical
-    value, and the person in it would have been given a second voucher.
-
-    So the pre-check asks about every representation this campaign has ever
-    stored for these days, and the write still stores the canonical one.
-    Deliberately only those: the previous code also collapsed 1–28 October onto
-    the whole month, and including that would conflate a short wave with the full
-    one and refuse a voucher nobody has been given.
-
-    The canonical pair comes first, because that is the one a new row will hold.
-    Duplicates are dropped and the order is stable, so a query built from this is
-    reproducible.
+    The first is the canonical UTC key. For a recognised calendar range the
+    other is its branch-local half-open interval. Both also occur in historical
+    batch headers. FREEZE may use the second key for a customer whose canonical
+    key is occupied by a historical slot for different days.
     """
     tz = zone or branch_timezone()
     variants: list[tuple[datetime, datetime]] = [canonical_campaign_period(period_start, period_end, zone=tz)]

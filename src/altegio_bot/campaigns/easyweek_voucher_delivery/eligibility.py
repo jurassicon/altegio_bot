@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_customer_history import (
     FACT_SOURCE_EASYWEEK,
+    SOURCE_BOOKING_OWNER_CHANGED,
     SOURCE_CUSTOMER_UUID_UNPROVEN,
 )
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader, FutureBookingState, evaluate_recipient
@@ -425,12 +426,21 @@ async def prove_recipient(
     checks["live_guard_ready"] = result.live_guard_ready
     history_facts = result.history_facts
 
+    if not result.local_eligible:
+        return RecipientProof(
+            False,
+            result.reasons,
+            recipient_basis=basis,
+            checks=checks,
+            history_facts=history_facts,
+            origin_reason=result.origin_reason,
+            origin_source=result.origin_source,
+        )
+
     reasons: list[str] = []
     if result.retryable_uncertainty:
         # Uncertainty is not permission to proceed and not proof of refusal.
         reasons.append(LIVE_GUARD_UNCERTAIN)
-    if not result.local_eligible:
-        reasons.append(RECIPIENT_IDENTITY_UNPROVEN)
     if not result.source_booking_current:
         reasons.append(SOURCE_BOOKING_NOT_CURRENT)
     if not result.customer_identity_current:
@@ -468,8 +478,9 @@ async def prove_recipient(
         return RecipientProof(False, (LIVE_GUARD_UNCERTAIN,), recipient_basis=basis, checks=checks)
 
     customer_uuid = _booking_customer_uuid(payload, expected_booking_uuid=booking_uuid)
-    checks["customer_uuid_proven"] = customer_uuid is not None
-    if customer_uuid is None:
+    same_owner = customer_uuid is not None and customer_uuid == str(result.proven_customer_uuid)
+    checks["customer_uuid_proven"] = same_owner
+    if not same_owner:
         return RecipientProof(
             False,
             (CUSTOMER_IDENTITY_NOT_CURRENT,),
@@ -478,7 +489,7 @@ async def prove_recipient(
             history_facts=history_facts,
             # Decided by this read, not by the guard above: the booking answered
             # and did not name a customer we can use.
-            origin_reason=SOURCE_CUSTOMER_UUID_UNPROVEN,
+            origin_reason=SOURCE_CUSTOMER_UUID_UNPROVEN if customer_uuid is None else SOURCE_BOOKING_OWNER_CHANGED,
             origin_source=FACT_SOURCE_EASYWEEK,
         )
 

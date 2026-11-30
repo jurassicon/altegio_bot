@@ -579,6 +579,7 @@ async def seed_production_preview(
     run_mode: str = "preview",
     recipient_status: str = "candidate",
     bases: list[str] | None = None,
+    reverse_order: bool = False,
     customer_uuids: list[str | None] | None = None,
     opted_out: list[bool] | None = None,
     period_start: datetime = PERIOD_START,
@@ -609,7 +610,8 @@ async def seed_production_preview(
             await session.flush()
 
             recipient_ids: list[int] = []
-            for position in range(count):
+            positions = range(count)
+            for position in reversed(positions) if reverse_order else positions:
                 index = offset + position
                 basis = bases[position] if bases is not None else RECIPIENT_BASIS_MANUAL
                 customer = customer_uuids[position] if customer_uuids is not None else CUSTOMER_UUIDS[index]

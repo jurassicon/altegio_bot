@@ -68,6 +68,7 @@ from altegio_bot.easyweek_log_redaction import REDACTED, EasyWeekUrlLogFilter
 from altegio_bot.tests.easyweek_preview_history_fixtures import (
     SyntheticEasyWeek,
     customer_uuid_for,
+    synthetic_card_phone,
 )
 
 BOOKING_UUID = uuid.UUID("4a000000-0000-4000-8000-000000000001")
@@ -304,7 +305,7 @@ async def _verify(
         return OwnerVerdict(proven=True)
 
     return await verify_preview_candidates(
-        [PreviewCandidate(client_id=client_id, booking_uuid=BOOKING_UUID)],
+        [PreviewCandidate(client_id=client_id, booking_uuid=BOOKING_UUID, row_contact=synthetic_card_phone(1))],
         location=LOCATION,
         period_start=PERIOD_START,
         period_end=PERIOD_END,
@@ -389,7 +390,10 @@ async def _verify_many(
         return OwnerVerdict(proven=True)
 
     return await verify_preview_candidates(
-        [PreviewCandidate(client_id=client_id, booking_uuid=booking) for client_id, booking in bookings],
+        [
+            PreviewCandidate(client_id=client_id, booking_uuid=booking, row_contact=synthetic_card_phone(client_id))
+            for client_id, booking in bookings
+        ],
         location=LOCATION,
         period_start=PERIOD_START,
         period_end=PERIOD_END,
@@ -1027,3 +1031,85 @@ async def test_one_retry_is_two_attempts_counted_at_the_transport() -> None:
     assert len(seen) == 2
     # And both of them were paid for.
     assert quota.granted_within_window() == 2
+
+
+async def test_short_retry_after_waits_do_not_consume_the_customers_read_budget(loop_clock, monkeypatch):
+    monkeypatch.setattr(preview_history, "READ_PAUSE_SECONDS", 0)
+    world = _world()
+    attempts = {}
+    replies = {
+        f"/bookings/{BOOKING_UUID}": {"data": await world.get_booking(str(BOOKING_UUID))},
+        f"/customers/{CUSTOMER_UUID}": {"data": await world.get_customer(str(CUSTOMER_UUID))},
+        "/bookings": await world.list_customer_bookings(str(CUSTOMER_UUID), page=1),
+    }
+
+    def handler(request):
+        path = request.url.path.removeprefix(httpx.URL(CANONICAL_API_BASE_URL).path.rstrip("/"))
+        attempts[path] = attempts.get(path, 0) + 1
+        if attempts[path] < 3:
+            return httpx.Response(429, headers={"Retry-After": "8"})
+        return httpx.Response(200, json=replies[path])
+
+    quota = ReadQuota(clock=loop_clock.time, sleep=loop_clock.sleep)
+    async with EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=loop_clock.sleep,
+    ) as client:
+        outcome = await _verify(quota=quota, api=client, budget=100.0)
+    assert outcome.facts[1].ready
+    assert outcome.facts[1].requests_started == 9
+    assert loop_clock.slept.count(8.0) == 6
+
+
+async def test_parallel_short_preview_refuses_a_known_cooldown_while_a_long_preview_waits():
+    clock = _Clock()
+    sleeping = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait(seconds):
+        sleeping.set()
+        await release.wait()
+        await clock.sleep(seconds)
+
+    quota = ReadQuota(clock=clock.time, sleep=wait)
+    quota.defer_for(60.0)
+    long_preview = asyncio.create_task(_verify(quota=quota, api=_world(), budget=120.0))
+    untouched = _world()
+    try:
+        await asyncio.wait_for(sleeping.wait(), timeout=2.0)
+        short = await asyncio.wait_for(_verify(quota=quota, api=untouched, budget=5.0), timeout=2.0)
+    finally:
+        release.set()
+        long = await long_preview
+
+    assert long.facts[1].ready
+    assert short.facts[1].reason == API_THROTTLED
+    assert short.facts[1].requests_started == 0
+    assert not untouched.booking_calls
+
+
+async def test_own_retry_after_past_the_phase_deadline_refuses_before_sleeping():
+    requests = []
+    sleeps = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(429, headers={"Retry-After": "8"})
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    async with EasyWeekClient(
+        api_key="synthetic-key",
+        workspace_slug="synthetic-workspace",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(handler),
+        sleep=sleep,
+    ) as client:
+        outcome = await _verify(quota=ReadQuota(), api=client, budget=5)
+    assert outcome.facts[1].reason == API_THROTTLED
+    assert outcome.facts[1].requests_started == len(requests) == 1
+    assert sleeps == []

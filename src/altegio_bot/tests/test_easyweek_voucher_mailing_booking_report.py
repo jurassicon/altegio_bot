@@ -19,12 +19,14 @@ tests is about exactly that.
 from __future__ import annotations
 
 import uuid as uuid_module
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pytest
 from sqlalchemy import func, select
 
+from altegio_bot.campaigns.easyweek_campaign_period import period_bounds_from_dates
 from altegio_bot.campaigns.easyweek_voucher_production import booking_attribution as attribution
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
 from altegio_bot.models.models import (
@@ -174,6 +176,17 @@ async def test_a_frozen_batch_with_no_send_attributes_nothing(
     assert report.summary()["booked_after_send"] == 0
     # And no scan was even attempted: without an anchor there is no window.
     assert report.scan.scanned_events == 0
+
+
+@pytest.mark.parametrize(("first", "last"), [(5, 9), (1, 28)])
+async def test_compact_report_preserves_the_operators_calendar_days(
+    session_maker, production_configuration, workspace_branches, binding_key, first, last
+):
+    first_day, last_day = date(2026, 10, first), date(2026, 10, last)
+    start, end = period_bounds_from_dates(first_day, last_day, zone=ZoneInfo("Europe/Berlin"))
+    _, batch_id, _ = await frozen_batch(session_maker, FakeReader(count=1), count=1, period_start=start, period_end=end)
+    report = await _report(session_maker, batch_id=batch_id)
+    assert report.campaign_period == f"{first_day.isoformat()}..{last_day.isoformat()}"
 
 
 async def test_an_unknown_batch_id_is_reported_as_unknown(

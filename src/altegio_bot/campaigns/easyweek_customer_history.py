@@ -13,7 +13,9 @@ from altegio_bot.easyweek_client import (
     CUSTOMER_BOOKINGS_PER_PAGE,
     EasyWeekAuthError,
     EasyWeekConfigError,
+    EasyWeekError,
     EasyWeekNotFoundError,
+    EasyWeekProtocolError,
     EasyWeekRetryableError,
     EasyWeekThrottledError,
 )
@@ -33,6 +35,17 @@ SOURCE_BOOKING_OWNER_CHANGED: Final = "easyweek_campaign_source_booking_owner_ch
 # Not an accusation and not a clearance: an identity that cannot be decided
 # gives no right to read a history or to publish a row.
 CANDIDATE_IDENTITY_AMBIGUOUS: Final = "easyweek_campaign_candidate_identity_ambiguous"
+# The workspace's answer about who holds a number could not be trusted: an
+# envelope that changed its mind about how much there was, a malformed page, a
+# page cap. Its own code because it is not a statement about the candidate at
+# all — it says the read was unfinished, and an unfinished read is neither an
+# absence nor a unique match.
+CANDIDATE_IDENTITY_LISTING_INCOMPLETE: Final = "easyweek_campaign_candidate_identity_listing_incomplete"
+# The number that would be written on the published row is not the number the
+# provider confirms for the identity we proved. Its own code: nobody came twice
+# and nothing is ambiguous — the address is simply not the confirmed one, and
+# sending to it would be sending to somebody we never verified.
+CANDIDATE_CONTACT_NOT_CONFIRMED: Final = "easyweek_campaign_candidate_contact_not_confirmed"
 BOOKING_UUID_MISMATCH: Final = "easyweek_campaign_booking_uuid_mismatch"
 BOOKING_LOCATION_MISMATCH: Final = "easyweek_campaign_booking_location_mismatch"
 BOOKING_CANCELED: Final = "easyweek_campaign_booking_canceled"
@@ -125,10 +138,28 @@ OwnerCheck = Callable[[uuid.UUID], Awaitable[str | None]]
 # Takes the proven customer UUID and the card's contact exactly as the provider
 # sent it, unnormalised; the judgement normalises both sides through one
 # contract. ``None`` means the link is proven.
-ContactCheck = Callable[[uuid.UUID, str | None], Awaitable[str | None]]
+ContactCheck = Callable[[uuid.UUID, str | None], Awaitable["ContactVerdict | None"]]
+
+
+@dataclass(frozen=True)
+class ContactVerdict:
+    """Why §44.2's contact route did not confirm this identity.
+
+    Carries the DISPOSITION as well as the reason, because the three ways this
+    route fails are three different things to do next: an ambiguous identity and
+    an unconfirmed address are decided and permanent, an unfinished listing or a
+    provider that faltered is worth asking again. Collapsing them into one
+    permanent refusal told an operator that a customer could not be identified
+    when in fact the workspace had not answered.
+    """
+
+    reason: str
+    disposition: LiveProofDisposition = LiveProofDisposition.PERMANENT_REFUSAL
 
 
 class CustomerHistoryReader(Protocol):
+    async def list_customers(self, *, params: dict[str, Any]) -> dict[str, Any]: ...
+
     async def get_booking(self, booking_uuid: str) -> dict[str, Any]: ...
 
     async def get_customer(self, customer_uuid: str) -> dict[str, Any]: ...
@@ -816,7 +847,7 @@ class FirstVisitHistoryFacts:
     # Which system the deciding fact came from. ``local`` for a refusal the local
     # chain reached without any HTTP at all, ``unchecked`` for a row nothing was
     # read for, ``easyweek`` for everything the provider answered.
-    fact_source: str = FACT_SOURCE_EASYWEEK
+    fact_source: str | None = FACT_SOURCE_EASYWEEK
 
     @property
     def ready(self) -> bool:
@@ -882,16 +913,26 @@ def local_refusal_facts(
     )
 
 
-def _facts_from_refusal(proof: CustomerLiveProof, *, checked_at: datetime) -> FirstVisitHistoryFacts:
-    """A read that never produced a complete history, as facts with no counts."""
+def _facts_from_read_error(exc: Exception, *, stage: str, checked_at: datetime) -> FirstVisitHistoryFacts:
+    """A provider response and an unanswered request leave different evidence."""
+    proof = _api_refusal(exc, stage=stage)
+    source = None
+    if isinstance(exc, EasyWeekProtocolError) or (isinstance(exc, EasyWeekError) and exc.status_code is not None):
+        source = FACT_SOURCE_EASYWEEK
+    elif isinstance(exc, (EasyWeekConfigError, QuotaExhausted)):
+        source = FACT_SOURCE_UNCHECKED
     return FirstVisitHistoryFacts(
         disposition=proof.disposition,
         reason=proof.reason,
-        source_booking_current=proof.source_booking_current,
+        source_booking_current=stage == "customer" or proof.source_booking_current,
         customer_identity_current=proof.customer_identity_current,
         history_complete=False,
         future_booking=FutureBookingState.UNCHECKED,
         pages_read=proof.pages_read,
+        # The first call's transport attempts cover the whole check so far.
+        # On a later call its own count would omit the earlier booking read.
+        requests_started=exc.attempts if stage == "source" and isinstance(exc, EasyWeekError) else None,
+        fact_source=source,
         checked_at=checked_at,
     )
 
@@ -925,7 +966,7 @@ async def prove_first_visit_composition(
     try:
         direct_payload = await reader.get_booking(str(expected_booking_uuid))
     except Exception as exc:  # noqa: BLE001 - only typed classes are inspected
-        return _facts_from_refusal(_api_refusal(exc, stage="source"), checked_at=checked_at)
+        return _facts_from_read_error(exc, stage="source", checked_at=checked_at)
     source, reason, disposition = _source_booking(
         direct_payload,
         expected_booking_uuid=expected_booking_uuid,
@@ -963,8 +1004,7 @@ async def prove_first_visit_composition(
     try:
         customer_payload = await reader.get_customer(str(source.customer_uuid))
     except Exception as exc:  # noqa: BLE001
-        refusal = _api_refusal(exc, stage="customer")
-        return _facts_from_refusal(refusal, checked_at=checked_at)
+        return _facts_from_read_error(exc, stage="customer", checked_at=checked_at)
     observed_customer_uuid = _customer_uuid(customer_payload)
     if observed_customer_uuid is None:
         return FirstVisitHistoryFacts(
@@ -988,11 +1028,15 @@ async def prove_first_visit_composition(
         # only moment §44.2's contact route can be applied — it needs the card's
         # number — and the last moment at which applying it still saves a
         # stranger's booking list from being walked.
-        contact_reason = await contact_check(source.customer_uuid, _customer_contact(customer_payload))
-        if contact_reason is not None:
+        try:
+            contact_verdict = await contact_check(source.customer_uuid, _customer_contact(customer_payload))
+        except (EasyWeekError, QuotaExhausted, WorkspacePaused) as exc:
+            reason, disposition = classify_read_failure(exc, stage="customer")
+            contact_verdict = ContactVerdict(reason, disposition)
+        if contact_verdict is not None:
             return FirstVisitHistoryFacts(
-                disposition=LiveProofDisposition.PERMANENT_REFUSAL,
-                reason=contact_reason,
+                disposition=contact_verdict.disposition,
+                reason=contact_verdict.reason,
                 source_booking_current=True,
                 # The card read back as the customer the booking names — but
                 # whether that customer is THIS row's is precisely what could not

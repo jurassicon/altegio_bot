@@ -811,15 +811,11 @@ async def _composition_lines(
     lines: list[RecipientLine] = []
     for member in composition.members:
         reasons = [composition_module.translate_reason(reason) for reason in member.proof.reasons]
-        # Which of them is the LIVE read's own verdict, before translation: the
-        # facts view reports that code, and everything else on this row came from
-        # the local chain. Compared on the untranslated codes, because that is
-        # what both sides are.
         live_facts = history_check_view(getattr(member.proof, "history_facts", None))
-        live_code = live_facts.get("reason") if live_facts else None
-        local_codes = [
-            composition_module.translate_reason(reason) for reason in member.proof.reasons if reason != live_code
-        ]
+        origin_reason = getattr(member.proof, "origin_reason", None)
+        # Downstream guards can return compatibility codes for the same failure.
+        # Only the originating decision establishes which system supplied it.
+        local_codes = [] if origin_reason else reasons.copy()
         if member.slot in duplicates:
             # The one batch-level blocker that CAN be pinned to rows reliably: the
             # duplicate is these two members and nobody else, which is what the
@@ -827,6 +823,7 @@ async def _composition_lines(
             # of this preview are named — no customer UUID, and nothing about any
             # other campaign's people.
             reasons.append(COMPOSITION_DUPLICATE_CUSTOMER)
+            local_codes.append(COMPOSITION_DUPLICATE_CUSTOMER)
         proven_name = (member.proof.client_display_name or "").strip()
         fallback = preview_names.get(member.campaign_recipient_id, "") if not proven_name else ""
         lines.append(
@@ -853,7 +850,7 @@ async def _composition_lines(
                 # report, and for that row the answer is honestly nothing.
                 history_check=live_facts,
                 local_reasons=tuple(dict.fromkeys(local_codes)),
-                origin_reason=getattr(member.proof, "origin_reason", None),
+                origin_reason=origin_reason,
                 origin_source=getattr(member.proof, "origin_source", None),
             )
         )

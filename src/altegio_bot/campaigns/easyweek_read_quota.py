@@ -37,8 +37,8 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
-from contextlib import nullcontext
-from typing import Any, Awaitable, Callable, Final, Mapping, Protocol
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from typing import Any, Awaitable, Callable, Final, Iterator, Mapping, Protocol
 
 from altegio_bot.easyweek_client import CUSTOMER_BOOKINGS_PER_PAGE
 
@@ -51,6 +51,16 @@ QUOTA_WINDOW_SECONDS: Final = 60.0
 # for the reads this process makes outside any limiter — a webhook's own lookup,
 # say — so a preview cannot be the reason one of those is rate-limited.
 WORKSPACE_READ_BUDGET_PER_MINUTE: Final = 50
+
+
+@contextmanager
+def _suspended(budget: "SupportsSuspend") -> Iterator[None]:
+    """*budget* stood down for the duration of a block."""
+    budget.suspend()
+    try:
+        yield
+    finally:
+        budget.resume()
 
 
 class SupportsSuspend(Protocol):
@@ -154,6 +164,9 @@ class ReadQuota:
         """Seconds until this key may be read again; ``0.0`` when it may now."""
         return max(0.0, self._paused_until - self._clock())
 
+    def pause_outlasts(self, deadline: float | None) -> bool:
+        return deadline is not None and self._paused_until >= deadline
+
     async def acquire(
         self,
         *,
@@ -175,6 +188,13 @@ class ReadQuota:
         per-candidate read timeout that counted the wait would expire on a
         perfectly healthy API.
         """
+        # Asked BEFORE the gate, so a caller whose deadline is already inside a
+        # pause the workspace ordered is told at once rather than queueing behind
+        # whoever is sitting that pause out. A short preview running beside a long
+        # one has to get its answer now: the answer cannot change by waiting, and
+        # waiting for it is the whole of its budget.
+        if self.pause_outlasts(deadline):
+            raise WorkspacePaused
         entered = self._clock()
         # Suspended for the WHOLE acquisition and from its first instant: the
         # queue for the gate, the pause the workspace ordered and the wait for
@@ -194,7 +214,7 @@ class ReadQuota:
                     # been told to wait may not be read even if this process has
                     # permits to spare.
                     if self._paused_until > now:
-                        if deadline is not None and self._paused_until > deadline:
+                        if self.pause_outlasts(deadline):
                             raise WorkspacePaused
                         await self._sleep(max(0.0, self._paused_until - now))
                         continue
@@ -278,7 +298,22 @@ class QuotaLimitedReader:
             if self._on_attempt is not None:
                 self._on_attempt()
             return nullcontext()
-        return hook(on_attempt=self._on_attempt, on_retry_after=self._quota.defer_for)
+        return hook(
+            on_attempt=self._on_attempt,
+            on_retry_after=self._quota.defer_for,
+            # The client's own mandatory pause before a repeat. Stood outside the
+            # caller's read budget for exactly as long as it lasts: the provider
+            # ordered it, and charging it to the card's own allowance is the same
+            # mistake as charging the queue for a permit.
+            on_pause=self._paused,
+        )
+
+    def _paused(self) -> AbstractContextManager[None]:
+        if self._quota.pause_outlasts(self._deadline):
+            raise WorkspacePaused
+        if self._budget is None:
+            return nullcontext()
+        return _suspended(self._budget)
 
     def _barrier(self) -> Any:
         # The client asks this between a retry delay and the repeat request. A

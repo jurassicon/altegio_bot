@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
@@ -21,6 +22,7 @@ from altegio_bot.campaigns.configuration import resolve_campaign_readiness
 from altegio_bot.campaigns.easyweek_customer_history import (
     API_CONFIGURATION_UNAVAILABLE,
     API_RETRYABLE_UNCERTAINTY,
+    API_THROTTLED,
 )
 from altegio_bot.campaigns.easyweek_eligibility import (
     BOOKING_CANCELED,
@@ -32,6 +34,7 @@ from altegio_bot.campaigns.easyweek_eligibility import (
     CONFLICTING_FIRST_VISIT_EVIDENCE,
     evaluate_booking_response,
     evaluate_local_evidence,
+    evaluate_recipient,
 )
 from altegio_bot.campaigns.easyweek_segment import (
     SEGMENT_SOURCE,
@@ -45,6 +48,7 @@ from altegio_bot.campaigns.provider import (
 from altegio_bot.campaigns.runner import RunParams
 from altegio_bot.easyweek_client import (
     EasyWeekAuthError,
+    EasyWeekClient,
     EasyWeekConfigError,
     EasyWeekNotFoundError,
     EasyWeekRetryableError,
@@ -815,6 +819,51 @@ async def test_preflight_classifies_api_without_writes_or_attempts(
     assert report.send_ready_count == 0
     assert report.ready_for_send is False
     assert before == after == (0, 0)
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [(404, BOOKING_NOT_FOUND), (429, API_THROTTLED), (None, API_RETRYABLE_UNCERTAINTY)],
+    ids=["not-found", "throttled", "transport-timeout"],
+)
+async def test_recheck_distinguishes_http_refusals_from_an_unanswered_request(
+    session_maker, monkeypatch: pytest.MonkeyPatch, status: int | None, reason: str
+) -> None:
+    run = await _preview(session_maker, monkeypatch)
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if status is None:
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
+        return httpx.Response(status, headers={"Retry-After": "3600"} if status == 429 else {})
+
+    async with (
+        EasyWeekClient(
+            api_key="fixture-key",
+            workspace_slug="fixture",
+            transport=httpx.MockTransport(respond),
+            max_attempts=1,
+        ) as reader,
+        session_maker() as session,
+    ):
+        recipient = await session.scalar(select(CampaignRecipient).where(CampaignRecipient.campaign_run_id == run.id))
+        assert recipient is not None
+        result = await evaluate_recipient(
+            session,
+            run=run,
+            recipient=recipient,
+            registry=_registry(),
+            allowed_categories_raw=json.dumps(["Wimpernverlängerung"]),
+            client_reader=reader,
+            now=NOW,
+        )
+    assert [r.method for r in requests] == ["GET"]
+    assert not result.live_guard_ready
+    assert result.origin_reason == reason
+    view = preview_history.history_check_view(result.history_facts)
+    assert view is not None and view["attempted"] is True
+    assert result.origin_source == view["fact_source"] == ("easyweek" if status is not None else None)
 
 
 async def test_preflight_success_is_partial_truncatable_and_never_send_ready(

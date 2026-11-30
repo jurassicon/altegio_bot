@@ -82,12 +82,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from altegio_bot.campaigns.easyweek_campaign_period import (
     campaign_period_label_from_iso,
-    canonical_campaign_period,
     entitlement_period_variants,
 )
 from altegio_bot.campaigns.easyweek_voucher_delivery.binding import voucher_code_matches
 from altegio_bot.campaigns.easyweek_voucher_production import delivery_evidence
-from altegio_bot.campaigns.easyweek_voucher_production.composition import source_proof_digest
+from altegio_bot.campaigns.easyweek_voucher_production.composition import (
+    available_entitlement_keys,
+    source_proof_digest,
+)
 from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     PRODUCTION_SCHEMA_VERSION,
     PRODUCTION_SCOPE,
@@ -1041,10 +1043,13 @@ async def freeze_batch(
                     return FreezeOutcome(False, FREEZE_APPLIED, snapshot)
                 return FreezeOutcome(False, FREEZE_REFUSED_EXISTS, snapshot)
 
-            # 2. Under that lock, every recipient as it is NOW. A Remove that
+            # 2. Lock clients in a stable order: two different previews can list
+            # the same customers in opposite slot order. Snapshot order is used
+            # again when comparing active rows and when writing the slots.
+            # Under the run lock, every recipient is read as it is NOW. A Remove that
             # won the race has already set `status='skipped'`, and this is where
             # that becomes visible rather than in a check taken seconds ago.
-            for entry in identity.items:
+            for entry in sorted(identity.items, key=lambda item: item.easyweek_customer_uuid):
                 from altegio_bot.campaigns.easyweek_manual_identity import local_identity
 
                 recipient = await session.get(CampaignRecipient, entry.campaign_recipient_id)
@@ -1123,16 +1128,13 @@ async def freeze_batch(
             # freezing two previews of one wave for one person both pass a
             # pre-check, and only one of them may commit. The index settles the
             # representation it compares; this settles the rest.
-            from altegio_bot.campaigns.easyweek_voucher_production.composition import (
-                entitlement_already_taken,
-            )
-
-            if await entitlement_already_taken(
+            keys = await available_entitlement_keys(
                 session,
                 customer_uuids=[entry.easyweek_customer_uuid for entry in identity.items],
                 periods=entitlement_period_variants(identity.campaign_period_start, identity.campaign_period_end),
                 exclude_batch_id=None,
-            ):
+            )
+            if keys is None:
                 return FreezeOutcome(False, FREEZE_REFUSED_ENTITLEMENT, BatchSnapshot(exists=False))
 
             now = utcnow()
@@ -1171,10 +1173,8 @@ async def freeze_batch(
             session.add(header)
             await session.flush()
 
-            entitlement_start, entitlement_end = canonical_campaign_period(
-                identity.campaign_period_start, identity.campaign_period_end
-            )
             for entry in identity.items:
+                entitlement_start, entitlement_end = keys[entry.easyweek_customer_uuid]
                 session.add(
                     EasyWeekVoucherProductionBatchItem(
                         batch_id=header.id,
@@ -1192,12 +1192,6 @@ async def freeze_batch(
                         campaign_run_id=identity.campaign_run_id,
                         campaign_recipient_id=entry.campaign_recipient_id,
                         easyweek_customer_uuid=uuid_module.UUID(entry.easyweek_customer_uuid),
-                        # The ENTITLEMENT identity of the campaign month, not the
-                        # interval. These two columns exist for one reason — the
-                        # table-wide unique key that makes "one voucher per person
-                        # per campaign period" true across batches — and a key only
-                        # works while every representation of one month maps onto
-                        # one value. The header keeps the run's real interval.
                         campaign_period_start=entitlement_start,
                         campaign_period_end=entitlement_end,
                         voucher_value_minor=identity.contract.face_value_minor,

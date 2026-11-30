@@ -1624,6 +1624,21 @@ def _origin_row(**changes: object) -> dict[str, object]:
     ("label", "row", "expected"),
     [
         (
+            "transport-timeout",
+            _origin_row(
+                origin_reason="easyweek_campaign_api_retryable_uncertainty",
+                history_check={
+                    "stage": "unverified",
+                    "attempted": True,
+                    "requests_started": 1,
+                    "history_complete": False,
+                    "fact_source": None,
+                    "summary": "Историю не удалось проверить.",
+                },
+            ),
+            ["Попытка чтения EasyWeek", "Историю не удалось проверить"],
+        ),
+        (
             # Decided before any request, by this workspace's own records. The
             # screen used to say there were no historical check data, which sent
             # whoever read it to look at EasyWeek.

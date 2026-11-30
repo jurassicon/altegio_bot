@@ -11,14 +11,16 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_candidate_owner import (
-    WorkspaceLookup,
+    contact_route_local_refusal,
+    contact_route_lookup_refusal,
+    destination_refusal,
+    lookup_workspace_contact,
     owner_binding_verdict,
-    owner_contact_refusal,
 )
 from altegio_bot.campaigns.easyweek_customer_history import (
-    FACT_SOURCE_EASYWEEK,
+    CANDIDATE_IDENTITY_AMBIGUOUS,
     FACT_SOURCE_LOCAL,
-    FACT_SOURCE_UNCHECKED,
+    ContactVerdict,
     CustomerHistoryReader,
     FutureBookingState,
     LiveProofDisposition,
@@ -36,7 +38,6 @@ from altegio_bot.easyweek_client import (
     EasyWeekRetryableError,
 )
 from altegio_bot.easyweek_locations import EasyWeekLocation, EasyWeekLocationRegistry
-from altegio_bot.easyweek_migration.customer_api import CustomerLookup, lookup_customer_by_phone
 from altegio_bot.easyweek_normalizer import NormalizationError, SucceededVisit, normalize_succeeded_visit_event
 from altegio_bot.easyweek_service_category import evaluate_service_category
 from altegio_bot.models.models import (
@@ -145,6 +146,8 @@ class CampaignEligibilityResult:
     # through unchanged.
     origin_reason: str | None = None
     origin_source: str | None = None
+    # Only in memory, to bind the final provider read to the verified recipient.
+    proven_customer_uuid: uuid.UUID | None = None
 
     @property
     def no_active_future_booking(self) -> bool:
@@ -452,6 +455,7 @@ async def evaluate_recipient(
 
     assert visit is not None and location is not None
     identity_proven = False
+    booking_owner: uuid.UUID | None = None
     if client_reader is None:
         return CampaignEligibilityResult(
             local_eligible=True,
@@ -491,30 +495,41 @@ async def evaluate_recipient(
             numeric_customer_id=client.altegio_client_id,
             observed_customer_uuid=observed,
         )
-        nonlocal identity_proven
+        nonlocal identity_proven, booking_owner
+        booking_owner = observed
         identity_proven = verdict.proven
         return verdict.refusal
 
-    async def contact_check(observed: uuid.UUID, observed_contact: str | None) -> str | None:
+    async def contact_check(observed: uuid.UUID, observed_contact: str | None) -> ContactVerdict | None:
         if identity_proven:
-            return None
+            return destination_refusal(recipient.phone_e164, observed_contact)
         assert client is not None
-        lookup: WorkspaceLookup | None = None
-        if hasattr(client_reader, "list_customers"):
-            # §44.2's route needs the workspace's own answer about who holds the
-            # captured number. A reader that cannot ask is not a licence to skip
-            # the question: the route then simply does not succeed.
-            async def workspace_lookup(phone: str) -> CustomerLookup:
-                return await lookup_customer_by_phone(client_reader, phone)
-
-            lookup = workspace_lookup
-        return await owner_contact_refusal(
+        # The local half first and on its own, so the database question is
+        # finished before anything external is asked — the same ordering the
+        # preview phase uses, and the same reason: the external half may queue
+        # for a permit or sit out a pause the workspace ordered.
+        local = await contact_route_local_refusal(
             session,
             numeric_customer_id=client.altegio_client_id,
             observed_customer_uuid=observed,
             captured_contact=captured,
+        )
+        if local is not None:
+            return local
+        if not hasattr(client_reader, "list_customers"):
+            # §44.2's route needs the workspace's own answer about who holds the
+            # captured number. A reader that cannot ask is not a licence to skip
+            # the question: the route then simply does not succeed.
+            return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
+        contact = normalize_phone_candidate(captured)
+        assert contact is not None  # the local half refuses an unusable number
+        return contact_route_lookup_refusal(
+            await lookup_workspace_contact(client_reader, contact),
+            observed_customer_uuid=observed,
             observed_contact=observed_contact,
-            workspace_lookup=lookup,
+            # The number this recipient row carries, which is where a message
+            # would really go.
+            row_contact=recipient.phone_e164,
         )
 
     proof = await prove_customer_booking_history(
@@ -542,14 +557,10 @@ async def evaluate_recipient(
         future_booking=proof.future_booking,
         live_guard_ready=proof.live_guard_ready,
         pages_read=proof.pages_read,
-        # The live read's own reason, straight from the shared history
-        # vocabulary, plus where it came from. `history_complete` or a page
-        # actually read means the provider answered; otherwise nothing did.
         origin_reason=proof.reason,
-        origin_source=FACT_SOURCE_EASYWEEK
-        if (proof.history_complete or proof.pages_read or proof.source_booking_current)
-        else FACT_SOURCE_UNCHECKED,
+        origin_source=proof.history_facts.get("fact_source") if proof.history_facts else None,
         history_facts=proof.history_facts,
+        proven_customer_uuid=booking_owner if proof.live_guard_ready else None,
     )
 
 

@@ -77,16 +77,32 @@ from typing import Awaitable, Callable
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_customer_history import (
+    API_CONFIGURATION_UNAVAILABLE,
+    API_RETRYABLE_UNCERTAINTY,
+    CANDIDATE_CONTACT_NOT_CONFIRMED,
     CANDIDATE_IDENTITY_AMBIGUOUS,
+    CANDIDATE_IDENTITY_LISTING_INCOMPLETE,
     SOURCE_BOOKING_OWNER_CHANGED,
+    ContactVerdict,
+    CustomerHistoryReader,
+    LiveProofDisposition,
 )
 from altegio_bot.campaigns.easyweek_manual_identity import (
     known_numeric_uuid_binding,
     phone_identity_conflict,
     uuid_numeric_conflict,
 )
-from altegio_bot.easyweek_migration.customer_api import LOOKUP_FOUND, CustomerLookup
-from altegio_bot.models.models import Client
+from altegio_bot.campaigns.easyweek_zero_visit_lookup import DiagnosticLookupRefused, DiagnosticReader
+from altegio_bot.easyweek_migration.customer_api import (
+    DETAIL_ACCESS_DENIED,
+    DETAIL_PAGINATION_INCOMPLETE,
+    DETAIL_TRANSPORT,
+    LOOKUP_FIRST_NAME_MISSING,
+    LOOKUP_FOUND,
+    LOOKUP_UNDETERMINED,
+    CustomerLookup,
+    lookup_customer_by_phone,
+)
 from altegio_bot.webhooks.common import normalize_phone_candidate
 
 
@@ -154,147 +170,101 @@ async def owner_binding_verdict(
     if known is not None and known == observed_customer_uuid:
         return OwnerVerdict(proven=True)
     # An older card the bridge has not reached, with nothing contradicting it.
-    # Undecided — see :func:`owner_contact_refusal`.
+    # No local binding. The caller must still prove the contact route.
     return OwnerVerdict()
 
 
-# Who holds one phone number, across the whole workspace. Injected rather than
-# called here, because this module touches the database and never the network:
-# the caller owns the HTTP, pays for its pages out of the read allowance and
-# hands the answer in.
 WorkspaceLookup = Callable[[str], Awaitable[CustomerLookup]]
 
 
-async def owner_contact_refusal(
+async def lookup_workspace_contact(reader: CustomerHistoryReader, phone: str) -> CustomerLookup:
+    """Read every distinct workspace card, preserving the provider's typed failure."""
+    checked = DiagnosticReader(reader, phone=phone)
+    try:
+        result = await lookup_customer_by_phone(checked, phone)
+    except DiagnosticLookupRefused:
+        return CustomerLookup(phone=phone, outcome=LOOKUP_UNDETERMINED, detail=DETAIL_PAGINATION_INCOMPLETE)
+    if checked.failure is not None:
+        # The migration lookup returns a generic transport outcome. An audience
+        # check needs the original 429, auth refusal or exhausted read budget.
+        raise checked.failure
+    return result
+
+
+def destination_refusal(row_contact: str | None, observed_contact: str | None) -> ContactVerdict | None:
+    """Compare the actual outgoing address with the current, UUID-verified card."""
+    intended = normalize_phone_candidate(row_contact)
+    if intended is None or intended != normalize_phone_candidate(observed_contact):
+        return ContactVerdict(CANDIDATE_CONTACT_NOT_CONFIRMED)
+    return None
+
+
+# Outcomes that identify exactly one customer. A card with no usable first name
+# is one of them: the name is what the voucher MESSAGE needs, and the send path
+# checks it — identity does not depend on it, and refusing here would reject a
+# customer the workspace identified perfectly well.
+_IDENTIFYING_LOOKUP_OUTCOMES: frozenset[str] = frozenset({LOOKUP_FOUND, LOOKUP_FIRST_NAME_MISSING})
+
+
+async def contact_route_local_refusal(
     session: AsyncSession,
     *,
     numeric_customer_id: int | None,
     observed_customer_uuid: uuid.UUID,
     captured_contact: str | None,
-    observed_contact: str | None,
-    workspace_lookup: WorkspaceLookup | None = None,
-) -> str | None:
-    """§44.2's contact route, in full: the last way an old card can prove itself.
-
-    ``captured_contact`` is the number this workspace captured *at the source
-    booking* — the webhook's own normalisation of the delivery this candidate was
-    proven from, never a number read back from the booking's current owner and
-    never one typed into a browser. ``observed_contact`` is what the live card
-    reports now, from the direct read §47.1 already makes.
-
-    Four things must hold, and every one of them is §44.2's own:
-
-    1. the captured number and the card's number are the same number, both
-       normalised through the one project-wide phone contract, so a card whose
-       number cannot be read under that contract proves nothing rather than
-       matching loosely;
-    2. no local card on that number claims another owner — the local arm, and
-       why a number two numeric customers share identifies neither of them;
-    3. the workspace holds exactly ONE customer on that number, found by the
-       shared unique lookup's complete page walk;
-    4. that customer is the one the booking names.
-
-    Without (3) and (4) this route admitted the transfer it exists to refuse:
-    two people on one phone, one of them unknown here, and the booking moved to
-    the other. ``workspace_lookup`` is therefore required for the route to
-    succeed at all — absent, the answer is "not confirmed", never a match.
-    """
+) -> ContactVerdict | None:
+    """Check local conflicts before the caller closes its short read transaction."""
     if numeric_customer_id is None:
-        return CANDIDATE_IDENTITY_AMBIGUOUS
+        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
     contact = normalize_phone_candidate(captured_contact)
-    observed = normalize_phone_candidate(observed_contact)
-    if contact is None or observed is None or contact != observed:
-        return CANDIDATE_IDENTITY_AMBIGUOUS
+    if contact is None:
+        # Nothing was independently captured, so there is no second route.
+        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
     if await phone_identity_conflict(
         session,
         phone=contact,
         customer_id=numeric_customer_id,
         customer_uuid=observed_customer_uuid,
     ):
-        return CANDIDATE_IDENTITY_AMBIGUOUS
-    if workspace_lookup is None:
-        # No way to ask the workspace means no full confirmation, and a partial
-        # confirmation is not one.
-        return CANDIDATE_IDENTITY_AMBIGUOUS
-    lookup = await workspace_lookup(contact)
-    if lookup.outcome != LOOKUP_FOUND or lookup.match_count != 1 or lookup.uuid is None:
-        # Ambiguous, absent, unreadable or a card with no usable name: none of
-        # them is this person, and none can be resolved by reading harder.
-        return CANDIDATE_IDENTITY_AMBIGUOUS
-    # The lookup reports canonical lowercase TEXT, which is what `str(UUID)`
-    # renders; compared as text on purpose, so a non-canonical spelling fails to
-    # match rather than being normalised into one.
-    if lookup.uuid != str(observed_customer_uuid):
-        # The number belongs to somebody, and it is not the customer this
-        # booking now names.
-        return CANDIDATE_IDENTITY_AMBIGUOUS
+        # A number two numeric customers share identifies neither of them.
+        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
     return None
 
 
-async def owner_refusal(
-    session: AsyncSession,
+def contact_route_lookup_refusal(
+    lookup: CustomerLookup,
     *,
-    stored_customer_uuid: uuid.UUID | None,
-    numeric_customer_id: int | None,
     observed_customer_uuid: uuid.UUID,
-    captured_contact: str | None = None,
-    observed_contact: str | None = None,
-    workspace_lookup: WorkspaceLookup | None = None,
-) -> str | None:
-    """``None`` when *observed* is provably this client, else why it is not.
-
-    The whole question in one call, for a caller that already holds both the
-    captured contact and the live card's number. A caller that reads the card
-    only after the bindings have been consulted — the preview phase does, so a
-    booking already known to have moved costs no card read — uses the two halves
-    instead.
-    """
-    verdict = await owner_binding_verdict(
-        session,
-        stored_customer_uuid=stored_customer_uuid,
-        numeric_customer_id=numeric_customer_id,
-        observed_customer_uuid=observed_customer_uuid,
-    )
-    if verdict.refusal is not None:
-        return verdict.refusal
-    if verdict.proven:
-        return None
-    return await owner_contact_refusal(
-        session,
-        numeric_customer_id=numeric_customer_id,
-        observed_customer_uuid=observed_customer_uuid,
-        captured_contact=captured_contact,
-        observed_contact=observed_contact,
-        workspace_lookup=workspace_lookup,
-    )
-
-
-async def owner_refusal_for_client(
-    session: AsyncSession,
-    *,
-    client: Client,
-    observed_customer_uuid: uuid.UUID,
-    captured_contact: str | None = None,
-    observed_contact: str | None = None,
-    workspace_lookup: WorkspaceLookup | None = None,
-) -> str | None:
-    """:func:`owner_refusal` for a loaded ``Client`` row."""
-    return await owner_refusal(
-        session,
-        stored_customer_uuid=client.easyweek_customer_uuid,
-        numeric_customer_id=client.altegio_client_id,
-        observed_customer_uuid=observed_customer_uuid,
-        captured_contact=captured_contact,
-        observed_contact=observed_contact,
-        workspace_lookup=workspace_lookup,
-    )
+    observed_contact: str | None,
+    row_contact: str | None,
+) -> ContactVerdict | None:
+    """Bind the unique workspace listing, direct card and published address."""
+    if lookup.outcome == LOOKUP_UNDETERMINED:
+        if lookup.detail == DETAIL_ACCESS_DENIED:
+            return ContactVerdict(API_CONFIGURATION_UNAVAILABLE)
+        if lookup.detail == DETAIL_TRANSPORT:
+            # EasyWeek did not answer. A temporary inability to read, which is a
+            # different thing to report and a different thing to do next.
+            return ContactVerdict(API_RETRYABLE_UNCERTAINTY, LiveProofDisposition.RETRYABLE_UNCERTAINTY)
+        return ContactVerdict(CANDIDATE_IDENTITY_LISTING_INCOMPLETE, LiveProofDisposition.RETRYABLE_UNCERTAINTY)
+    if lookup.outcome not in _IDENTIFYING_LOOKUP_OUTCOMES or lookup.match_count != 1 or lookup.uuid is None:
+        # Ambiguous, absent, or a number this contract cannot read at all.
+        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
+    # Canonical lowercase text on both sides, compared as text on purpose: a
+    # non-canonical spelling fails to match rather than being normalised into one.
+    if lookup.uuid != str(observed_customer_uuid):
+        return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS)
+    if normalize_phone_candidate(lookup.phone) != normalize_phone_candidate(observed_contact):
+        return ContactVerdict(CANDIDATE_CONTACT_NOT_CONFIRMED)
+    return destination_refusal(row_contact, observed_contact)
 
 
 __all__ = [
     "OwnerVerdict",
     "WorkspaceLookup",
+    "contact_route_local_refusal",
+    "contact_route_lookup_refusal",
+    "destination_refusal",
+    "lookup_workspace_contact",
     "owner_binding_verdict",
-    "owner_contact_refusal",
-    "owner_refusal",
-    "owner_refusal_for_client",
 ]

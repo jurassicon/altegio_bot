@@ -379,73 +379,39 @@ pagination contract. Clients are never joined by name or by a matching phone
 number. A reassigned booking or an ambiguous identity gives no right to include
 the row.
 
-**Whose history it is.** A booking is mutable: EasyWeek can move it to another
-customer after the delivery that proved the candidate was stored. So the
-customer the provider names **now** is held against the local card the row is
-about to be published for, before that customer's card and history are read at
-all — reading one person's booking list to decide another person's row would be
-both the wrong answer and a request nobody is entitled to make. The rule is
-§44.2's own and nothing weaker: a card carrying `easyweek_customer_uuid` states
-its identity outright; an older card is judged by the workspace-wide
-numeric↔UUID correspondence, and an observed UUID that our records already give
-to a different numeric customer identifies that customer rather than this one.
-Two reasons come out of this, and they are different facts:
+**Whose history it is.** A booking can move to another customer after the
+original event. The preview compares the current booking owner with the
+recipient's stored EasyWeek UUID and the workspace's numeric↔UUID bindings.
+It checks both directions of the binding whenever the local numeric ID is
+available. A duplicate or conflicting binding blocks the row.
 
-* `easyweek_campaign_source_booking_owner_changed` — the booking now belongs to
-  somebody else;
-* `easyweek_campaign_candidate_identity_ambiguous` — nothing proves the two are
-  the same person and nothing proves they are not, which is a refusal and not a
-  clearance.
+For an older card with no independent UUID binding, §44.2 requires the phone
+captured in that booking's own delivery. The local identity check finishes
+before the preview waits for a read permit or calls EasyWeek. Across all pages
+of the workspace phone lookup, the metadata and distinct rows must account for
+the full declared result. Exactly one customer must hold the number, and that
+UUID must match the current booking owner. The direct card read, the independently
+captured number, and the address that will actually appear in the preview must
+all agree. A missing first name in the listing is acceptable for this identity
+check. Two customers sharing a phone cannot identify which customer owns the
+visit.
 
-Neither is a statement about anybody's visits: no count is reported and no
-business exclusion is claimed.
+With an independently established UUID binding, a new phone can be used for a
+new preview when the current EasyWeek card confirms that address. Each voucher
+recheck validates the address in the existing snapshot. Its final booking read
+must still name the same customer whose visit history passed.
 
-**Inclusion needs a positive link, not the absence of a known conflict.** The
-first version of this check refused the contradictions it could recognise and
-accepted everything else — so a booking moved between two cards the UUID bridge
-had not yet reached was admitted, because nothing was known about either of them
-and "nothing is known" was read as a clearance. There are exactly three things
-that count as evidence that this local client and the customer EasyWeek names
-are one person, all of them §44.2's own:
+| Reason on the row | What the check established |
+| --- | --- |
+| `easyweek_campaign_source_booking_owner_changed` | The current booking owner conflicts with the established binding, or the owner changed during the voucher recheck. |
+| `easyweek_campaign_candidate_identity_ambiguous` | The available bindings or the workspace results cannot identify a unique matching customer. |
+| `easyweek_campaign_candidate_identity_listing_incomplete` | The customer listing could not establish complete coverage or supplied unusable data. |
+| `easyweek_campaign_candidate_contact_not_confirmed` | The required phone is missing or the listing, direct card and intended address disagree. |
 
-* the card states it — `easyweek_customer_uuid` equals the observed UUID;
-* the workspace states it — the numeric↔UUID correspondence resolves this card's
-  numeric customer id to the observed UUID;
-* the contact states it — the number this workspace captured **at the source
-  booking** is the number the observed card reports now, and no local card on
-  that number claims another owner.
-
-Anything else is `..._candidate_identity_ambiguous`. The correspondence is read
-in BOTH directions whenever the card has a numeric id, including when its UUID
-is filled in and agrees: two UUIDs against one numeric id and two numeric ids
-against one UUID each mean the workspace is describing two people as one, and a
-card that agrees with the provider while the workspace contradicts itself proves
-nothing.
-
-The contact route is the only evidence an older card can still offer, and it is
-applied after the customer card is read and before a single history page is
-requested. Reading one card of the customer a booking names is unavoidable;
-walking a stranger's whole booking list is not.
-
-**The contact route is §44.2's FULL confirmation, and the workspace lookup is
-part of it.** The plan says the route needs "an independently captured phone with
-a full unique lookup/direct GET", and all four parts are required:
-
-1. the captured number and the card's number are the same number;
-2. no local card on that number claims another owner;
-3. the workspace holds exactly ONE customer on that number — the shared unique
-   lookup's complete page walk, the same one the migration uses, whose pages take
-   read permits like any other request;
-4. that customer is the one the booking names.
-
-Without (3) the route answered yes to the case it exists to refuse. A and B share
-a phone, only A has a card here, and the booking has been moved to B: the captured
-number matches the number B's card reports, because it is the same number, and no
-local card contradicts it, because B has none. Only asking the workspace who holds
-that number reveals two customers — and then the row is refused with
-`..._candidate_identity_ambiguous` before a single page of B's history is read.
-An unfinished lookup is refused too: a server that counts rows it does not hand
-over may be holding back the other customer.
+These decisions occur before the history is used to admit the recipient. A
+temporary provider failure retains its API reason and retry status. An explicit
+provider cooldown retains the throttling reason. Visit counts remain unknown
+when the customer's booking history has not been read.
 
 Then, as of one server moment:
 
@@ -528,56 +494,25 @@ calendar about a run that was never created under one would describe it with the
 wrong rule, and Altegio's own screens and every other consumer of the API read
 exactly what they always did.
 
-**The campaign month as an entitlement.** The voucher entitlement keys are the
-stored period columns, so correcting the interval would have changed the key and
-two rows that both mean "this person's October" would have stopped colliding —
-which is how the same person gets a second voucher. The interval and the
-identity are therefore two different things now. Each item row of a voucher
-batch, and the manual canary's ledger row, carry the identity of the two
-**calendar days** the operator picked: one value per pair of days, whichever of
-the two forms wrote them. It is deliberately the shape already stored against
-existing rows — the first day at `00:00:00Z` and the last at `23:59:59Z` —
-because old snapshots are not rewritten and a label that did not equal what is
-already there would protect nothing. The batch header keeps the run's real
-interval.
+**One voucher per customer and campaign period.** The production batch
+header stores the interval the operator froze. Both the old UTC form
+(first day at `00:00:00Z`, last day at `23:59:59Z`) and the branch-local form
+(local midnight through midnight after the last day) can represent the same
+calendar days. Other intervals keep their exact instants. The snapshot batch
+and manual canary continue to use their own entitlement ledgers.
 
-Nothing about this measures a duration. An earlier version recognised "a whole
-month" by how long the period lasted, between 27 and 32 days starting on the
-first, and it was wrong in both directions: 1–28 October was taken for the whole
-month, so a short wave and the full one collided and people in both were refused
-a voucher they had never been given; and 5–9 October was not a month at all, so
-it kept its raw instants — and the old form's `05T00:00:00Z`…`09T23:59:59Z` and
-the new form's local midnights are different values, which is the same person's
-second €15 for the same five days. Now a stored period is matched against the two
-shapes this campaign has ever written, each recognised exactly: both ends at
-branch-local midnight, reproducing the stored instants when resolved forward
-again; or `00:00:00`/`23:59:59` in UTC, which is literally what the old form
-sent. Anything else keeps its own instants, which is what the constraints
-compared before — never a guess at which days were probably meant.
+FREEZE checks the header period for every selected customer, once in the plan
+and again under the customer locks before reserving a slot. A prior header
+covering the same days blocks a second voucher. The unique index on the slot
+protects concurrent reservations.
 
-The pre-check in the composition and the rows the freeze writes ask the same
-value, and the table-wide unique index is what actually decides it: a pre-check
-can be raced, and two operators freezing two previews of one wave for one person
-are settled by the constraint, not by the check. The losing side is a refusal,
-never a second voucher.
-
-**Every representation ever stored is asked about, not only the one a new row
-holds.** The index compares the value it is given, and that closes two new rows
-against each other and a new row against the legacy shape — the canonical value
-IS the legacy shape. It does not close a row already in the ledger that the
-PREVIOUS version wrote from the fixed form: that version stored the run's own
-bounds for any period it did not recognise as a whole month, so a 5–9 October
-batch frozen then holds the branch-local half-open pair, which equals nothing a
-new row stores. The person in it would have been handed a second €15.
-
-So the entitlement check asks about both representations of the chosen days, and
-it is asked twice: once in the composition, for a named refusal an operator can
-read, and once more INSIDE the freeze transaction, after the run and every
-recipient row are locked — because that is the only place a position that
-appeared since the plan can still be seen. Deliberately only those two
-representations: the previous version also collapsed 1–28 October onto the whole
-month, and including that would conflate a short wave with the full one and
-refuse a voucher nobody had been given.
+A historical slot for 1–28 October may already occupy the UTC key for
+1–31 October because an earlier writer used the duration to infer a full
+month. Its header still records 1–28 October. In that case a genuine 1–31
+October wave uses the equivalent branch-local key for that customer. Other
+customers in the same batch use the normal UTC key when available. Both keys
+are derived from the chosen days, and the historical slot and its signed
+batch keep their original values.
 
 **Where the facts are.** The run meta carries `live_history_check` with the
 cutoff, the start and end of the live phase, and counters that are deliberately
@@ -605,12 +540,12 @@ So a row refused before its permit shows zero attempts and no GET, and one retry
 shows two. The number of requests and the number of CHECKED CLIENTS are separate
 figures and are reported separately.
 
-And a figure nobody recorded stays unrecorded. `requests_started` is absent from
-every snapshot published before the counter existed and from every §44.4
-re-check, which reads a history in full without watching the transport — so an
-absent count means "nobody counted", never zero. Defaulting it told an operator
-that no request had been made for a row whose history had just been read, and
-rewrote the history of every older snapshot on the screen.
+Older snapshots can lack `requests_started`. A complete history, a returned
+page or a recorded EasyWeek response establishes that a read took place. If
+the snapshot contains neither a count nor evidence of a read, Ops shows the
+attempt as unknown. In a §44.4 recheck, an error on the first booking lookup
+can supply its own transport attempt count. An error on a later lookup cannot
+establish the total for the whole recheck.
 
 The key is recorded for every new EasyWeek preview, including one with nobody to
 verify, which then says `history_candidates: 0`. That is why the key's absence
@@ -669,9 +604,10 @@ composition check in «Ваучеры» shows, per row:
   the reason, where before it arrived with no history data at all and the screen
   reported that as "no historical check data" — sending whoever read it to look
   at EasyWeek for an answer that was never there;
-* **Подтверждено EasyWeek** (or «EasyWeek ответил не полностью») — the live
-  read's sentence, the counters it rests on — visits inside the period, after it,
-  before it — the three-valued future booking and the moment of that read;
+* **Подтверждено EasyWeek** shows the completed history, the visit counts before,
+  during and after the period, the future booking state and the check time.
+  «EasyWeek ответил не полностью» identifies an incomplete provider response.
+  «Попытка чтения EasyWeek» identifies a request whose response was unavailable.
 * **Не проверено** — what the read did not establish, including how many requests
   a timed-out read had made.
 
@@ -746,21 +682,20 @@ forms RFC 9110 allows are understood — delta-seconds and an HTTP-date — beca
 server picks the form, and a client that understood only one read the other as
 "no instruction at all" and went straight back to its own backoff.
 
-**And the pause belongs to the KEY.** A 429 is answered to the key, not to the
-request that happened to receive it, so every `Retry-After` this client is told
-holds back every other read on that quota — the next row of this preview, and a
-preview for another branch running at the same moment. Holding back only the
-refused row sent the next one straight into the limiter it had just tripped. When
-the pause reaches past what a row may wait, the row is withheld as
-`easyweek_campaign_api_throttled` with nothing sent.
+**Concurrent previews share the workspace cooldown.** Time spent waiting for
+a permit or for a provider-requested delay pauses the per-customer read timer.
+The overall preview deadline keeps running. If a longer preview is already
+waiting and the known cooldown reaches or exceeds a second preview's deadline,
+the second preview immediately records `easyweek_campaign_api_throttled` for
+each untouched row, with zero GETs. A row that received the 429 counts the GET
+that reached EasyWeek.
 
-**The booking-creation path has its own bounded wait.** The two write paths —
-`POST /bookings` and the cart mutation — must do neither of the tempting things
-with `Retry-After: 86400`: not sleep on it, which parks an operator's request for
-a day, and not repeat the POST before it elapses, which is the request the limiter
-just refused and the one mutation where a needless repeat can double a booking. A
-delay past the ceiling ends the attempt as a rate-limited retryable failure, with
-nothing created.
+**Migration stops on a long booking-creation cooldown.** For both single-booking
+and cart creation, a 429 with a delay greater than ten seconds (given in seconds
+or as an HTTP date) ends the creation attempt immediately. Bulk apply records
+the rejected row as `failed` with reason `easyweek_rate_limited` and halts before
+claiming or posting the next ready row. Short delays are honoured when a retry
+remains. A positive delay on the last allowed attempt also halts bulk apply.
 
 The retry hook a caller installs to pay for its repeats lives in a context
 variable, per task, not on the client. One client is shared — one per preview,

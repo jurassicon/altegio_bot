@@ -62,19 +62,25 @@ from typing import AsyncIterator, Awaitable, Callable, Final, Sequence
 from altegio_bot.campaigns.easyweek_candidate_owner import (
     OwnerVerdict,
     WorkspaceLookup,
+    contact_route_local_refusal,
+    contact_route_lookup_refusal,
+    destination_refusal,
+    lookup_workspace_contact,
     owner_binding_verdict,
-    owner_contact_refusal,
 )
 from altegio_bot.campaigns.easyweek_customer_history import (
     API_CONFIGURATION_UNAVAILABLE,
     API_QUOTA_EXHAUSTED,
     API_THROTTLED,
+    CANDIDATE_CONTACT_NOT_CONFIRMED,
     CANDIDATE_IDENTITY_AMBIGUOUS,
+    CANDIDATE_IDENTITY_LISTING_INCOMPLETE,
     FACT_SOURCE_EASYWEEK,
     FACT_SOURCE_LOCAL,
     FACT_SOURCE_UNCHECKED,
     HISTORY_SOURCE_BOOKING_STATE_MISMATCH,
     SOURCE_BOOKING_OWNER_CHANGED,
+    ContactVerdict,
     CustomerHistoryReader,
     FirstVisitHistoryFacts,
     FutureBookingState,
@@ -97,8 +103,9 @@ from altegio_bot.easyweek_client import (
 )
 from altegio_bot.easyweek_locations import EasyWeekLocation
 from altegio_bot.easyweek_log_redaction import redact_easyweek_url_logging
-from altegio_bot.easyweek_migration.customer_api import CustomerLookup, lookup_customer_by_phone
+from altegio_bot.easyweek_migration.customer_api import CustomerLookup
 from altegio_bot.utils import utcnow
+from altegio_bot.webhooks.common import normalize_phone_candidate
 
 # The durable, PII-free record of this phase's answer for one row. Stored on the
 # recipient so an excluded row can be investigated later without re-reading
@@ -178,8 +185,8 @@ class PreviewCandidate:
     external customer id every EasyWeek card carries, which is what an older
     card not yet reached by the UUID bridge is identified by.
 
-    No phone and no name: neither identifies anybody here, and matching on
-    either is the guess §44.2 forbids.
+    Contact-only proof uses the independently captured number and the verified
+    workspace card. The final address is checked separately.
     """
 
     client_id: int
@@ -197,6 +204,13 @@ class PreviewCandidate:
     # to a row, never put in the facts dict, never logged and never returned to a
     # browser.
     captured_contact: str | None = None
+    # The number the PUBLISHED ROW will carry — the local card's own, which is
+    # what a message would actually go to. Held against what the provider
+    # confirms for the proven identity, because proving who somebody is does not
+    # prove that this is where to reach them: the identity can be established
+    # from a contact captured months ago while the row goes out to whatever the
+    # card says now.
+    row_contact: str | None = None
 
 
 @dataclass
@@ -261,7 +275,7 @@ OwnerResolver = Callable[[PreviewCandidate, uuid.UUID], Awaitable[OwnerVerdict]]
 # The lookup is passed in rather than built by the resolver, because its pages are
 # requests: they go out through the same quota-limited reader as everything else,
 # so §44.2's confirmation costs the key what it actually costs.
-ContactResolver = Callable[[PreviewCandidate, uuid.UUID, str | None, WorkspaceLookup], Awaitable[str | None]]
+ContactResolver = Callable[[PreviewCandidate, uuid.UUID, str | None, WorkspaceLookup], Awaitable[ContactVerdict | None]]
 
 
 async def default_owner_resolver(candidate: PreviewCandidate, observed: uuid.UUID) -> OwnerVerdict:
@@ -286,23 +300,36 @@ async def default_contact_resolver(
     observed: uuid.UUID,
     observed_contact: str | None,
     workspace_lookup: WorkspaceLookup,
-) -> str | None:
-    """The production resolver for §44.2's contact route, in its own session.
+) -> ContactVerdict | None:
+    """The production resolver for §44.2's contact route.
 
     Reached only for a candidate whose bindings settled nothing — an older card
-    the UUID bridge has not touched. Reads the cards on one phone number under
-    the existing index, and asks the workspace who holds that number through the
-    shared unique lookup; writes nothing, binds nothing and holds no lock.
+    the UUID bridge has not touched.
+
+    The database part runs in a short session that is CLOSED before anything
+    external happens. That ordering is the point: the external half queues for a
+    read permit and may sit out a rate-limit pause the workspace ordered, and a
+    local transaction left open across that is a connection and a snapshot held
+    for a minute for no reason. Nothing here writes, binds or locks either way.
     """
     async with SessionLocal() as session:
-        return await owner_contact_refusal(
+        local = await contact_route_local_refusal(
             session,
             numeric_customer_id=candidate.numeric_customer_id,
             observed_customer_uuid=observed,
             captured_contact=candidate.captured_contact,
-            observed_contact=observed_contact,
-            workspace_lookup=workspace_lookup,
         )
+    if local is not None:
+        return local
+    contact = normalize_phone_candidate(candidate.captured_contact)
+    assert contact is not None  # the local half refuses an unusable number
+    # Outside the session, and only now.
+    return contact_route_lookup_refusal(
+        await workspace_lookup(contact),
+        observed_customer_uuid=observed,
+        observed_contact=observed_contact,
+        row_contact=candidate.row_contact,
+    )
 
 
 def _unavailable(exc: BaseException) -> FirstVisitHistoryFacts:
@@ -313,7 +340,13 @@ def _unavailable(exc: BaseException) -> FirstVisitHistoryFacts:
         reason, disposition = classify_read_failure(exc, stage="source")
     else:
         reason, disposition = API_CONFIGURATION_UNAVAILABLE, LiveProofDisposition.PERMANENT_REFUSAL
-    return FirstVisitHistoryFacts(disposition=disposition, reason=reason, checked_at=utcnow())
+    return FirstVisitHistoryFacts(
+        disposition=disposition,
+        reason=reason,
+        checked_at=utcnow(),
+        requests_started=0,
+        fact_source=FACT_SOURCE_UNCHECKED,
+    )
 
 
 def _not_attempted(reason: str, *, checked_at: datetime, requests_started: int = 0) -> FirstVisitHistoryFacts:
@@ -494,14 +527,14 @@ async def verify_preview_candidates(
             proven = verdict.proven
             return None
 
-        async def contact_check(observed: uuid.UUID, observed_contact: str | None) -> str | None:
+        async def contact_check(observed: uuid.UUID, observed_contact: str | None) -> ContactVerdict | None:
             if proven:
-                return None
+                return destination_refusal(candidate.row_contact, observed_contact)
 
             async def workspace_lookup(phone: str) -> CustomerLookup:
                 # Through the quota-limited reader, so every page of §44.2's
                 # confirmation takes a permit and is counted as an attempt.
-                return await lookup_customer_by_phone(reader, phone)
+                return await lookup_workspace_contact(reader, phone)
 
             return await contacts(candidate, observed, observed_contact, workspace_lookup)
 
@@ -512,6 +545,9 @@ async def verify_preview_candidates(
         # workspace slot while another branch's preview could not get one at all.
         # Held this way the only thing a queued task occupies is its own
         # preview's capacity, which is the capacity it is competing for anyway.
+        if permits.pause_outlasts(quota_deadline):
+            facts[candidate.client_id] = _not_attempted(API_THROTTLED, checked_at=utcnow())
+            return
         async with local, shared:
             attempts = _Attempts()
             counters[candidate.client_id] = attempts
@@ -616,7 +652,9 @@ async def verify_preview_candidates(
             # request count tells the two apart, and that is the difference
             # between "nobody asked" and "we asked and never found out".
             started = counters[candidate.client_id].count if candidate.client_id in counters else 0
-            if started:
+            if not started and permits.pause_outlasts(quota_deadline):
+                reason = API_THROTTLED
+            elif started:
                 reason = HISTORY_CHECK_TIMED_OUT
             else:
                 reason = HISTORY_CHECK_DEADLINE if timed_out else HISTORY_CHECK_NOT_ATTEMPTED
@@ -711,6 +749,8 @@ _REASON_TEXT: Final = {
     "easyweek_campaign_registry_unavailable": "Филиал отсутствует в серверном реестре",
     SOURCE_BOOKING_OWNER_CHANGED: "Бронирование принадлежит другому клиенту",
     CANDIDATE_IDENTITY_AMBIGUOUS: "Идентичность клиента неоднозначна",
+    CANDIDATE_IDENTITY_LISTING_INCOMPLETE: "Поиск клиента в EasyWeek прочитан не полностью",
+    CANDIDATE_CONTACT_NOT_CONFIRMED: "Телефон строки не подтверждён карточкой EasyWeek",
     API_QUOTA_EXHAUSTED: "Исчерпан лимит запросов к EasyWeek",
     API_THROTTLED: "EasyWeek просит подождать дольше, чем допускает проверка",
     HISTORY_CHECK_DEADLINE: "Проверка не успела в отведённое время",
@@ -782,22 +822,27 @@ def history_check_view(meta: object) -> dict[str, object] | None:
     proven_exclusion = disposition == LiveProofDisposition.BUSINESS_EXCLUSION.value
     future_sentence = f"Активная будущая запись: {_FUTURE_BOOKING_TEXT[future_state]}."
     started = count("requests_started")
-    # ``None`` is "nobody counted", and it is NOT zero. Every snapshot published
-    # before the counter existed has it absent, and so does every §44.4 re-check,
-    # which reads a history in full without watching the transport. Such a row is
-    # read as attempted, because the alternative is telling an operator that no
-    # request was made for a row whose history was just read — and defaulting an
-    # old snapshot to "never asked" would rewrite its history on the screen.
-    attempted = started is None or started > 0
     source = meta.get("fact_source")
     fact_source = source if source in _FACT_SOURCE_TEXT else None
+    # Older snapshots may have a returned page but no counter. If they carry
+    # neither a count nor evidence of a read, its occurrence remains unknown.
+    attempted = None
+    if started is not None:
+        attempted = started > 0
+    elif (
+        complete
+        or count("pages_read")
+        or meta.get("source_booking_current") is True
+        or fact_source == FACT_SOURCE_EASYWEEK
+    ):
+        attempted = True
     if verified:
         stage = CHECK_STAGE_VERIFIED
     elif proven_exclusion:
         stage = CHECK_STAGE_PROVEN_EXCLUSION
     elif reason == HISTORY_CHECK_TIMED_OUT:
         stage = CHECK_STAGE_TIMED_OUT
-    elif not attempted:
+    elif attempted is False:
         stage = CHECK_STAGE_NOT_ATTEMPTED
     else:
         stage = CHECK_STAGE_UNVERIFIED

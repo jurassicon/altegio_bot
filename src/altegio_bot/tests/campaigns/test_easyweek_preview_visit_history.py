@@ -50,7 +50,7 @@ from altegio_bot.campaigns.easyweek_customer_history import (
     FutureBookingState,
     LiveProofDisposition,
 )
-from altegio_bot.campaigns.easyweek_eligibility import OPTED_OUT
+from altegio_bot.campaigns.easyweek_eligibility import OPTED_OUT, REGISTRY_UNAVAILABLE
 from altegio_bot.campaigns.easyweek_preview_history import (
     HISTORY_CHECK_NOT_ATTEMPTED,
     HISTORY_CHECK_TIMED_OUT,
@@ -718,12 +718,37 @@ async def test_an_unopenable_workspace_withholds_every_row(session_maker, monkey
     assert len(rows) == 2
     assert {row.excluded_reason for row in rows} == {API_CONFIGURATION_UNAVAILABLE}
     assert all(_facts(row)["completed_visits_total"] is None for row in rows)
+    for row in rows:
+        view = history_check_view(_facts(row))
+        assert view["attempted"] is False
+        assert view["requests_started"] == 0
+        assert view["fact_source"] == "unchecked"
+        assert view["stage"] == "not_attempted"
     async with session_maker() as session:
         reloaded = await session.get(CampaignRun, run.id)
         assert reloaded is not None
         assert reloaded.status == "completed"
         assert reloaded.candidates_count == 0
         assert reloaded.total_clients_seen == 2
+
+
+async def test_a_branch_removed_after_segmentation_records_zero_requests(session_maker, monkeypatch) -> None:
+    person = await _earned(session_maker, 1)
+    api = _world((person, START, LOCATION_UUID))
+    current_registry = registry()
+    current_registry.locations.pop(COMPANY_ID)
+    monkeypatch.setattr(runner, "configured_easyweek_locations", lambda: current_registry)
+
+    run = await _preview(session_maker, monkeypatch, api)
+    row = await _only_row(session_maker, run.id)
+    assert row.excluded_reason == REGISTRY_UNAVAILABLE
+    assert not (api.booking_calls or api.customer_calls or api.customer_list_calls or api.history_calls)
+    view = history_check_view(_facts(row))
+    assert view["requests_started"] == 0
+    assert view["attempted"] is False
+    assert view["fact_source"] == "unchecked"
+    assert view["stage"] == "not_attempted"
+    assert run.meta["live_history_check"]["coverage"]["history_not_attempted"] == 1
 
 
 async def test_an_incomplete_pagination_is_not_an_empty_history(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -928,6 +953,7 @@ async def test_a_return_after_the_preview_leaves_the_snapshot_alone(
                 # §44.2's contact route, as the runner supplies it: the number
                 # this booking's own delivery captured.
                 captured_contact=person.phone,
+                row_contact=person.phone,
             )
         ],
         location=registry().locations[COMPANY_ID],
@@ -1236,3 +1262,10 @@ def test_a_row_the_phase_counted_at_zero_is_read_as_never_asked() -> None:
     assert view["attempted"] is False
     assert view["stage"] == "not_attempted"
     assert "не выполнялись" in str(view["summary"])
+
+
+def test_historical_incomplete_check_without_attempt_evidence_is_unknown() -> None:
+    view = history_check_view({"disposition": "retryable_uncertainty", "history_complete": False})
+    assert view["requests_started"] is None
+    assert view["attempted"] is None
+    assert view["stage"] == "unverified"

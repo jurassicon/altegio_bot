@@ -1512,6 +1512,68 @@ async def test_a_short_october_and_the_whole_one_are_two_freezes(session_maker, 
     assert rows == 2
 
 
+async def test_a_short_wave_frozen_with_the_full_month_key_preserves_both_entitlements(
+    session_maker, production_configuration, binding_key
+):
+    first = date(2026, 10, 1)
+    short_end = date(2026, 10, 28)
+    month_end = date(2026, 10, 31)
+    short = period_bounds_from_dates(first, short_end)
+    month = period_bounds_from_dates(first, month_end)
+    old_key = _legacy_bounds(first, month_end)
+    await seed_template_and_sender(session_maker)
+    reader = FakeReader(count=2)
+
+    # The month-span writer kept the actual 1–28 interval in the header, but
+    # reserved the full October key in its unique index for this customer.
+    run_old, old_recipients = await seed_production_preview(
+        session_maker, count=1, period_start=short[0], period_end=short[1]
+    )
+    historical_batch = await _entitlement_header(session_maker, run_old, period=short)
+    async with session_maker.begin() as session:
+        session.add(_entitlement_item(historical_batch, run_old, old_recipients[0], "historical-short", period=old_key))
+
+    async def prepare(period, *, reverse_order=False):
+        run_id, _ = await seed_production_preview(
+            session_maker, count=2, period_start=period[0], period_end=period[1], reverse_order=reverse_order
+        )
+        return production_request(run_id=run_id)
+
+    async def freeze(request):
+        return await _apply(
+            session_maker, reader, stage=STAGE_FREEZE, request=request, approval=approval_for(2), expect_ready=False
+        )
+
+    short_again = await freeze(await prepare(_legacy_bounds(first, short_end)))
+    assert short_again.outcome == "refused"
+    assert ENTITLEMENT_ALREADY_EXISTS in short_again.reasons
+
+    # A different wave can still freeze. Two operators using different form
+    # versions must contend for the same keys, including a second customer
+    # whose normal full-month key has always been free.
+    full_a = await prepare(old_key)
+    full_b = await prepare(month, reverse_order=True)
+    reports = await asyncio.gather(freeze(full_a), freeze(full_b))
+    assert sorted(report.outcome for report in reports) == ["frozen", "refused"]
+    loser = next(report for report in reports if report.outcome == "refused")
+    assert ENTITLEMENT_ALREADY_EXISTS in loser.reasons
+
+    async with session_maker() as session:
+        header = await session.get(EasyWeekVoucherProductionBatch, historical_batch)
+        assert (header.campaign_period_start, header.campaign_period_end, header.frozen_digest) == (*short, "f" * 64)
+        slots = (await session.scalars(select(EasyWeekVoucherProductionBatchItem))).all()
+        assert len(slots) == 3
+        old_slot = next(slot for slot in slots if slot.batch_id == historical_batch)
+        assert (old_slot.campaign_period_start, old_slot.campaign_period_end) == old_key
+        assert old_slot.reconciliation_marker == "historical-short"
+        new_keys = {
+            str(slot.easyweek_customer_uuid): (slot.campaign_period_start, slot.campaign_period_end)
+            for slot in slots
+            if slot.batch_id != historical_batch
+        }
+        assert new_keys == {CUSTOMER_UUIDS[0]: month, CUSTOMER_UUIDS[1]: old_key}
+
+
 async def test_a_recipient_of_the_historical_manual_canary_is_excluded(
     session_maker, production_configuration, binding_key
 ):
