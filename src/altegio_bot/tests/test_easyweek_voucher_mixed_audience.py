@@ -6,12 +6,13 @@ import copy
 import uuid
 from datetime import timedelta
 
+import httpx
 import pytest
 from sqlalchemy import select
 
 from altegio_bot.campaigns.easyweek_manual_batch import MANUAL_POLICY
 from altegio_bot.campaigns.easyweek_voucher_delivery.binding import voucher_code_mac
-from altegio_bot.campaigns.easyweek_voucher_production import ledger, runner
+from altegio_bot.campaigns.easyweek_voucher_production import dispatch, ledger, runner
 from altegio_bot.campaigns.easyweek_voucher_production.composition import (
     prove_production_composition,
 )
@@ -25,6 +26,7 @@ from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     STAGE_REFUND,
     binding_material,
 )
+from altegio_bot.easyweek_client import EasyWeekClient
 from altegio_bot.easyweek_voucher_identity import EASYWEEK_VOUCHER_TEMPLATE_UUID
 from altegio_bot.models.models import (
     CampaignRecipient,
@@ -416,8 +418,10 @@ async def _assert_legacy_earned_identity(session_maker, recipient_id):
         assert client.easyweek_customer_uuid is None
 
 
-def _change_second_booking_read(reader, monkeypatch):
+def _change_second_booking_read(reader, monkeypatch, *, changed_fields=None):
     calls = 0
+    if changed_fields is None:
+        changed_fields = {"customer": {"uuid": CUSTOMER_UUIDS[2]}}
 
     async def get_booking(booking_uuid):
         nonlocal calls
@@ -425,7 +429,7 @@ def _change_second_booking_read(reader, monkeypatch):
         calls += 1
         payload = copy.deepcopy(reader.booking)
         if calls % 2 == 0:
-            payload["customer"] = {"uuid": CUSTOMER_UUIDS[2]}
+            payload.update(changed_fields)
         return payload
 
     monkeypatch.setattr(reader, "get_booking", get_booking)
@@ -476,6 +480,240 @@ async def test_earned_second_read_customer_drift_after_approval_causes_zero_muta
     assert report.outcome == "refused" and mutator.calls == []
     snapshot = await ledger.load(session_maker, batch_id=request.batch_id)
     assert all(item.status == "planned" for item in snapshot.items)
+
+
+@pytest.mark.parametrize(
+    ("booking_fields", "final_card_fields", "reason"),
+    [
+        pytest.param({}, {}, None, id="ordinary"),
+        pytest.param({"data": None}, {}, None, id="booking-with-null-data"),
+        pytest.param({"data": {"custom_field": "example"}}, {}, None, id="booking-with-custom-data"),
+        pytest.param({}, {"data": None}, None, id="final-card-with-null-data"),
+        pytest.param({}, {"data": {"custom_field": "example"}}, None, id="final-card-with-custom-data"),
+        pytest.param(
+            {},
+            {"uuid": CUSTOMER_UUIDS[1], "data": customer_payload(0)},
+            "easyweek_campaign_customer_uuid_mismatch",
+            id="final-card-different-uuid",
+        ),
+        pytest.param(
+            {},
+            {"phone": PHONES[1], "data": customer_payload(0)},
+            "easyweek_campaign_candidate_contact_not_confirmed",
+            id="final-card-different-phone",
+        ),
+    ],
+)
+async def test_final_earned_reads_use_the_booking_and_card_returned_by_the_http_client(
+    session_maker, production_configuration, monkeypatch, booking_fields, final_card_fields, reason
+):
+    monkeypatch.setattr(settings, "easyweek_allowed_service_categories", '["Wimpernverlängerung"]')
+    run_id, row_id = await earned.seed_recipient(session_maker, phone=PHONES[0])
+    async with session_maker() as session, session.begin():
+        row = await session.get(CampaignRecipient, row_id)
+        client = await session.get(Client, row.client_id)
+        client.easyweek_customer_uuid = uuid.UUID(CUSTOMER_UUIDS[0])
+
+    booking = earned.booking_payload(customer={"uuid": CUSTOMER_UUIDS[0]}, **booking_fields)
+    card = customer_payload(0)
+    paths = []
+    booking_path = f"/bookings/{earned.BOOKING_UUID}"
+    card_path = f"/customers/{CUSTOMER_UUIDS[0]}"
+    responses = {
+        booking_path: {"data": booking},
+        card_path: {"data": card},
+        "/bookings": earned.history_page([booking]),
+        "/customers": customers_page([card]),
+    }
+
+    def respond(request):
+        assert request.method == "GET"
+        path = request.url.path.removeprefix("/api/public/v2")
+        paths.append(path)
+        if path == card_path and paths.count(card_path) == 2:
+            return httpx.Response(200, json={"data": card | final_card_fields})
+        return httpx.Response(200, json=responses[path])
+
+    async with (
+        EasyWeekClient(api_key="fixture", workspace_slug="fixture", transport=httpx.MockTransport(respond)) as reader,
+        session_maker() as session,
+    ):
+        composition = await prove_production_composition(
+            session, preview_run_id=run_id, client_reader=reader, now=utcnow()
+        )
+    (line,) = await dispatch._composition_lines(session_maker, preview_run_id=run_id, composition=composition)
+    assert paths == [booking_path, card_path, "/bookings", booking_path, "/customers", card_path]
+    ready = reason is None
+    assert composition.proven is ready
+    assert composition.as_safe_dict()["composition_proven"] is ready
+    assert line.state == (dispatch.LINE_PROVEN if ready else dispatch.LINE_REFUSED)
+    assert line.origin_reason == reason
+    facts = composition.members[0].proof.history_facts
+    row = line.as_ui_dict()
+    assert row["history_check"]["verified"] is ready
+    assert facts["reason"] == row["history_check"]["reason"] == reason
+    assert facts["requests_started"] == row["history_check"]["requests_started"] == len(paths)
+    assert facts["completed_visits_total"] == row["history_check"]["completed_visits_total"] == 1
+    assert facts["history_complete"] is row["history_check"]["history_complete"] is True
+
+
+@pytest.mark.parametrize(
+    ("changed_fields", "reason"),
+    [
+        ({"customer": {"uuid": CUSTOMER_UUIDS[2]}}, "easyweek_campaign_source_booking_owner_changed"),
+        ({"customer": {}}, "easyweek_campaign_source_customer_uuid_unproven"),
+        ({"uuid": str(uuid.UUID(int=1000))}, "easyweek_campaign_booking_uuid_mismatch"),
+        ({"is_canceled": True}, "easyweek_campaign_source_booking_changed_during_check"),
+    ],
+)
+async def test_final_earned_booking_reread_preserves_history_and_explains_drift_in_ops(
+    session_maker, production_configuration, monkeypatch, changed_fields, reason
+):
+    run_id, ids, reader = await mixed_preview(session_maker, monkeypatch)
+    _change_second_booking_read(reader, monkeypatch, changed_fields=changed_fields)
+    async with session_maker() as session:
+        composition = await prove_production_composition(
+            session, preview_run_id=run_id, client_reader=reader, now=utcnow()
+        )
+    assert not composition.proven
+    lines = await dispatch._composition_lines(session_maker, preview_run_id=run_id, composition=composition)
+    line = next(row for row in lines if row.campaign_recipient_id == ids[0])
+    assert line.state == dispatch.LINE_REFUSED
+    assert line.origin_reason == reason
+    assert line.origin_source == "easyweek" and line.local_reasons == ()
+    assert line.history_check["history_complete"] is True
+    assert line.history_check["completed_visits_total"] == 1
+    assert line.history_check["reason"] == reason
+    assert line.history_check["verified"] is False
+    assert line.history_check["response_received"] is True
+
+
+@pytest.mark.parametrize(
+    ("listing", "ready"),
+    [("unique", True), ("changed_phone", True), ("duplicate_page", False), ("shared_phone", False)],
+)
+async def test_stored_owner_still_requires_a_distinct_complete_final_phone_lookup_at_freeze(
+    session_maker, production_configuration, binding_key, monkeypatch, listing, ready
+):
+    run_id, ids, reader = await mixed_preview(session_maker, monkeypatch)
+    destination = PHONES[2] if listing == "changed_phone" else PHONES[0]
+    async with session_maker() as session, session.begin():
+        earned_row = await session.get(CampaignRecipient, ids[0])
+        client = await session.get(Client, earned_row.client_id)
+        client.easyweek_customer_uuid = uuid.UUID(CUSTOMER_UUIDS[0])
+        # The source delivery retained the original number. The row now names
+        # the independently confirmed destination on the same customer card.
+        client.phone_e164 = earned_row.phone_e164 = destination
+        manual = await session.get(CampaignRecipient, ids[1])
+        manual.status = "skipped"
+    card = customer_payload(0, phone=destination)
+    reader.customers[CUSTOMER_UUIDS[0]] = card
+    pages = [customers_page([card])]
+    if listing in {"duplicate_page", "shared_phone"}:
+        second = card if listing == "duplicate_page" else customer_payload(2, phone=destination)
+        pages = [customers_page([card], last=2, total=2), customers_page([second], current=2, last=2, total=2)]
+    reader.customer_pages[destination] = pages
+
+    report = await _apply(
+        session_maker,
+        reader,
+        stage=STAGE_FREEZE,
+        request=production_request(run_id=run_id),
+        approval=approval_for(1),
+        expect_ready=ready,
+    )
+    assert report.outcome == ("frozen" if ready else "refused")
+    assert (await ledger.load_for_preview(session_maker, campaign_run_id=run_id)).exists == ready
+    assert set(reader.listing_calls) == {(destination, page) for page in range(1, len(pages) + 1)}
+
+
+@pytest.mark.parametrize(
+    ("failed_read", "http_status", "local_issue", "reason"),
+    [
+        (4, 404, None, "easyweek_campaign_booking_not_found"),
+        (5, 404, None, "easyweek_campaign_candidate_identity_listing_incomplete"),
+        (5, 429, None, "easyweek_campaign_api_throttled"),
+        (6, None, None, "easyweek_campaign_api_retryable_uncertainty"),
+        (None, None, "local_conflict", "manual_recipient_local_client_ambiguous"),
+        (None, None, "short_phone", "customer_phone_unusable"),
+    ],
+)
+async def test_final_earned_reads_keep_their_own_response_and_all_transport_attempts(
+    session_maker, production_configuration, monkeypatch, failed_read, http_status, local_issue, reason
+):
+    run_id, ids, fixture = await mixed_preview(session_maker, monkeypatch)
+    destination = "+4912" if local_issue == "short_phone" else PHONES[0]
+    async with session_maker() as session, session.begin():
+        earned_row = await session.get(CampaignRecipient, ids[0])
+        client = await session.get(Client, earned_row.client_id)
+        client.easyweek_customer_uuid = uuid.UUID(CUSTOMER_UUIDS[0])
+        client.phone_e164 = earned_row.phone_e164 = destination
+        if local_issue == "local_conflict":
+            # A second local identity using the same phone. The actual
+            # workspace listing still identifies one card on its final GET.
+            session.add(
+                Client(
+                    provider="easyweek",
+                    company_id=308697,
+                    altegio_client_id=33001,
+                    phone_e164=PHONES[0],
+                    display_name="Synthetic other customer",
+                    raw={},
+                )
+            )
+        manual = await session.get(CampaignRecipient, ids[1])
+        manual.status = "skipped"
+    paths = []
+    card = customer_payload(0, phone=destination)
+    booking_path = f"/bookings/{earned.BOOKING_UUID}"
+    card_path = f"/customers/{CUSTOMER_UUIDS[0]}"
+    expected_paths = [booking_path, card_path, "/bookings", booking_path, "/customers", card_path]
+
+    def respond(request):
+        assert request.method == "GET"
+        paths.append(request.url.path)
+        if len(paths) == failed_read:
+            if http_status is None:
+                raise httpx.ReadTimeout("synthetic timeout", request=request)
+            return httpx.Response(http_status, headers={"Retry-After": "180"} if http_status == 429 else {})
+        for suffix, payload in (
+            (booking_path, fixture.booking),
+            ("/bookings", earned.history_page([fixture.booking])),
+            (card_path, card),
+            ("/customers", customers_page([card])),
+        ):
+            if request.url.path.endswith(suffix):
+                return httpx.Response(200, json=payload)
+        pytest.fail("unexpected EasyWeek read")
+
+    async with (
+        EasyWeekClient(
+            api_key="fixture",
+            workspace_slug="fixture",
+            transport=httpx.MockTransport(respond),
+            max_attempts=1,
+        ) as reader,
+        session_maker() as session,
+    ):
+        composition = await prove_production_composition(
+            session, preview_run_id=run_id, client_reader=reader, now=utcnow()
+        )
+    assert not composition.proven
+    expected = expected_paths[:4] if local_issue == "short_phone" else expected_paths[:failed_read]
+    assert len(paths) == len(expected)
+    assert all(path.endswith(suffix) for path, suffix in zip(paths, expected, strict=True))
+    (line,) = await dispatch._composition_lines(session_maker, preview_run_id=run_id, composition=composition)
+    assert line.origin_reason == reason
+    assert line.history_check["requests_started"] == len(expected)
+    assert line.history_check["history_complete"] is True
+    assert line.history_check["response_received"] is (http_status is not None)
+    assert line.history_check["http_status"] == http_status
+    assert line.history_check["completed_visits_total"] == 1
+    if local_issue is not None:
+        assert line.origin_source == "local" and line.history_check["verified"] is False
+        assert "1 завершённый визит" in line.history_check["summary"]
+    else:
+        assert line.origin_source == ("easyweek" if http_status else None)
 
 
 async def test_reordered_booking_dictionary_keys_preserve_the_same_earned_proof(

@@ -91,6 +91,7 @@ from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     BINDING_MISMATCH,
     COMPOSITION_DRIFTED,
     DELIVERY_ALREADY_ATTEMPTED,
+    ENTITLEMENT_ALREADY_EXISTS,
     FROZEN_DIGEST_MISMATCH,
     HALTED_BY_PREDECESSOR,
     IDENTITY_BINDING_MISMATCH,
@@ -1414,6 +1415,10 @@ async def run_freeze(
         reason = {
             ledger_module.FREEZE_REFUSED_EXISTS: PREVIEW_ALREADY_FROZEN,
             ledger_module.FREEZE_REFUSED_APPROVAL: COMPOSITION_DRIFTED,
+            # The same named refusal the plan gives, so losing the race reads as
+            # "this person already has their voucher for these days" rather than
+            # as a snapshot that mysteriously would not freeze.
+            ledger_module.FREEZE_REFUSED_ENTITLEMENT: ENTITLEMENT_ALREADY_EXISTS,
         }.get(outcome.reason, SNAPSHOT_NOT_FROZEN)
         return _refusal(STAGE_FREEZE, [reason], outcome.snapshot, baseline=baseline, delivery_blockers=blockers)
 

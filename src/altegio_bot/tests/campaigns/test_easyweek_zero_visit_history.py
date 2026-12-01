@@ -122,6 +122,7 @@ from altegio_bot.easyweek_client import (
     EasyWeekPermanentError,
     EasyWeekProtocolError,
     EasyWeekRetryableError,
+    _retry_barrier,
 )
 from altegio_bot.easyweek_migration.customer_api import LOOKUP_FOUND, lookup_customer_by_phone
 from altegio_bot.models.models import (
@@ -134,6 +135,10 @@ from altegio_bot.models.models import (
     MessageJob,
     OutboxMessage,
     Record,
+)
+from altegio_bot.tests.easyweek_preview_history_fixtures import (
+    patch_preview_reader,
+    single_visit_world,
 )
 from altegio_bot.tests.easyweek_zero_visit_fixtures import (
     COMPANY_ID,
@@ -295,6 +300,7 @@ async def _preview_with_zero_row(
     customer_uuid: uuid.UUID | None = CUSTOMER_UUID,
     opted_out: bool = False,
     deliveries: int = 1,
+    capture_phone: bool = True,
 ) -> tuple[int, int, Person]:
     person = await seed_person(
         session_maker,
@@ -302,6 +308,7 @@ async def _preview_with_zero_row(
         customer_uuid=customer_uuid,
         opted_out=opted_out,
         deliveries=deliveries,
+        capture_phone=capture_phone,
     )
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
@@ -671,7 +678,11 @@ async def test_a_reassigned_booking_is_not_confirmed(session_maker, monkeypatch:
 async def test_a_card_without_a_stored_customer_uuid_is_not_confirmed(
     session_maker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run_id, recipient_id, person = await _preview_with_zero_row(session_maker, monkeypatch, customer_uuid=None)
+    # No stored UUID AND no captured contact: §44.2 has neither of its two
+    # routes, so the identity cannot be decided by reading anything.
+    run_id, recipient_id, person = await _preview_with_zero_row(
+        session_maker, monkeypatch, customer_uuid=None, capture_phone=False
+    )
     reader = FakeEasyWeek(booking=_booking_response(booking_uuid=person.booking_uuid))
 
     report = await _check(session_maker, run_id=run_id, recipient_id=recipient_id, reader=reader)
@@ -1996,8 +2007,12 @@ async def test_the_recipients_page_shows_the_reason_and_no_proof_claim(
     page = (await ui_client.get(f"/ops/campaigns/{run_id}/recipients")).text
 
     assert ZERO_VISITS_REPORTED_TEXT in page
-    assert "первый визит не доказан" in page
-    assert "первый визит доказан" not in page.replace("первый визит не доказан", "")
+    # The row carries no local proof, and the label says exactly that. It also
+    # never claims a first visit: since §47 the segmenter's evidence is named as
+    # local, and whether EasyWeek's own history agrees is a separate column.
+    assert "локальное доказательство отсутствует" in page
+    assert "локальное доказательство сегментатора" not in page
+    assert "первый визит доказан" not in page
     assert f"checkZeroVisitHistory({run_id},{recipient_id})" in page
     assert str(CUSTOMER_UUID) not in page
     assert person.phone in page  # the operator's own list legitimately shows it
@@ -2006,15 +2021,22 @@ async def test_the_recipients_page_shows_the_reason_and_no_proof_claim(
 async def test_the_all_recipients_table_picks_its_label_from_the_proof(
     session_maker, monkeypatch: pytest.MonkeyPatch, ui_client
 ) -> None:
-    """The "Все" mode renders the sub-label from the recorded proof, not the basis."""
+    """The "Все" mode renders the sub-label from the recorded proof, not the basis.
+
+    §47.1 sharpened the wording rather than the rule: a recorded source proof is
+    now stated as the SEGMENTER's local proof, because publishing a row also
+    requires the live history to agree, and one label must not be read as both.
+    """
     page = (await ui_client.get("/ops/campaigns/new-clients")).text
 
     table_fn = page[page.find("function renderRecipientsTable") :][:4000]
     assert "AUTO_PROOF_LABELS" in page
     assert "r.first_visit_proof_recorded" in table_fn
-    assert '"первый визит не доказан", "первый визит доказан сегментатором"' in page
-    # The basis map no longer carries the claim on its own.
+    assert '"локальное доказательство отсутствует", "локальное доказательство сегментатора"' in page
+    # The basis map still does not carry the claim on its own.
     assert '"earned_first_visit": [\'<span class="badge bg-secondary">auto</span>\', ""]' in page
+    # And the live verdict is its own column, never folded into the basis.
+    assert "Проверка истории" in table_fn
 
 
 async def test_a_proven_candidate_still_reports_its_proof(
@@ -2023,9 +2045,13 @@ async def test_a_proven_candidate_still_reports_its_proof(
     """The ordinary earned row is unchanged by any of this."""
     from altegio_bot.tests.easyweek_zero_visit_fixtures import STAMP
 
-    await seed_person(session_maker, 2, visits_total=1, local_counter=1, local_stamp=STAMP)
+    person = await seed_person(session_maker, 2, visits_total=1, local_counter=1, local_stamp=STAMP)
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    # §47.1: an earned row is published only once the live history agrees, so the
+    # world this preview is created in has to say what EasyWeek reports. One
+    # completed visit, its own, and nothing booked ahead.
+    patch_preview_reader(monkeypatch, single_visit_world([person], location_uuid=LOCATION_UUID, start_time=START))
     run = await runner.run_preview(
         RunParams(
             provider=PROVIDER_EASYWEEK,
@@ -2953,9 +2979,10 @@ async def test_a_proven_candidate_keeps_its_own_period_count(session_maker, monk
     """The earned path is untouched: one proven source booking, counted as one."""
     from altegio_bot.tests.easyweek_zero_visit_fixtures import STAMP
 
-    await seed_person(session_maker, 3, visits_total=1, local_counter=1, local_stamp=STAMP)
+    person = await seed_person(session_maker, 3, visits_total=1, local_counter=1, local_stamp=STAMP)
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    patch_preview_reader(monkeypatch, single_visit_world([person], location_uuid=LOCATION_UUID, start_time=START))
     run = await runner.run_preview(
         RunParams(
             provider=PROVIDER_EASYWEEK,
@@ -4681,7 +4708,10 @@ async def test_the_retry_barrier_is_removed_after_the_check(session_maker, monke
             pause_sec=0.0,
         )
         assert report.ok is True
-        assert client._before_retry is None
+        # The hook lives in a context variable now, not on the client: one client
+        # is shared by concurrent readers, and an attribute was a single slot for
+        # all of them.
+        assert _retry_barrier.get() is None
 
 
 # ===========================================================================
@@ -4897,6 +4927,116 @@ async def test_a_repeat_card_for_another_customer_is_still_a_conflict(
     assert (report.ok, report.reason) == (False, IDENTITY_UUID_CONFLICT)
     assert report.detail_reason == CUSTOMER_UUID_MISMATCH
     assert report.completed_visit_count is None
+
+
+_MATCHING_CARD = _customer_row(phone=Person(1).phone)
+_METADATA = {"data": {"custom_field": "example"}}
+_NEW_PHONE = Person(2).phone
+
+
+@pytest.mark.parametrize(
+    ("stored_uuid", "cards", "reason", "detail"),
+    [
+        pytest.param(None, [_MATCHING_CARD, _MATCHING_CARD], None, None, id="plain"),
+        pytest.param(None, [_MATCHING_CARD | {"data": None}, _MATCHING_CARD], None, None, id="first-null"),
+        pytest.param(None, [_MATCHING_CARD | _METADATA, _MATCHING_CARD], None, None, id="first-metadata"),
+        pytest.param(None, [_MATCHING_CARD, _MATCHING_CARD | {"data": None}], None, None, id="second-null"),
+        pytest.param(None, [_MATCHING_CARD, _MATCHING_CARD | _METADATA], None, None, id="second-metadata"),
+        pytest.param(
+            None,
+            [_MATCHING_CARD | {"uuid": str(OTHER_CUSTOMER_UUID), "data": _MATCHING_CARD}],
+            IDENTITY_UUID_CONFLICT,
+            LOOKUP_CARD_UUID_MISMATCH,
+            id="first-uuid-mismatch",
+        ),
+        pytest.param(
+            None,
+            [_MATCHING_CARD | {"phone": _NEW_PHONE, "data": _MATCHING_CARD}],
+            CUSTOMER_IDENTITY_UNPROVEN,
+            None,
+            id="first-phone-mismatch",
+        ),
+        pytest.param(
+            None,
+            [_MATCHING_CARD, _MATCHING_CARD | {"uuid": str(OTHER_CUSTOMER_UUID), "data": _MATCHING_CARD}],
+            IDENTITY_UUID_CONFLICT,
+            CUSTOMER_UUID_MISMATCH,
+            id="second-uuid-mismatch",
+        ),
+        pytest.param(
+            None,
+            [_MATCHING_CARD, _MATCHING_CARD | {"phone": _NEW_PHONE} | _METADATA],
+            CONTACT_PROOF_STALE,
+            LOOKUP_CARD_CONTACT_CHANGED,
+            id="second-phone-changed",
+        ),
+        pytest.param(
+            None,
+            [_MATCHING_CARD, _MATCHING_CARD | {"phone": None, "data": _MATCHING_CARD}],
+            CONTACT_PROOF_STALE,
+            LOOKUP_CARD_CONTACT_CHANGED,
+            id="second-phone-cleared",
+        ),
+        pytest.param(
+            None,
+            [_MATCHING_CARD, {"uuid": str(CUSTOMER_UUID), "data": _customer_row(phone=_NEW_PHONE)}],
+            None,
+            None,
+            id="second-phone-absent",
+        ),
+        pytest.param(
+            CUSTOMER_UUID,
+            [_MATCHING_CARD | {"phone": _NEW_PHONE} | _METADATA],
+            None,
+            None,
+            id="stored-uuid-phone-changed",
+        ),
+    ],
+)
+async def test_zero_counter_history_reads_the_customer_card_returned_by_the_http_client(
+    session_maker, monkeypatch, stored_uuid, cards, reason, detail
+) -> None:
+    run_id, recipient_id, person = await _preview_with_zero_row(session_maker, monkeypatch, customer_uuid=stored_uuid)
+    before = await _row(session_maker, recipient_id)
+    card_path = f"/customers/{CUSTOMER_UUID}"
+    booking_path = f"/bookings/{person.booking_uuid}"
+    calls = []
+    card_responses = iter(cards)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        path = request.url.path.removeprefix("/api/public/v2")
+        calls.append(path)
+        if path == card_path:
+            return httpx.Response(200, json={"data": next(card_responses, _MATCHING_CARD)})
+        if path == "/customers":
+            assert request.url.params["phone"] == person.phone
+            return httpx.Response(200, json=_customers_page([_customer_row(phone=person.phone)]))
+        if path == booking_path:
+            return httpx.Response(200, json={"data": _booking_response(booking_uuid=person.booking_uuid)})
+        assert path == "/bookings" and request.url.params["customer_uuid"] == str(CUSTOMER_UUID)
+        return httpx.Response(200, json=_history_page([_history_row(booking_uuid=person.booking_uuid)]))
+
+    async with EasyWeekClient(
+        api_key="synthetic-key", workspace_slug="synthetic", transport=httpx.MockTransport(respond)
+    ) as reader:
+        report = await _check(session_maker, run_id=run_id, recipient_id=recipient_id, reader=reader)
+
+    verified = reason is None
+    body = report.as_safe_dict()
+    assert (body["ok"], body["reason"], body["detail_reason"]) == (verified, reason, detail)
+    assert body["identity_source"] == (IDENTITY_VIA_STORED_UUID if stored_uuid else IDENTITY_VIA_CAPTURED_CONTACT)
+    assert calls.count(card_path) == len(cards)
+    assert calls.count("/bookings") == body["pages_read"] == (1 if verified else 0)
+    assert body["completed_visit_count"] == (1 if verified else None)
+    assert body["active_future_booking"] is (False if verified else None)
+    after = await _row(session_maker, recipient_id)
+    assert (after.status, after.excluded_reason, after.recipient_basis, after.meta) == (
+        before.status,
+        before.excluded_reason,
+        before.recipient_basis,
+        before.meta,
+    )
 
 
 # ===========================================================================

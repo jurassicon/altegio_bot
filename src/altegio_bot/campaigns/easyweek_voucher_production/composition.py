@@ -56,21 +56,35 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, Sequence
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_campaign_period import (
+    campaign_period_label,
+    entitlement_period_variants,
+)
+from altegio_bot.campaigns.easyweek_candidate_owner import contact_route_lookup_refusal, lookup_workspace_contact
+from altegio_bot.campaigns.easyweek_customer_history import (
+    CANDIDATE_CONTACT_NOT_CONFIRMED,
+    CUSTOMER_RESPONSE_MALFORMED,
+    CUSTOMER_UUID_MISMATCH,
+    FACT_SOURCE_LOCAL,
+    SOURCE_BOOKING_CHANGED_DURING_CHECK,
+    ContactVerdict,
+)
 from altegio_bot.campaigns.easyweek_eligibility import BookingReader
-from altegio_bot.campaigns.easyweek_manual_recipient import prove_customer
 from altegio_bot.campaigns.easyweek_manual_voucher import identity as manual_identity
 from altegio_bot.campaigns.easyweek_manual_voucher.eligibility import (
     FIRST_VISIT_NOT_APPLICABLE,
     ManualRecipientProof,
     prove_manual_recipient,
 )
+from altegio_bot.campaigns.easyweek_voucher_delivery import identity as delivery_identity
 from altegio_bot.campaigns.easyweek_voucher_delivery.eligibility import RecipientProof, prove_recipient
 from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     APPROVAL_COUNT_MISMATCH,
@@ -102,6 +116,12 @@ from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     production_marker,
 )
 from altegio_bot.campaigns.easyweek_voucher_production.read_sessions import release_reads_before_http
+from altegio_bot.easyweek_client import EasyWeekProtocolError, count_read_attempts
+from altegio_bot.easyweek_migration.customer_api import (
+    DETAIL_FILTER_UNVERIFIED,
+    CustomerLookupUndetermined,
+    read_customer_card,
+)
 from altegio_bot.easyweek_voucher_production_contract import (
     is_current_fixed_contract,
     production_contract,
@@ -114,6 +134,7 @@ from altegio_bot.models.models import (
     CampaignRun,
     EasyWeekCampaignVoucherDeliveryLedger,
     EasyWeekManualVoucherDeliveryLedger,
+    EasyWeekVoucherProductionBatch,
     EasyWeekVoucherProductionBatchItem,
     EasyWeekVoucherSnapshotBatchItem,
 )
@@ -146,6 +167,14 @@ _REASON_TRANSLATION: dict[str, str] = {
     manual_identity.CUSTOMER_LOOKUP_UNDETERMINED: CUSTOMER_LOOKUP_UNDETERMINED,
     manual_identity.RECIPIENT_OPTED_OUT: RECIPIENT_OPTED_OUT,
     manual_identity.LIVE_GUARD_UNCERTAIN: LIVE_GUARD_UNCERTAIN,
+    # The earned row's live guard speaks the delivery vocabulary, and since §47's
+    # identity chain it is usually the FIRST thing to notice that the customer
+    # EasyWeek names is not this row's — earlier than the production phase's own
+    # phone route, and for less. One fact, one name on this screen: without this
+    # the same refusal appeared as `customer_identity_not_current` when the guard
+    # caught it and as `voucher_production_customer_identity_not_current` when
+    # the later check did.
+    delivery_identity.CUSTOMER_IDENTITY_NOT_CURRENT: CUSTOMER_IDENTITY_NOT_CURRENT,
 }
 
 
@@ -442,7 +471,11 @@ class ProductionComposition:
         """
         if self.campaign_period_start is None or self.campaign_period_end is None:
             return None
-        return f"{self.campaign_period_start.date().isoformat()}..{self.campaign_period_end.date().isoformat()}"
+        # The two days the operator picked, resolved in the branch's own zone.
+        # `.date()` on each instant is a different question: a correctly bounded
+        # Karlsruhe October begins at 22:00 on 30 September, so that answer named
+        # a day the wave is not about.
+        return campaign_period_label(self.campaign_period_start, self.campaign_period_end)
 
     def as_safe_dict(self) -> dict[str, Any]:
         return {
@@ -514,6 +547,7 @@ class _ConsistentEarnedBookingReader:
     def __init__(self, reader: Any) -> None:
         self.reader = reader
         self.observed: dict[str, str] = {}
+        self.changed = False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.reader, name)
@@ -525,11 +559,46 @@ class _ConsistentEarnedBookingReader:
                 json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
             ).hexdigest()
         except (TypeError, ValueError):
-            raise ValueError("voucher_production_source_booking_unproven") from None
+            raise EasyWeekProtocolError("voucher_production_source_booking_unproven", operation="get_booking") from None
         previous = self.observed.setdefault(booking_uuid, fingerprint)
         if previous != fingerprint:
-            raise ValueError("voucher_production_source_booking_drift")
+            # Let the earned guard examine the actual final owner. A different
+            # payload still refuses when it names the same owner.
+            self.changed = True
         return payload
+
+
+async def _prove_earned_destination(reader: BookingReader, proof: RecipientProof) -> RecipientProof:
+    """Re-read the complete workspace listing and the unique destination card."""
+    phone, customer_uuid = proof.destination_phone, proof.easyweek_customer_uuid
+    assert phone is not None and customer_uuid is not None  # proven earned member
+    stage = "lookup"
+    with count_read_attempts() as attempts:
+        try:
+            listing = await lookup_workspace_contact(reader, phone)
+            verdict = contact_route_lookup_refusal(
+                listing, observed_customer_uuid=uuid.UUID(customer_uuid), observed_contact=phone, row_contact=phone
+            )
+            if verdict is None:
+                stage = "customer"
+                payload = await reader.get_customer(customer_uuid)
+                card = read_customer_card(payload, expected_phone=phone)
+                if card.uuid != customer_uuid:
+                    verdict = ContactVerdict(CUSTOMER_UUID_MISMATCH)
+        except CustomerLookupUndetermined as exc:
+            verdict = ContactVerdict(
+                CANDIDATE_CONTACT_NOT_CONFIRMED
+                if exc.detail == DETAIL_FILTER_UNVERIFIED
+                else CUSTOMER_RESPONSE_MALFORMED
+            )
+        except Exception as exc:  # noqa: BLE001 - a failed final GET cannot establish the destination
+            verdict = ContactVerdict.from_read_error(exc, stage=stage)
+    if verdict is not None:
+        proof = proof.refuse_after_history(CUSTOMER_IDENTITY_NOT_CURRENT, verdict)
+    return replace(
+        proof.with_additional_attempts(attempts()),
+        checks={**(proof.checks or {}), "workspace_customer_destination_current": proof.proven},
+    )
 
 
 def source_proof_digest(recipient: CampaignRecipient) -> str:
@@ -589,45 +658,50 @@ async def _historically_consumed(
     return False
 
 
-async def _entitlement_already_taken(
+async def available_entitlement_keys(
     session: AsyncSession,
     *,
     customer_uuids: list[str],
-    period_start: datetime,
-    period_end: datetime,
+    periods: Sequence[tuple[datetime, datetime]],
     exclude_batch_id: int | None,
-) -> bool:
-    """Does SOME OTHER production batch already hold this person's entitlement?
+) -> dict[str, tuple[datetime, datetime]] | None:
+    """Return a free indexed key per customer, or refuse the entire wave.
 
-    Checked here as well as by the unique constraint, so a refusal reads as a
-    named reason rather than as an IntegrityError an operator has to decode.
-    The constraint remains the arbiter: two operators freezing two previews at
-    the same moment race, and only one of them can win.
-
-    ``exclude_batch_id`` is what makes this usable after the freeze. Once a
-    batch exists, its own slots hold exactly these entitlements — that is what
-    freezing means — and counting them would make every later stage report the
-    batch as a conflict with itself.
-
-    Scoped to the campaign PERIOD, unlike the historical check above: inside
-    this phase, a new wave is a new entitlement, which is the whole point of a
-    monthly campaign.
+    The immutable header records the operator's actual interval. Some older
+    1–28 October items occupy a full-month key while their header still says
+    1–28. Such a header bars a second short wave. For a genuine full month
+    the old item's physical key remains occupied, so use the other recognised
+    representation of 1–31 for that customer. New freezes prefer the canonical
+    key whenever it is free. The same selection runs under the customer locks
+    at FREEZE; the existing unique constraint protects the selected keys.
     """
-    if not customer_uuids:
-        return False
-    statement = (
-        select(EasyWeekVoucherProductionBatchItem.id)
-        .where(EasyWeekVoucherProductionBatchItem.provider == PROVIDER_EASYWEEK)
-        .where(EasyWeekVoucherProductionBatchItem.company_id == KARLSRUHE_COMPANY_ID)
-        .where(EasyWeekVoucherProductionBatchItem.campaign_code == NEW_CLIENT_CAMPAIGN_CODE)
-        .where(EasyWeekVoucherProductionBatchItem.easyweek_customer_uuid.in_(customer_uuids))
-        .where(EasyWeekVoucherProductionBatchItem.campaign_period_start == period_start)
-        .where(EasyWeekVoucherProductionBatchItem.campaign_period_end == period_end)
-        .limit(1)
+    item = EasyWeekVoucherProductionBatchItem
+    header = EasyWeekVoucherProductionBatch
+    same_wave = tuple_(header.campaign_period_start, header.campaign_period_end).in_(periods)
+    occupied_key = tuple_(item.campaign_period_start, item.campaign_period_end).in_(periods)
+    query = (
+        select(item.easyweek_customer_uuid, item.campaign_period_start, item.campaign_period_end, same_wave)
+        .join(header, header.id == item.batch_id)
+        .where(
+            item.provider == PROVIDER_EASYWEEK,
+            item.company_id == KARLSRUHE_COMPANY_ID,
+            item.campaign_code == NEW_CLIENT_CAMPAIGN_CODE,
+            item.easyweek_customer_uuid.in_(customer_uuids),
+            or_(same_wave, occupied_key),
+        )
     )
     if exclude_batch_id is not None:
-        statement = statement.where(EasyWeekVoucherProductionBatchItem.batch_id != exclude_batch_id)
-    return (await session.scalar(statement)) is not None
+        query = query.where(item.batch_id != exclude_batch_id)
+
+    available = {customer_uuid: list(periods) for customer_uuid in customer_uuids}
+    for customer_uuid, start, end, already_entitled in await session.execute(query):
+        if already_entitled:
+            return None
+        keys = available[str(customer_uuid)]
+        keys.remove((start, end))
+        if not keys:
+            return None
+    return {customer_uuid: keys[0] for customer_uuid, keys in available.items()}
 
 
 async def active_recipient_ids(session: AsyncSession, *, preview_run_id: int) -> tuple[list[int], list[str]]:
@@ -751,28 +825,21 @@ async def prove_production_composition(
         basis = recipient.recipient_basis
         policy = recipient.manual_policy
         if basis == RECIPIENT_BASIS_EARNED:
+            booking_reader = _ConsistentEarnedBookingReader(client_reader)
             proof = await prove_recipient(
                 session,
                 preview_run_id=preview_run_id,
                 campaign_recipient_id=recipient_id,
                 expected_company_id=KARLSRUHE_COMPANY_ID,
-                client_reader=_ConsistentEarnedBookingReader(client_reader),
+                client_reader=booking_reader,
                 now=now,
             )
-            if proof.proven:
-                # Source/history UUIDs alone do not establish the destination.
-                # Legacy Clients may still have no UUID column populated, so
-                # local phone equality cannot substitute for this live bridge.
-                customer, _reason = await prove_customer(
-                    client_reader, phone=proof.destination_phone or "", require_name=False
+            if proof.proven and booking_reader.changed:
+                proof = proof.refuse_after_history(
+                    delivery_identity.SOURCE_BOOKING_NOT_CURRENT, ContactVerdict(SOURCE_BOOKING_CHANGED_DURING_CHECK)
                 )
-                destination_current = customer is not None and customer.uuid == proof.easyweek_customer_uuid
-                proof = replace(
-                    proof,
-                    proven=destination_current,
-                    reasons=() if destination_current else (CUSTOMER_IDENTITY_NOT_CURRENT,),
-                    checks={**(proof.checks or {}), "workspace_customer_destination_current": destination_current},
-                )
+            elif proof.proven:
+                proof = await _prove_earned_destination(client_reader, proof)
         else:
             proof = await prove_manual_recipient(
                 session,
@@ -791,7 +858,11 @@ async def prove_production_composition(
                 customer_uuid=proof.easyweek_customer_uuid,
             )
             if identity_reason or _client is None or _client.id != recipient.client_id:
-                proof = replace(proof, proven=False, reasons=(identity_reason or LOCAL_CLIENT_UNPROVEN,))
+                reason = identity_reason or LOCAL_CLIENT_UNPROVEN
+                if isinstance(proof, RecipientProof):
+                    proof = proof.refuse_after_history(reason, ContactVerdict(reason, fact_source=FACT_SOURCE_LOCAL))
+                else:
+                    proof = replace(proof, proven=False, reasons=(reason,))
         if proof.proven and not proof.client_display_name:
             proof = replace(proof, proven=False, reasons=(CUSTOMER_NAME_MISSING,))
         if policy is not None:
@@ -867,13 +938,13 @@ async def prove_production_composition(
         # that this phase never writes to, so this stays true before and after
         # the freeze.
         reasons.append(PREVIEW_ALREADY_CONSUMED)
-    if await _entitlement_already_taken(
+    available = await available_entitlement_keys(
         session,
         customer_uuids=customer_uuids,
-        period_start=run.period_start,
-        period_end=run.period_end,
+        periods=entitlement_period_variants(run.period_start, run.period_end),
         exclude_batch_id=exclude_batch_id,
-    ):
+    )
+    if available is None:
         reasons.append(ENTITLEMENT_ALREADY_EXISTS)
 
     unique = tuple(dict.fromkeys(reasons))

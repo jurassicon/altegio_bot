@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Literal
 
 import httpx
@@ -44,11 +44,20 @@ from altegio_bot.campaigns.altegio_crm import (
     get_client_crm_records,
 )
 from altegio_bot.campaigns.configuration import resolve_campaign_readiness
+from altegio_bot.campaigns.easyweek_campaign_period import (
+    campaign_period_days,
+    period_bounds_from_dates,
+    recognised_period_days,
+)
 from altegio_bot.campaigns.easyweek_manual_recipient import (
     RUN_NOT_FOUND,
     add_manual_recipient,
 )
 from altegio_bot.campaigns.easyweek_manual_recipient import known_branch as known_easyweek_branch
+from altegio_bot.campaigns.easyweek_preview_history import (
+    PREVIEW_HISTORY_META_KEY,
+    history_check_view,
+)
 from altegio_bot.campaigns.easyweek_voucher_delivery import template_contract, test_recipient
 from altegio_bot.campaigns.easyweek_voucher_delivery.identity import (
     TEST_CUSTOMER_UNCONFIGURED,
@@ -165,6 +174,63 @@ class PreviewRequest(CampaignBaseRequest):
     branch — would change what an operator and every existing wrapper see.
     """
 
+    # The two calendar days an operator actually picked, both INCLUSIVE.
+    #
+    # A browser cannot turn them into instants: the right offset is the BRANCH's,
+    # not the one the operator's laptop happens to be in, and it differs between
+    # the two ends of a month that changes to winter time. So the days are sent
+    # as days and the server resolves them in the branch's own zone — local
+    # midnight of the first, to local midnight of the day after the last.
+    #
+    # Optional, and additive on purpose: a request without them keeps the exact
+    # contract it had, which is what every other consumer of this endpoint
+    # relies on. The Ops form sends both, and `_calendar_days_agree` refuses a
+    # request whose two representations disagree rather than silently preferring
+    # one of them.
+    period_first_day: date | None = None
+    period_last_day: date | None = None
+
+    @model_validator(mode="after")
+    def _calendar_days_agree(self) -> "PreviewRequest":
+        """The two representations must describe one period, or the request fails.
+
+        Nothing is preferred silently. The server resolves the days in the
+        branch's zone and then stores instants that are not the ones the caller
+        sent — which is correct for the Ops form, whose instants are a legacy
+        courtesy, and would be a silent substitution for anybody else. So the
+        sent interval has to BE the interval those days name, in one of the two
+        shapes this campaign has ever used:
+
+        * the branch's own bounds — local midnight of the first day to local
+          midnight of the day after the last, which is what the server will
+          store; or
+        * the legacy shape the old form sent — ``00:00:00Z`` to ``23:59:59Z``.
+
+        Anything else is refused rather than quietly replaced, including the
+        plausible near-misses: a UTC-midnight pair for a German branch, or an
+        interval whose end is a day out because October changed offset halfway
+        through. :func:`recognised_period_days` is the same exact matcher the
+        entitlement identity uses, so the API and the ledger cannot disagree
+        about which days an interval is.
+        """
+        if (self.period_first_day is None) != (self.period_last_day is None):
+            raise ValueError("period_first_day and period_last_day must be sent together")
+        if self.period_first_day is None or self.period_last_day is None:
+            return self
+        if self.provider != PROVIDER_EASYWEEK:
+            # The branch calendar is EasyWeek's. Accepting these fields for an
+            # Altegio run would describe it with a rule it was never created
+            # under; its contract is the instants, exactly as before.
+            raise ValueError("period_first_day and period_last_day are accepted for easyweek only")
+        if self.period_last_day < self.period_first_day:
+            raise ValueError("period_last_day must not precede period_first_day")
+        if recognised_period_days(self.period_start, self.period_end) != (
+            self.period_first_day,
+            self.period_last_day,
+        ):
+            raise ValueError("period bounds and calendar days describe different periods")
+        return self
+
     @model_validator(mode="after")
     def _easyweek_branch_is_configured(self) -> "PreviewRequest":
         if self.provider == PROVIDER_EASYWEEK and not known_easyweek_branch(self.company_id):
@@ -258,6 +324,8 @@ async def create_preview(body: PreviewRequest) -> dict[str, Any]:
     Возвращает базовую статистику и run_id для последующих запросов.
     """
     _validate_period(body.period_start, body.period_end)
+    period_start, period_end = _resolved_preview_period(body)
+    _validate_period(period_start, period_end)
 
     params = RunParams(
         provider=body.provider,
@@ -266,8 +334,8 @@ async def create_preview(body: PreviewRequest) -> dict[str, Any]:
         # in its registry, and the run records that rather than a borrowed
         # Altegio integer or an invented one.
         location_id=body.location_id if body.location_id is not None else body.company_id,
-        period_start=_ensure_utc(body.period_start),
-        period_end=_ensure_utc(body.period_end),
+        period_start=period_start,
+        period_end=period_end,
         mode="preview",
         card_type_id=body.card_type_id,
         attribution_window_days=body.attribution_window_days,
@@ -1414,8 +1482,18 @@ async def get_run(run_id: int) -> dict[str, Any]:
             )
             used_as_source = int(src_count or 0) > 0
         canary_locked = await preview_is_locked_by_any_canary(session, campaign_run_id=run_id)
+        # The same reason breakdown a freshly created preview answers with,
+        # counted from the stored rows through the same aggregator. Without it,
+        # opening a saved run reported "nothing was excluded" while its own
+        # totals said otherwise — EasyWeek's reasons are its own and none of them
+        # has a fixed counter column.
+        by_reason = await excluded_reason_counts(session, run)
 
     result = _run_detail(run, used_as_source=used_as_source, canary_locked=canary_locked)
+    excluded = dict(result.get("excluded") or {})
+    excluded["by_reason"] = by_reason
+    excluded["total"] = sum(by_reason.values())
+    result["excluded"] = excluded
     result["execution_job"] = execution_job
     result["progress"] = progress
     result["followup_auto"] = _followup_auto(run)
@@ -2618,6 +2696,23 @@ async def _summary_with_reasons(run: CampaignRun) -> dict[str, Any]:
     return summary
 
 
+def _period_days(run: CampaignRun) -> tuple[str | None, str | None]:
+    """The run's period as two inclusive ISO dates, or two ``None``.
+
+    EasyWeek only, deliberately. These two values are read in the EasyWeek
+    branch's own calendar, which is what decides an EasyWeek wave; answering
+    them for an Altegio run would be stating that calendar about a run it has
+    nothing to do with. Altegio's own screens read the instants, as they always
+    have.
+    """
+    if run.provider != PROVIDER_EASYWEEK:
+        return None, None
+    if run.period_start is None or run.period_end is None:  # pragma: no cover - the column is not nullable
+        return None, None
+    first, last = campaign_period_days(run.period_start, run.period_end)
+    return first.isoformat(), last.isoformat()
+
+
 def _run_summary(run: CampaignRun, *, used_as_source: bool = False, canary_locked: bool = False) -> dict[str, Any]:
     """Краткая сводка по run для списков."""
     return {
@@ -2629,6 +2724,13 @@ def _run_summary(run: CampaignRun, *, used_as_source: bool = False, canary_locke
         "company_ids": run.company_ids,
         "period_start": _iso(run.period_start),
         "period_end": _iso(run.period_end),
+        # The same period as the two calendar days an operator picked, in the
+        # branch's own zone. The instants above are the contract and are
+        # unchanged; these exist because a screen that cut the first ten
+        # characters off `period_start` showed "30 September" for a correctly
+        # bounded October, and because they are what the form has to send back.
+        "period_first_day": _period_days(run)[0],
+        "period_last_day": _period_days(run)[1],
         "source_preview_run_id": run.source_preview_run_id,
         "total_clients_seen": run.total_clients_seen,
         "candidates_count": run.candidates_count,
@@ -2672,6 +2774,12 @@ def _run_summary(run: CampaignRun, *, used_as_source: bool = False, canary_locke
         "is_runnable_from_preview": (
             run.mode == "preview" and run.status == "completed" and run.provider != PROVIDER_EASYWEEK
         ),
+        # §47.1's own totals for this snapshot: the cutoff the whole preview was
+        # judged against, when the live phase ran, and how many candidates were
+        # verified, proven out and NOT checkable. Read back from the run's stored
+        # meta rather than recomputed, so an old snapshot reports what it was
+        # published on and `None` means no live phase ran for it at all.
+        "meta_live_history_check": (run.meta or {}).get("live_history_check"),
         "excluded": {
             "opted_out": run.excluded_opted_out or 0,
             "no_phone": run.excluded_no_phone or 0,
@@ -2774,6 +2882,14 @@ def _recipient_dict(r: CampaignRecipient) -> dict[str, Any]:
         # proven; the durable proof does, and this is its presence. Without it
         # the screen described an unproven row as "first visit proven".
         "first_visit_proof_recorded": r.source_easyweek_event_id is not None,
+        # §47.1. What the live read of this row's own booking and customer
+        # history found when the preview was created, derived on the server from
+        # the facts stored with the row — so this screen, the detail page and
+        # this JSON cannot disagree, and an old snapshot shows what it was
+        # published on rather than anything recomputed now. ``None`` means this
+        # row was never part of a live check, which is not the same as a check
+        # that failed.
+        "history_check": history_check_view((r.meta or {}).get(PREVIEW_HISTORY_META_KEY)),
         "segment": {
             "total_records_in_period": r.total_records_in_period,
             "confirmed_records_in_period": r.confirmed_records_in_period,
@@ -2825,6 +2941,19 @@ def _validate_card_type_id_for_send_real(card_type_id: str | None) -> None:
             status_code=422,
             detail="Выберите тип карты лояльности перед запуском кампании",
         )
+
+
+def _resolved_preview_period(body: PreviewRequest) -> tuple[datetime, datetime]:
+    """The instants this preview is about.
+
+    The calendar days win when they are present, because they are the only
+    representation that can be resolved in the branch's zone. The validator has
+    already refused a request whose two representations describe different days,
+    so this is a choice of precision rather than a choice of meaning.
+    """
+    if body.period_first_day is not None and body.period_last_day is not None:
+        return period_bounds_from_dates(body.period_first_day, body.period_last_day)
+    return _ensure_utc(body.period_start), _ensure_utc(body.period_end)
 
 
 def _validate_period(period_start: datetime, period_end: datetime) -> None:

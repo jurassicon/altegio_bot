@@ -352,6 +352,50 @@ async def test_a_lost_provider_read_is_not_an_audience_of_nobody(
     assert body["refused_count"] >= 1
 
 
+async def test_the_composition_check_reports_its_own_moment(
+    session_maker, production_configuration, binding_key, ui_client, transports
+):
+    """§47: a fresh check of an old preview answers with its own timestamp.
+
+    The snapshot carries the facts it was published on; this read carries the
+    moment it looked. Without the second one, an operator comparing the two has
+    no way to tell which is which — and on an old preview the provider may
+    legitimately say something different now.
+    """
+    from datetime import datetime
+
+    before = utcnow()
+    run_id, _recipient_ids, reader = await _preview(session_maker, count=2)
+    transports.use(reader=reader)
+
+    status, body = await _check(ui_client, run_id)
+
+    assert status == 200
+    assert body["composition_known"] is True
+    checked_at = datetime.fromisoformat(body["checked_at"])
+    assert checked_at >= before
+    assert checked_at <= utcnow()
+
+
+async def test_a_refused_composition_still_reports_when_it_looked(
+    session_maker, production_configuration, binding_key, ui_client, transports, monkeypatch
+):
+    """Even an answer with no audience says which moment it describes."""
+
+    from altegio_bot.settings import settings as live
+
+    run_id, _recipient_ids, reader = await _preview(session_maker, count=2)
+    transports.use(reader=reader)
+    monkeypatch.setattr(live, "easyweek_voucher_production_mailing_enabled", False, raising=False)
+
+    status, body = await _check(ui_client, run_id)
+
+    assert status == 200
+    assert body["composition_known"] is False
+    # No read was attempted at all here, so there is no moment to claim.
+    assert body["checked_at"] is None
+
+
 async def test_a_closed_fence_reports_an_unknown_audience_rather_than_zero(
     session_maker, production_configuration, binding_key, ui_client, transports, monkeypatch
 ):

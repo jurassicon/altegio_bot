@@ -5,15 +5,30 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Awaitable, Callable, Final, Protocol
+from typing import Any, Awaitable, Callable, Final, Protocol
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_candidate_owner import (
+    contact_route_local_refusal,
+    contact_route_lookup_refusal,
+    destination_refusal,
+    lookup_workspace_contact,
+    owner_binding_verdict,
+)
 from altegio_bot.campaigns.easyweek_customer_history import (
+    CANDIDATE_IDENTITY_AMBIGUOUS,
+    FACT_SOURCE_LOCAL,
+    FACT_SOURCE_UNCHECKED,
+    ContactVerdict,
     CustomerHistoryReader,
+    FutureBookingState,
+    LiveProofDisposition,
+    local_refusal_facts,
     prove_customer_booking_history,
 )
+from altegio_bot.campaigns.easyweek_zero_visit import captured_contact_phone
 from altegio_bot.campaigns.provider import CAMPAIGN_LIVE_GUARD_UNPROVEN
 from altegio_bot.easyweek_client import (
     EasyWeekAuthError,
@@ -73,6 +88,20 @@ BOOKING_PERMANENT_ERROR: Final = "easyweek_campaign_booking_permanent_error"
 BookingReader = CustomerHistoryReader
 
 
+# Local reasons that are a decided NO about this person, as opposed to a failure
+# to establish something. The distinction is the one every screen draws between a
+# proven exclusion and an unfinished check, and it does not stop applying just
+# because the decision was reached without HTTP.
+_LOCAL_BUSINESS_EXCLUSIONS: Final = frozenset(
+    {
+        FUTURE_BOOKING,
+        OPTED_OUT,
+        SOURCE_VISITS_NOT_ONE,
+        CURRENT_VISITS_NOT_ONE,
+    }
+)
+
+
 @dataclass(frozen=True)
 class LocalEligibility:
     eligible: bool
@@ -98,9 +127,32 @@ class CampaignEligibilityResult:
     history_complete: bool = False
     completed_visit_count: int | None = None
     first_visit_current: bool = False
-    no_active_future_booking: bool = False
+    # Tri-state. ``no_active_future_booking`` is derived, never stored: a read
+    # that never reached the end of the history knows nothing about what is
+    # booked ahead, and reporting that as ``False`` is what produced a refusal
+    # reason nobody had evidence for.
+    future_booking: FutureBookingState = FutureBookingState.UNCHECKED
     live_guard_ready: bool = False
     pages_read: int = 0
+    # §47 item 3: the live findings behind this verdict, PII-free and already
+    # serialised, for the screen that has to explain one row. ``None`` when the
+    # live guard did not run at all — which is itself the distinction between
+    # "not proven" and "not checked".
+    history_facts: dict[str, Any] | None = None
+    # §47 review item 6: the reason in the vocabulary it was DECIDED in, and
+    # where the deciding fact came from. The `reasons` tuple above is this
+    # phase's own vocabulary and the voucher phases translate it again, so by the
+    # time an operator reads a row the original code — the one in the runbook,
+    # the one a ticket quotes — has been replaced twice. These two carry it
+    # through unchanged.
+    origin_reason: str | None = None
+    origin_source: str | None = None
+    # Only in memory, to bind the final provider read to the verified recipient.
+    proven_customer_uuid: uuid.UUID | None = None
+
+    @property
+    def no_active_future_booking(self) -> bool:
+        return self.future_booking is FutureBookingState.ABSENT
 
     @property
     def delivery_authorized(self) -> bool:
@@ -381,15 +433,30 @@ async def evaluate_recipient(
             local_reason = local.reason
 
     if local_reason is not None:
+        # Decided here, with no request made. The facts are carried anyway, so
+        # the screen can name this reason and say it came from local data —
+        # rather than showing a row with no history data at all, which reads as
+        # "nobody looked" for a row nobody needed to look for.
         return CampaignEligibilityResult(
             local_eligible=False,
             source_booking_current=False,
             send_ready=False,
             reasons=(local_reason,),
             retryable_uncertainty=False,
+            history_facts=local_refusal_facts(
+                local_reason,
+                disposition=LiveProofDisposition.BUSINESS_EXCLUSION
+                if local_reason in _LOCAL_BUSINESS_EXCLUSIONS
+                else LiveProofDisposition.PERMANENT_REFUSAL,
+                checked_at=now,
+            ).as_safe_dict(),
+            origin_reason=local_reason,
+            origin_source=FACT_SOURCE_LOCAL,
         )
 
     assert visit is not None and location is not None
+    identity_proven = False
+    booking_owner: uuid.UUID | None = None
     if client_reader is None:
         return CampaignEligibilityResult(
             local_eligible=True,
@@ -398,11 +465,83 @@ async def evaluate_recipient(
             reasons=(CAMPAIGN_LIVE_GUARD_UNPROVEN,),
             retryable_uncertainty=False,
         )
+
+    # §47 item 2: the re-check applies the SAME rule as preview creation, which
+    # means it needs the same two things the creation phase had — the campaign's
+    # calendar period, so "the single visit is the source visit of this month"
+    # can be asked at all, and the identity of the client this row belongs to,
+    # so a booking that has since moved to another card cannot be answered with
+    # that other person's history.
+    # §44.2's contact route needs the number THIS booking's delivery captured.
+    # Read here, from the very delivery the durable proof names and which the
+    # local chain above has already matched against this recipient — never from
+    # the card's current number and never from the booking's current owner.
+    assert event is not None  # the local chain above proved it
+    captured = captured_contact_phone(
+        event_hint=event.event_hint,
+        payload=event.payload,
+        body_truncated=bool(event.body_truncated),
+        location_registry=registry.locations,
+        company_id=recipient.company_id,
+        booking_uuid=visit.booking_uuid,
+        booking_id=visit.booking_id,
+        customer_id=visit.customer_id,
+    )
+
+    async def owner_check(observed: uuid.UUID) -> str | None:
+        assert client is not None  # the local chain above proved it
+        verdict = await owner_binding_verdict(
+            session,
+            stored_customer_uuid=client.easyweek_customer_uuid,
+            numeric_customer_id=client.altegio_client_id,
+            observed_customer_uuid=observed,
+        )
+        nonlocal identity_proven, booking_owner
+        booking_owner = observed
+        identity_proven = verdict.proven
+        return verdict.refusal
+
+    async def contact_check(observed: uuid.UUID, observed_contact: str | None) -> ContactVerdict | None:
+        if identity_proven:
+            return destination_refusal(recipient.phone_e164, observed_contact)
+        assert client is not None
+        # The local half first and on its own, so the database question is
+        # finished before anything external is asked — the same ordering the
+        # preview phase uses, and the same reason: the external half may queue
+        # for a permit or sit out a pause the workspace ordered.
+        local = await contact_route_local_refusal(
+            session,
+            numeric_customer_id=client.altegio_client_id,
+            observed_customer_uuid=observed,
+            captured_contact=captured,
+        )
+        if local is not None:
+            return local
+        if not hasattr(client_reader, "list_customers"):
+            # §44.2's route needs the workspace's own answer about who holds the
+            # captured number. A reader that cannot ask is not a licence to skip
+            # the question: the route then simply does not succeed.
+            return ContactVerdict(CANDIDATE_IDENTITY_AMBIGUOUS, fact_source=FACT_SOURCE_UNCHECKED)
+        contact = normalize_phone_candidate(captured)
+        assert contact is not None  # the local half refuses an unusable number
+        return contact_route_lookup_refusal(
+            await lookup_workspace_contact(client_reader, contact),
+            observed_customer_uuid=observed,
+            observed_contact=observed_contact,
+            # The number this recipient row carries, which is where a message
+            # would really go.
+            row_contact=recipient.phone_e164,
+        )
+
     proof = await prove_customer_booking_history(
         client_reader,
         expected_booking_uuid=visit.booking_uuid,
         location=location,
+        period_start=run.period_start,
+        period_end=run.period_end,
         now=now,
+        owner_check=owner_check,
+        contact_check=contact_check,
         pause=pause,
         pause_sec=pause_sec,
     )
@@ -416,9 +555,13 @@ async def evaluate_recipient(
         history_complete=proof.history_complete,
         completed_visit_count=proof.completed_visit_count,
         first_visit_current=proof.first_visit_current,
-        no_active_future_booking=proof.no_active_future_booking,
+        future_booking=proof.future_booking,
         live_guard_ready=proof.live_guard_ready,
         pages_read=proof.pages_read,
+        origin_reason=proof.reason,
+        origin_source=proof.history_facts.get("fact_source") if proof.history_facts else None,
+        history_facts=proof.history_facts,
+        proven_customer_uuid=booking_owner if proof.live_guard_ready else None,
     )
 
 
@@ -432,6 +575,7 @@ __all__ = [
     "BOOKING_LOCATION_MISMATCH",
     "BookingIdentity",
     "CampaignEligibilityResult",
+    "FutureBookingState",
     "LocalEligibility",
     "SourceBookingProof",
     "classify_booking_error",

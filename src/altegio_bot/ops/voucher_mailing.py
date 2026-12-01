@@ -50,6 +50,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from altegio_bot.campaigns import easyweek_manual_batch
+from altegio_bot.campaigns.easyweek_campaign_period import campaign_period_label
+from altegio_bot.campaigns.easyweek_preview_history import HISTORY_CHECK_ABSENT_TEXT
 from altegio_bot.campaigns.easyweek_voucher_production import dispatch as dispatch_module
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
 from altegio_bot.campaigns.easyweek_voucher_production import operations as operations_module
@@ -904,8 +906,12 @@ async def page_index(request: Request) -> str:
                         "scope_supported": scope_supported,
                         "automatic": sum(row.recipient_basis == RECIPIENT_BASIS_EARNED for row in active),
                         "manual": sum(row.recipient_basis == RECIPIENT_BASIS_MANUAL for row in active),
+                        # The two days the operator picked, in the branch's own
+                        # zone. Reading `.date()` off each instant showed a
+                        # correctly bounded Karlsruhe October as starting on 30
+                        # September, because that is when it starts in UTC.
                         "period": (
-                            f"{run.period_start.date().isoformat()}..{run.period_end.date().isoformat()}"
+                            campaign_period_label(run.period_start, run.period_end)
                             if run.period_start and run.period_end
                             else "—"
                         ),
@@ -1302,6 +1308,9 @@ setInterval(refreshStatus, 5000);
 # exist once. The small pure functions below are what the browser-level tests
 # execute directly out of the served page, rather than re-implementing.
 
+# The one sentence that states an absent live check, interpolated from the Python
+# constant rather than retyped here: this script is shared by two pages and read
+# verbatim by the browser-level tests, and two copies of a sentence drift.
 _PAGE_SCRIPT = r"""
 function setAlert(kind, text) {
   const area = document.getElementById("alert-area");
@@ -2016,6 +2025,12 @@ function renderComposition() {
       "<table class=\"table table-sm w-auto\">" +
       "<tr><th>Период кампании</th><td id=\"c-period\">" +
       escapeHtml(data.campaign_period || "—") + "</td></tr>" +
+      /* §47: which moment this answer describes. A composition check is a fresh
+         read of the provider, so on an old preview it may legitimately differ
+         from the facts the snapshot was published on — and the operator has to
+         be able to tell the two apart. */
+      "<tr><th>Проверено</th><td id=\"c-checked-at\">" +
+      escapeHtml(data.checked_at || "—") + "</td></tr>" +
       "<tr><th>Получателей</th><td id=\"c-count\">" +
       Number(data.recipient_count || 0) + "</td></tr>" +
       "<tr><th>Активных строк preview</th><td id=\"c-observed\">" +
@@ -2091,23 +2106,128 @@ function stateRowClass(person) {
   return "";
 }
 
-function stateCell(person) {
-  if (person.state === "proven") {
-    return '<span class="text-success">Проверен</span>';
-  }
-  const label = person.state === "unchecked" ? "Не проверен" : "Не прошёл проверку";
-  const reasons = person.reasons || [];
-  let detail = "";
-  for (const code of reasons) {
+/* A number the read actually established, or the word for "we do not know".
+   Never a zero standing in for an unread history: that substitution is the whole
+   class of defect §47 exists to remove. */
+function historyCount(value) {
+  return (value === null || value === undefined) ? "неизвестно" : String(Number(value));
+}
+
+/* The counters behind the sentence, in the order an operator asks for them. */
+function historyCounters(facts) {
+  return "Визитов в периоде: " + escapeHtml(historyCount(facts.completed_visits_in_period)) +
+    " · После периода: " + escapeHtml(historyCount(facts.completed_visits_after_period)) +
+    " · До периода: " + escapeHtml(historyCount(facts.completed_visits_before_period)) +
+    " · Будущая запись: " + escapeHtml(String(facts.future_booking_text || "не проверено"));
+}
+
+/* One labelled block. The heading is the point of this whole arrangement: three
+   different kinds of statement used to be printed as one list, and "our own
+   records show a booking ahead" then looked exactly like "EasyWeek says there is
+   a booking ahead" — two findings an operator acts on completely differently. */
+function detailBlock(title, body) {
+  if (!body) return "";
+  return "<div class=\"small\"><span class=\"text-muted\">" + escapeHtml(title) + ":</span> " + body + "</div>";
+}
+
+/* What the LOCAL chain knows about this row: the durable proof, the stored
+   evidence, the composition's own refusals. Never the live read's verdict —
+   that one has its own block and its own heading. */
+function localEvidenceBlock(person) {
+  const codes = person.local_reasons || [];
+  if (!codes.length) return "";
+  let body = "";
+  for (const code of codes) {
     /* The readable explanation first, the technical code after it: the operator acts
        on the sentence, and the code is what goes into a ticket. */
-    detail += "<div class=\"small\">" + escapeHtml(compositionReasonLabel(code)) +
+    body += "<div>" + escapeHtml(compositionReasonLabel(code)) +
       " <code>" + escapeHtml(code) + "</code></div>";
   }
-  if (!reasons.length && person.state === "unchecked") {
+  return detailBlock("Известно локально", body);
+}
+
+/* WHY this row says what it says, from the live read of this person's own
+   history. The sentence is built on the server, once, and shown verbatim here:
+   three screens deriving it separately is three chances for one of them to
+   print "0 visits" about a history nobody managed to read. */
+function easyweekBlock(person) {
+  const facts = person.history_check;
+  if (!facts) {
+    /* A row no live read covered: an old snapshot published before the check
+       existed, a manual row, the zero-counter diagnostic. Said out loud. Drawn as
+       nothing at all, silence reads as "fine", which is the substitution §47 is
+       about. */
+    return detailBlock("Проверка истории", escapeHtml(__HISTORY_CHECK_ABSENT_TEXT__));
+  }
+  if (facts.attempted == null) {
+    return detailBlock("Проверка истории", escapeHtml(String(facts.summary || "")));
+  }
+  if (!facts.attempted) {
+    /* No request ever left this process for this row, so there is nothing
+       EasyWeek confirmed and nothing it denied. */
+    return detailBlock("Не проверялось", escapeHtml(String(facts.summary || "")));
+  }
+  let body = "<div>" + escapeHtml(String(facts.summary || "")) + "</div>";
+  body += "<div class=\"text-muted\">" + historyCounters(facts) + "</div>";
+  if (facts.checked_at) {
+    /* This read's own moment. On an old preview the live answer may legitimately
+       differ from the facts the snapshot was published on, so the screen has to
+       say which moment it is showing. */
+    body += "<div class=\"text-muted\">Время проверки: " + escapeHtml(String(facts.checked_at)) + "</div>";
+  }
+  const title = facts.history_complete ? "Подтверждено EasyWeek"
+    : (facts.response_received === true ? "EasyWeek ответил не полностью" : "Попытка чтения EasyWeek");
+  return detailBlock(title, body);
+}
+
+/* What is NOT known, when the live read did start and did not settle everything.
+   Separate from the block above so an incomplete answer is never read as a
+   negative finding. */
+function unknownBlock(person) {
+  const facts = person.history_check;
+  if (!facts || !facts.attempted || facts.history_complete) return "";
+  let body = "Число завершённых визитов не установлено";
+  if (facts.stage === "timed_out") {
+    body += "; чтение прервано по времени, выполнено запросов: " + escapeHtml(String(facts.requests_started));
+  }
+  return detailBlock("Не проверено", escapeHtml(body));
+}
+
+/* The reason as it was DECIDED, and what decided it. The blocks below translate
+   a row into this phase's own vocabulary; this one does not, because the code an
+   operator puts in a ticket and the code the runbook explains are the original
+   one. Shown first, since it is the answer to "why is this row refused". */
+function originBlock(person) {
+  const code = person.origin_reason;
+  if (!code) return "";
+  const where = person.origin_source === "local"
+    ? "по локальным данным"
+    : (person.origin_source === "easyweek"
+        ? "по ответу EasyWeek"
+        : (person.origin_source === "unchecked" ? "без ответа EasyWeek на решающем этапе" : ""));
+  const facts = person.history_check;
+  const label = (facts && facts.reason === code && facts.reason_text) || compositionReasonLabel(code);
+  let body = "<div>" + escapeHtml(label) + " <code>" + escapeHtml(code) + "</code></div>";
+  if (where) {
+    body += "<div class=\"text-muted\">Установлено " + escapeHtml(where) + ".</div>";
+  }
+  return detailBlock("Причина", body);
+}
+
+function historyDetail(person) {
+  return originBlock(person) + localEvidenceBlock(person) + easyweekBlock(person) + unknownBlock(person);
+}
+
+function stateCell(person) {
+  if (person.state === "proven") {
+    return '<span class="text-success">Проверен</span>' + historyDetail(person);
+  }
+  const label = person.state === "unchecked" ? "Не проверен" : "Не прошёл проверку";
+  let detail = "";
+  if (!(person.reasons || []).length && person.state === "unchecked") {
     detail = "<div class=\"small text-muted\">Проверка остановилась раньше этой строки.</div>";
   }
-  return "<b>" + escapeHtml(label) + "</b>" + detail;
+  return "<b>" + escapeHtml(label) + "</b>" + detail + historyDetail(person);
 }
 
 /* Where the name came from, when it did not come from a proof. Shown so nobody
@@ -2232,7 +2352,37 @@ function compositionReasonLabel(code) {
   "voucher_production_database_unavailable": "База данных недоступна — состав не прочитан",
   "voucher_production_runtime_identity_unusable": "Настройки рассылки на сервере неполны",
   "voucher_production_recipient_not_excludable":
-    "Эту строку нельзя исключить: состав уже зафиксирован или preview недоступен для правки"
+    "Эту строку нельзя исключить: состав уже зафиксирован или preview недоступен для правки",
+  /* §47 item 5. Local findings, shown under their own heading: these are OUR
+     records, not EasyWeek's answer, and the two used to look alike on screen. */
+  "easyweek_campaign_future_booking_known_locally":
+    "В локальных записях есть будущая запись этого клиента",
+  "easyweek_campaign_durable_source_proof_unproven":
+    "Durable-доказательство строки не сходится с текущими локальными данными",
+  "easyweek_campaign_event_not_processed": "Исходное событие EasyWeek не обработано",
+  "easyweek_campaign_registry_unavailable": "Филиал отсутствует в серверном реестре",
+  /* The live vocabulary, so the ORIGINAL reason reads as a sentence too. */
+  "easyweek_campaign_completed_visits_not_one": "Завершённых визитов не ровно один",
+  "easyweek_campaign_source_visit_outside_period": "Исходный визит не входит в период кампании",
+  "easyweek_campaign_active_future_booking": "EasyWeek показывает активную будущую запись",
+  "easyweek_campaign_source_booking_state_mismatch":
+    "Исходное бронирование и запись в истории расходятся по времени или состоянию",
+  "easyweek_campaign_source_booking_owner_changed": "Бронирование принадлежит другому клиенту",
+  "easyweek_campaign_booking_uuid_mismatch": "Ответ относится к другому бронированию",
+  "customer_phone_unusable": "Номер телефона не подходит для поиска в EasyWeek",
+  "easyweek_campaign_source_booking_changed_during_check": "Исходное бронирование изменилось между двумя проверками",
+  "easyweek_campaign_candidate_identity_ambiguous": "Идентичность клиента не подтверждена",
+  "easyweek_campaign_candidate_identity_listing_incomplete":
+    "Поиск клиента в EasyWeek прочитан не полностью — личность не подтверждена",
+  "easyweek_campaign_candidate_contact_not_confirmed":
+    "Телефон строки не подтверждён карточкой EasyWeek",
+  "easyweek_campaign_source_customer_uuid_unproven": "Бронирование не называет клиента",
+  "easyweek_campaign_api_quota_exhausted": "Исчерпан лимит запросов к EasyWeek",
+  "easyweek_campaign_api_throttled": "EasyWeek просит подождать дольше, чем допускает проверка",
+  "easyweek_campaign_api_retryable_uncertainty": "Не удалось завершить чтение EasyWeek",
+  "easyweek_campaign_customer_history_unreadable": "Историю клиента не удалось прочитать",
+  "easyweek_campaign_history_pagination_incomplete": "История прочитана не полностью",
+  "easyweek_campaign_opted_out": "Клиент отказался от сообщений WhatsApp"
 };
   return labels[code] || reasonLabel(code);
 }
@@ -2819,7 +2969,7 @@ function applyStageAvailability(state) {
   const stop = document.getElementById("btn-stop");
   if (stop) stop.disabled = Boolean(state && state.stop_active);
 }
-"""
+""".replace("__HISTORY_CHECK_ABSENT_TEXT__", json.dumps(HISTORY_CHECK_ABSENT_TEXT))
 
 
 __all__ = ["CSRF_HEADER", "VOUCHER_CODE_PLACEHOLDER", "router"]

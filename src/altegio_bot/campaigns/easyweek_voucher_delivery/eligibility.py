@@ -27,13 +27,22 @@ reason codes, and a refusal means zero external calls.
 from __future__ import annotations
 
 import uuid as uuid_module
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from altegio_bot.campaigns.easyweek_eligibility import BookingReader, evaluate_recipient
+from altegio_bot.campaigns.easyweek_customer_history import (
+    BOOKING_UUID_MISMATCH,
+    FACT_SOURCE_EASYWEEK,
+    SOURCE_BOOKING_MALFORMED,
+    SOURCE_BOOKING_OWNER_CHANGED,
+    SOURCE_CUSTOMER_UUID_UNPROVEN,
+    ContactVerdict,
+    read_booking_binding,
+)
+from altegio_bot.campaigns.easyweek_eligibility import BookingReader, FutureBookingState, evaluate_recipient
 from altegio_bot.campaigns.easyweek_voucher_delivery.identity import (
     ACTIVE_FUTURE_BOOKING_PRESENT,
     CUSTOMER_HISTORY_INCOMPLETE,
@@ -54,6 +63,7 @@ from altegio_bot.campaigns.easyweek_voucher_delivery.ledger import (
     FIRST_VISIT_NOT_APPLICABLE,
     FIRST_VISIT_NOT_AVAILABLE,
 )
+from altegio_bot.easyweek_client import count_read_attempts
 from altegio_bot.easyweek_locations import configured_easyweek_locations
 from altegio_bot.easyweek_migration.customer_api import read_customer_card
 from altegio_bot.models.models import (
@@ -96,6 +106,49 @@ class RecipientProof:
     client_display_name: str | None = None
     # Per-check booleans, safe to print.
     checks: dict[str, bool] | None = None
+    # §47 item 3: the live history findings behind this verdict — the counters,
+    # the source visit's place in the period, the three-valued future-booking
+    # state and the moment of the read. PII-free, and deliberately NOT part of
+    # `as_safe_dict`: that dict is signed into the stage digest and has to hash
+    # identically when the same plan is rebuilt seconds later, which a read
+    # timestamp would make impossible. For the screen only.
+    history_facts: dict[str, Any] | None = None
+    # §47 review item 6. The reason as it was DECIDED, and the system that
+    # decided it. This phase translates every reason into its own vocabulary —
+    # twice, counting the production phase — so by the time a row reaches an
+    # operator the code in the runbook has been replaced by a local synonym and
+    # "our own records" has become indistinguishable from "EasyWeek says so".
+    # Carried, not re-derived: a screen cannot work this out from a translated
+    # code, and guessing it is how the two became one sentence.
+    origin_reason: str | None = None
+    origin_source: str | None = None
+
+    def with_additional_attempts(self, count: int) -> RecipientProof:
+        facts = self.history_facts
+        if facts is None or facts.get("requests_started") is None:
+            return self
+        return replace(self, history_facts={**facts, "requests_started": facts["requests_started"] + count})
+
+    def refuse_after_history(self, compatibility_reason: str, verdict: ContactVerdict) -> RecipientProof:
+        """Keep the earlier visit counts and attribute the refusal to the deciding read."""
+        facts = self.history_facts
+        if facts is not None:
+            facts = {
+                **facts,
+                "reason": verdict.reason,
+                "disposition": verdict.disposition.value,
+                "fact_source": verdict.fact_source,
+                "response_received": verdict.fact_source == FACT_SOURCE_EASYWEEK,
+                "http_status": verdict.http_status,
+            }
+        return replace(
+            self,
+            proven=False,
+            reasons=(compatibility_reason,),
+            history_facts=facts,
+            origin_reason=verdict.reason,
+            origin_source=verdict.fact_source,
+        )
 
     def as_safe_dict(self) -> dict[str, Any]:
         # Deliberately without ``proven_at``. This dict is signed into the stage
@@ -142,14 +195,7 @@ def _canonical(value: object) -> str | None:
 
 
 def _booking_customer_uuid(payload: object, *, expected_booking_uuid: uuid_module.UUID) -> str | None:
-    """The customer this booking names, or ``None``.
-
-    A minimal, strict projection on top of an already-proven booking: the body
-    must be the booking we asked for, and it must carry a canonical customer
-    uuid. The heavy proof — location, cancellation, service count, whole
-    history — has already happened in ``evaluate_recipient``; this only answers
-    *which customer the voucher belongs to*, and refuses to guess.
-    """
+    """Return the normalized owner UUID for the webhook identity lookup."""
     if not isinstance(payload, dict):
         return None
     inner = payload.get("data")
@@ -397,15 +443,29 @@ async def prove_recipient(
     checks["customer_identity_current"] = result.customer_identity_current
     checks["history_complete"] = result.history_complete
     checks["first_visit_current"] = result.first_visit_current
+    # Three values, not two. The boolean stays for the surfaces that read it, but
+    # it now means "proven absent" and nothing else; `future_booking` is what
+    # distinguishes that from a history nobody finished reading.
     checks["no_active_future_booking"] = result.no_active_future_booking
+    checks["future_booking"] = result.future_booking.value
     checks["live_guard_ready"] = result.live_guard_ready
+    history_facts = result.history_facts
+
+    if not result.local_eligible:
+        return RecipientProof(
+            False,
+            result.reasons,
+            recipient_basis=basis,
+            checks=checks,
+            history_facts=history_facts,
+            origin_reason=result.origin_reason,
+            origin_source=result.origin_source,
+        )
 
     reasons: list[str] = []
     if result.retryable_uncertainty:
         # Uncertainty is not permission to proceed and not proof of refusal.
         reasons.append(LIVE_GUARD_UNCERTAIN)
-    if not result.local_eligible:
-        reasons.append(RECIPIENT_IDENTITY_UNPROVEN)
     if not result.source_booking_current:
         reasons.append(SOURCE_BOOKING_NOT_CURRENT)
     if not result.customer_identity_current:
@@ -414,38 +474,64 @@ async def prove_recipient(
         reasons.append(CUSTOMER_HISTORY_INCOMPLETE)
     if not result.first_visit_current:
         reasons.append(FIRST_VISIT_NOT_CURRENT)
-    if not result.no_active_future_booking:
+    if result.future_booking is FutureBookingState.PRESENT:
+        # Claimed only when a complete history actually showed one. An unread or
+        # partially read history is already refused above — by
+        # `customer_history_incomplete` or `live_guard_uncertain` — and must not
+        # also be reported as a booking this customer never made.
         reasons.append(ACTIVE_FUTURE_BOOKING_PRESENT)
     if not result.live_guard_ready and not reasons:
         reasons.append(LIVE_GUARD_UNCERTAIN)
     if reasons:
-        return RecipientProof(False, tuple(dict.fromkeys(reasons)), recipient_basis=basis, checks=checks)
+        return RecipientProof(
+            False,
+            tuple(dict.fromkeys(reasons)),
+            recipient_basis=basis,
+            checks=checks,
+            history_facts=history_facts,
+            origin_reason=result.origin_reason,
+            origin_source=result.origin_source,
+        )
 
     # -- which EasyWeek customer the voucher belongs to ---------------------
     booking_uuid = recipient.source_booking_uuid
     assert booking_uuid is not None
-    try:
-        payload = await client_reader.get_booking(str(booking_uuid))
-    except Exception:  # noqa: BLE001 - a read failure is uncertainty, not a verdict
+    earlier = RecipientProof(False, (), recipient_basis=basis, checks=checks, history_facts=history_facts)
+    with count_read_attempts() as final_attempts:
+        try:
+            payload = await client_reader.get_booking(str(booking_uuid))
+        except Exception as exc:  # noqa: BLE001 - classify only typed failures
+            checks["customer_uuid_proven"] = False
+            return earlier.with_additional_attempts(final_attempts()).refuse_after_history(
+                LIVE_GUARD_UNCERTAIN, ContactVerdict.from_read_error(exc, stage="source")
+            )
+
+    proof = earlier.with_additional_attempts(final_attempts())
+    binding = read_booking_binding(payload)
+    if binding.booking_uuid != booking_uuid:
+        checks["source_booking_current"] = False
         checks["customer_uuid_proven"] = False
-        return RecipientProof(False, (LIVE_GUARD_UNCERTAIN,), recipient_basis=basis, checks=checks)
+        reason = SOURCE_BOOKING_MALFORMED if binding.booking_uuid is None else BOOKING_UUID_MISMATCH
+        return proof.refuse_after_history(SOURCE_BOOKING_NOT_CURRENT, ContactVerdict(reason))
+    customer_uuid = binding.customer_uuid
+    same_owner = customer_uuid is not None and customer_uuid == result.proven_customer_uuid
+    checks["customer_uuid_proven"] = same_owner
+    if not same_owner:
+        return proof.refuse_after_history(
+            CUSTOMER_IDENTITY_NOT_CURRENT,
+            ContactVerdict(SOURCE_CUSTOMER_UUID_UNPROVEN if customer_uuid is None else SOURCE_BOOKING_OWNER_CHANGED),
+        )
 
-    customer_uuid = _booking_customer_uuid(payload, expected_booking_uuid=booking_uuid)
-    checks["customer_uuid_proven"] = customer_uuid is not None
-    if customer_uuid is None:
-        return RecipientProof(False, (CUSTOMER_IDENTITY_NOT_CURRENT,), recipient_basis=basis, checks=checks)
-
-    return RecipientProof(
+    return replace(
+        proof,
         proven=True,
-        reasons=(),
         recipient_basis=VOUCHER_DELIVERY_BASIS_EARNED,
         proven_at=now,
-        easyweek_customer_uuid=customer_uuid,
+        easyweek_customer_uuid=str(customer_uuid),
         source_booking_uuid=str(booking_uuid),
         company_id=recipient.company_id,
         destination_phone=destination,
         client_display_name=(client.display_name or recipient.display_name or "").strip() or None,
-        checks=checks,
     )
 
 

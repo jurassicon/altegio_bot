@@ -290,49 +290,52 @@ async def test_ops_new_clients_page_default_period_is_last_month(
 
 
 @pytest.mark.asyncio
-async def test_ops_new_clients_page_shows_company_names(http_client: AsyncClient) -> None:
-    """На странице отображаются human-readable названия компаний."""
-    response = await http_client.get("/ops/campaigns/new-clients")
-    assert response.status_code == 200
-    assert "Karlsruhe" in response.text
-    assert "Rastatt" in response.text
+async def test_ops_new_clients_page_offers_only_easyweek_branches(http_client: AsyncClient) -> None:
+    """§47.2: the branch list is EasyWeek's server-side registry and nothing else.
 
-
-@pytest.mark.asyncio
-async def test_ops_new_clients_page_shows_template_block(http_client: AsyncClient) -> None:
-    """На странице есть read-only блок с информацией о Meta-шаблоне."""
-    response = await http_client.get("/ops/campaigns/new-clients")
-    assert response.status_code == 200
-    assert "kitilash_ka_newsletter_new_clients_monthly_v1" in response.text
-    assert "newsletter_new_clients_monthly" in response.text
-    # Язык шаблона
-    assert "de" in response.text
-    # Блок помечен как только для просмотра
-    assert "только для просмотра" in response.text
-
-
-@pytest.mark.asyncio
-async def test_ops_new_clients_page_has_company_template_mapping(http_client: AsyncClient) -> None:
-    """JS-маппинг COMPANY_TEMPLATES содержит template_name для каждой компании."""
-    import json
-    import re
-
+    The Altegio cabinet select is gone, so the human-readable Altegio branch
+    names are gone with it. What the page offers is the configured EasyWeek
+    registry, and when none is configured it says so instead of falling back.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
     text = response.text
-    # Маппинг присутствует в JS
-    assert "COMPANY_TEMPLATES" in text
-    # Извлекаем JSON из строки "const COMPANY_TEMPLATES = {...};"
-    m = re.search(r"const COMPANY_TEMPLATES = (\{.*?\});", text)
-    assert m is not None, "COMPANY_TEMPLATES JSON не найден в тексте страницы"
-    mapping = json.loads(m.group(1))
-    # Оба company_id обязаны быть ключами маппинга с непустым template_name
-    assert "758285" in mapping, "Karlsruhe (758285) отсутствует в COMPANY_TEMPLATES"
-    assert "1271200" in mapping, "Rastatt (1271200) отсутствует в COMPANY_TEMPLATES"
-    assert mapping["758285"], "template_name для Karlsruhe пустой"
-    assert mapping["1271200"], "template_name для Rastatt пустой"
-    # loadTemplateText принимает companyId из select
-    assert "loadTemplateText(companySelect.value)" in text
+    assert '<select id="f-ew-company"' in text
+    assert 'id="f-company"' not in text
+    assert "Список филиалов задан на сервере" in text or "registry не настроен" in text
+
+
+@pytest.mark.asyncio
+async def test_ops_new_clients_page_shows_the_easyweek_template_block(http_client: AsyncClient) -> None:
+    """The read-only template block is EasyWeek's, proven per branch.
+
+    The Altegio Meta template block is gone: it described a mailing this form no
+    longer creates. What is left names the EasyWeek contract and asks the server
+    whether THIS branch has a proven template row.
+    """
+    response = await http_client.get("/ops/campaigns/new-clients")
+    assert response.status_code == 200
+    text = response.text
+    assert "Шаблон EasyWeek" in text
+    assert "new_client_voucher_10eur_v2" in text
+    assert "только для просмотра" in text
+    assert "easyweek-template-status" in text
+    assert "kitilash_ka_newsletter_new_clients_monthly_v1" not in text
+
+
+@pytest.mark.asyncio
+async def test_ops_new_clients_page_ships_no_altegio_template_mapping(http_client: AsyncClient) -> None:
+    """The Altegio company-to-template maps are not embedded any more.
+
+    They existed to fill the Altegio template and follow-up blocks. Both blocks
+    are gone, and the maps themselves still exist where they belong — in the
+    planner and the workers — rather than in this page's script.
+    """
+    response = await http_client.get("/ops/campaigns/new-clients")
+    assert response.status_code == 200
+    text = response.text
+    assert "COMPANY_TEMPLATES" not in text
+    assert "COMPANY_FOLLOWUP_TEMPLATES" not in text
 
 
 @pytest.mark.asyncio
@@ -345,23 +348,32 @@ async def test_ops_new_clients_page_has_preview_button(http_client: AsyncClient)
 
 
 @pytest.mark.asyncio
-async def test_ops_new_clients_page_has_run_button(http_client: AsyncClient) -> None:
-    """На странице есть кнопка Run Campaign (изначально disabled)."""
+async def test_ops_new_clients_page_has_no_run_button(http_client: AsyncClient) -> None:
+    """§47.2: this screen creates previews. It does not start a mailing.
+
+    EasyWeek sending lives in «Ваучеры» behind its own confirmations, and the
+    Altegio send-real button is gone with the Altegio form. There is no disabled
+    button to re-enable and no click path to the run endpoint.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
-    assert "Run Campaign" in response.text
-    assert "btn-run" in response.text
-    # Кнопка disabled до preview
-    assert "disabled" in response.text
+    text = response.text
+    assert "Run Campaign" not in text
+    assert "btn-run" not in text
+    assert "runCampaign" not in text
+    assert "/new-clients/run" not in text
+    assert "Create Preview" in text
 
 
 @pytest.mark.asyncio
 async def test_ops_campaigns_list_has_new_clients_button(http_client: AsyncClient) -> None:
-    """Список кампаний содержит кнопку перехода к запуску кампании новых клиентов."""
+    """The list still links to the new-mailing form, now named for its provider."""
     response = await http_client.get("/ops/campaigns")
     assert response.status_code == 200
-    assert "New Clients Campaign" in response.text
     assert "/ops/campaigns/new-clients" in response.text
+    assert "Новая рассылка (EasyWeek)" in response.text
+    # And the list itself no longer offers to start a mailing from a preview.
+    assert "runFromPreview" not in response.text
 
 
 @pytest.mark.asyncio
@@ -375,24 +387,37 @@ async def test_ops_new_clients_page_has_recipients_section(http_client: AsyncCli
 
 
 @pytest.mark.asyncio
-async def test_ops_new_clients_page_has_progress_section(http_client: AsyncClient) -> None:
-    """На странице есть секция прогресса (скрытая до запуска)."""
+async def test_ops_new_clients_page_has_no_progress_section(http_client: AsyncClient) -> None:
+    """Nothing is sent from here, so there is no send to show progress for.
+
+    The progress panel and its poller belonged to the Altegio send-real run this
+    form no longer starts. Run progress is still on the run's own detail page,
+    where the run is.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
-    assert "progress-section" in response.text
-    assert "progress-bar" in response.text
-    assert "pollProgress" in response.text
+    text = response.text
+    assert "progress-section" not in text
+    assert "pollProgress" not in text
+    assert "startProgressPolling" not in text
 
 
 @pytest.mark.asyncio
-async def test_ops_new_clients_run_uses_source_preview_run_id(
+async def test_ops_new_clients_page_never_builds_a_send_real_request(
     http_client: AsyncClient,
 ) -> None:
-    """JavaScript-код содержит передачу source_preview_run_id в payload."""
+    """``source_preview_run_id`` is a send-real field, and this page sends none.
+
+    The field is what tied a run to the snapshot it was built from. The run
+    endpoint and its contract are untouched for the consumers that have one;
+    this page simply has no path to it.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
-    assert "source_preview_run_id" in response.text
-    assert "previewRunId" in response.text
+    text = response.text
+    assert "source_preview_run_id" not in text
+    # The preview it is showing is still tracked, by id, for reading its rows.
+    assert "previewRunId" in text
 
 
 # ---------------------------------------------------------------------------
@@ -446,29 +471,39 @@ async def test_card_types_endpoint_requires_location_id(
 
 
 @pytest.mark.asyncio
-async def test_ops_new_clients_page_has_followup_fields(http_client: AsyncClient) -> None:
-    """На странице есть follow-up поля: checkbox, delay, policy, template."""
+async def test_ops_new_clients_page_has_no_followup_fields(http_client: AsyncClient) -> None:
+    """Follow-up is a separate §46 decision with its own screen and its own fences.
+
+    These four controls configured the Altegio follow-up on the run this form no
+    longer creates. The EasyWeek follow-up is not opened or changed by removing
+    them — it is simply not configured from here.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
     text = response.text
-    assert "f-followup-enabled" in text
-    assert "f-followup-delay" in text
-    assert "f-followup-policy" in text
-    assert "f-followup-template" in text
-    # Follow-up включён checkbox
-    assert "Follow-up включён" in text
+    for marker in ("f-followup-enabled", "f-followup-delay", "f-followup-policy", "f-followup-template"):
+        assert marker not in text, marker
+    assert "Follow-up включён" not in text
 
 
 @pytest.mark.asyncio
-async def test_ops_new_clients_buildpayload_contains_followup(http_client: AsyncClient) -> None:
-    """buildPayload() в JS содержит followup_enabled, followup_delay_days, followup_policy, followup_template_name."""
+async def test_ops_new_clients_buildpayload_states_easyweek_and_no_followup(
+    http_client: AsyncClient,
+) -> None:
+    """The request this page builds, read off the shipped script.
+
+    ``provider`` is stated rather than read from a control, and the only
+    follow-up field left is the explicit ``false`` the API contract still takes.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
     text = response.text
-    assert "followup_enabled" in text
-    assert "followup_delay_days" in text
-    assert "followup_policy" in text
-    assert "followup_template_name" in text
+    assert 'provider: "easyweek"' in text
+    assert "followup_enabled: false" in text
+    assert "followup_delay_days" not in text
+    assert "followup_policy" not in text
+    assert "followup_template_name" not in text
+    assert "card_type_id: null" in text
 
 
 # ---------------------------------------------------------------------------
@@ -477,19 +512,22 @@ async def test_ops_new_clients_buildpayload_contains_followup(http_client: Async
 
 
 @pytest.mark.asyncio
-async def test_ops_new_clients_page_has_company_select(http_client: AsyncClient) -> None:
-    """Один dropdown id="f-company" выбирает филиал (company_id = location_id)."""
+async def test_ops_new_clients_page_has_one_branch_select(http_client: AsyncClient) -> None:
+    """One dropdown, and it is the EasyWeek branch. §47.2: the operator picks that.
+
+    No provider select, no Altegio cabinet, no numeric location field — EasyWeek
+    resolves the branch from ``company_id`` through its own registry and the
+    location UUID never crosses the wire.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
     text = response.text
-    # Единый select для кабинета/филиала
-    assert 'id="f-company"' in text
-    assert "form-select" in text.split('id="f-company"')[1][:200]
-    # Отдельного f-location быть не должно
+    assert 'id="f-ew-company"' in text
+    assert "form-select" in text.split('id="f-ew-company"')[1][:200]
+    assert 'id="f-company"' not in text
     assert 'id="f-location"' not in text
-    # Опции содержат человекочитаемые названия филиалов
-    assert "Karlsruhe" in text
-    assert "Rastatt" in text
+    assert 'id="f-provider"' not in text
+    assert "location_id: null" in text
 
 
 # ---------------------------------------------------------------------------
@@ -498,17 +536,19 @@ async def test_ops_new_clients_page_has_company_select(http_client: AsyncClient)
 
 
 @pytest.mark.asyncio
-async def test_ops_new_clients_page_has_template_text_block(http_client: AsyncClient) -> None:
-    """На странице есть блок для загрузки реального текста шаблона из БД."""
+async def test_ops_new_clients_page_loads_no_altegio_template_text(http_client: AsyncClient) -> None:
+    """The Altegio template-text read is gone, control and request together.
+
+    §47.2 is explicit that hiding a control is not enough while its request
+    still fires on load. The ``/template-text`` endpoint itself is untouched for
+    the consumers that use it.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
     text = response.text
-    assert "template-text-block" in text
-    assert "loadTemplateText" in text
-    # id для динамического обновления имени шаблона
-    assert "template-name-display" in text
-    # Должен быть fallback alert текст в JS
-    assert "Не удалось загрузить текст шаблона из Meta" in text
+    assert "template-text-block" not in text
+    assert "loadTemplateText" not in text
+    assert "/new-clients/template-text" not in text
 
 
 @pytest.mark.asyncio
@@ -676,20 +716,22 @@ async def test_template_text_no_substring_ambiguity(
 async def test_ops_new_clients_page_has_excluded_breakdown_section(
     http_client: AsyncClient,
 ) -> None:
-    """На странице есть секция excluded breakdown после preview."""
+    """The breakdown is the run's own reasons, not a fixed Altegio list.
+
+    EasyWeek's reason vocabulary is its own and grows — §47.1 alone adds several
+    — so the page prints what the run reported, including codes it has never
+    heard of. The hard-coded Altegio list would have shown a column of zeros
+    against reasons that do not exist here and hidden the ones that do.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
     text = response.text
     assert "excluded-breakdown" in text
-    # JS содержит рендеринг excluded reasons
-    assert "opted_out" in text
-    assert "no_phone" in text
-    assert "invalid_phone" in text
-    assert "no_whatsapp" in text
-    assert "multiple_records_in_period" in text
-    assert "no_confirmed_record_in_period" in text
-    assert "has_records_before_period" in text
     assert "Причины исключения" in text
+    assert "by_reason" in text
+    # The §47.1 totals are shown beside them, with "not checked" kept apart.
+    assert "history_verified_first_visit" in text
+    assert "history_unverified_candidates" in text
 
 
 # ---------------------------------------------------------------------------
@@ -1378,138 +1420,59 @@ async def test_send_real_without_preview_shows_no_empty_preview_block(
 
 
 @pytest.mark.asyncio
-async def test_campaign_new_page_has_auto_card_type_loader(http_client: AsyncClient) -> None:
-    """Страница загружает типы карт автоматически — без кнопки Загрузить."""
+async def test_campaign_new_page_loads_no_card_types(http_client: AsyncClient) -> None:
+    """Loyalty cards are an Altegio concept and EasyWeek has none.
+
+    The select, its loader and its three status sentences are gone, and so is
+    the ``/card-types`` read they fired on load and on every branch change. The
+    endpoint still exists for its other consumers.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
     text = response.text
-
-    # Функция loadCardTypes присутствует в JS
-    assert "loadCardTypes" in text
-
-    # Автовызов на инициализации страницы
-    assert "loadCardTypes()" in text
-
-    # Автовызов при смене филиала
-    company_change_block = text[text.find("companySelect.addEventListener") :][:1200]
-    assert "loadCardTypes()" in company_change_block
-
-    # Кнопки «Загрузить» (btn-load-cards) нет ни в HTML, ни в JS
-    assert "btn-load-cards" not in text
-    assert "🔄 Загрузить" not in text
-
-    # Select присутствует
-    assert 'id="f-card-type"' in text
-
-    # Русские тексты загрузки присутствуют в JS
-    assert "Загрузка типов карт" in text
-    assert "Нет доступных типов карт" in text
-    assert "Не удалось загрузить типы карт" in text
+    assert 'id="f-card-type"' not in text
+    assert "loadCardTypes" not in text
+    assert "/new-clients/card-types" not in text
+    assert "Загрузка типов карт" not in text
 
 
 @pytest.mark.asyncio
-async def test_campaign_new_page_has_outstanding_cards_status_container(
+async def test_campaign_new_page_has_no_outstanding_cards_panel(
     http_client: AsyncClient,
 ) -> None:
-    """Страница содержит контейнер статуса удаления карт и корректный JS для bulk-delete."""
+    """The previous-period loyalty-card cleanup panel is gone from this form.
+
+    §47.2 deactivates Altegio card management here. The panel deleted real
+    loyalty cards from a screen whose only remaining job is building an EasyWeek
+    preview, and its load-time read of ``/outstanding-cards`` was one of the
+    background Altegio requests this revision removes. The endpoints and the
+    cleanup behaviour itself are untouched.
+    """
     response = await http_client.get("/ops/campaigns/new-clients")
     assert response.status_code == 200
     text = response.text
-
-    # outstanding-delete-result стоит ДО outstanding-cards-section
-    idx_result = text.find('id="outstanding-delete-result"')
-    idx_section = text.find('id="outstanding-cards-section"')
-    assert idx_result != -1, "outstanding-delete-result не найден в HTML"
-    assert idx_section != -1, "outstanding-cards-section не найден в HTML"
-    assert idx_result < idx_section, "outstanding-delete-result должен быть расположен перед outstanding-cards-section"
-
-    # Кнопка удаления выбранных карт
-    assert "btn-delete-outstanding" in text
-    assert "deleteOutstandingCards" in text
-
-    # JS содержит обработку полей ответа bulk-delete
-    assert "deleted_count" in text
-    assert "failed_count" in text
-    assert "skipped_count" in text
-
-    # Используется f.card_id (с fallback на f.loyalty_card_id)
-    assert "f.card_id" in text
-
-    # Экранирование detail и exception
-    # A fixed-length window, widened because the function grew a provider guard
-    # in §37.1. Every assertion below is unchanged — only the slice that has to
-    # contain them.
-    delete_fn = text[text.find("async function deleteOutstandingCards") :][:4800]
-    assert "escHtml(String(detail))" in delete_fn
-    assert "escHtml(String(e))" in delete_fn
-
-    # Кнопка гарантированно сбрасывается через finally (P1)
-    assert "finally" in delete_fn
-    assert "btn.disabled = false" in delete_fn
-
-    # После успешного удаления loadOutstandingCards возвращает статус (P2)
-    assert "reloadResult" in delete_fn
-    assert "reloadResult.state" in delete_fn
-    assert '"empty"' in delete_fn
-    assert "reloadResult.ok" in delete_fn
-
-    # При ошибке reload alertMsg (с failDetails) сохраняется — не заменяется статичным текстом
-    assert "alertMsg + reloadWarning" in delete_fn
-
-    # Сообщение при ошибке перезагрузки списка
-    assert "Карты удалены, но список не удалось обновить" in text
-
-    # После успешного удаления перезагружаются outstanding cards
-    assert "loadOutstandingCards" in delete_fn
-
-    # Русские UX-тексты для bulk-delete
-    assert "Удаляем выбранные карты" in text
-    assert "Удалено:" in text
-    assert "Выберите хотя бы одну карту для удаления" in text
-    assert "Не удалось удалить карты" in text
-    assert "Нет карт для удаления" in text
+    assert 'id="outstanding-cards-section"' not in text
+    assert 'id="outstanding-delete-result"' not in text
+    assert "btn-delete-outstanding" not in text
+    assert "deleteOutstandingCards" not in text
+    assert "/outstanding-cards" not in text
+    assert "/bulk-delete-cards" not in text
 
 
 @pytest.mark.asyncio
-async def test_campaign_new_page_preserves_failed_card_details_on_reload_warning(
+async def test_the_loyalty_card_cleanup_endpoints_still_answer(
     http_client: AsyncClient,
 ) -> None:
-    """JS не теряет детали failed-карт при ошибке reload списка."""
-    response = await http_client.get("/ops/campaigns/new-clients")
-    assert response.status_code == 200
-    text = response.text
+    """Removing the panel removed no behaviour: both endpoints still exist.
 
-    delete_fn = text[text.find("async function deleteOutstandingCards") :][:4800]
-
-    # failDetails строится из card_id / recipient_id / error
-    assert "card_id=" in delete_fn
-    assert "recipient=" in delete_fn
-    assert "alertMsg +=" in delete_fn
-
-    # При !reloadResult.ok алерт строится как alertMsg + reloadWarning (не только статичный текст)
-    assert "alertMsg + reloadWarning" in delete_fn
-
-    # В catch при deleteSucceeded тоже используется alertMsg
-    assert "(alertMsg || " in delete_fn
-
-
-@pytest.mark.asyncio
-async def test_campaign_new_page_clears_outstanding_delete_result_on_company_change(
-    http_client: AsyncClient,
-) -> None:
-    """При смене филиала JS очищает старый результат удаления карт (P3)."""
-    response = await http_client.get("/ops/campaigns/new-clients")
-    assert response.status_code == 200
-    text = response.text
-
-    # Обработчик change компании снимает панель целиком — через единственную
-    # функцию, которая этим владеет, и она очищает прошлый результат удаления.
-    change_block = text[text.find("companySelect.addEventListener") :][:800]
-    assert "resetOutstandingPanel();" in change_block
-
-    reset_block = text[text.find("function resetOutstandingPanel()") :][:900]
-    assert "outstanding-delete-result" in reset_block
-    assert "innerHTML" in reset_block
+    The UI for the cleanup left this form; the API other consumers call did not.
+    """
+    listed = await http_client.get(
+        "/ops/campaigns/outstanding-cards",
+        params={"campaign_code": "new_clients_monthly", "company_id": 758285, "provider": "altegio"},
+    )
+    assert listed.status_code == 200
+    assert "cards" in listed.json()
 
 
 # ---------------------------------------------------------------------------
@@ -2258,19 +2221,6 @@ async def test_candidate_guard_preview_error_not_eligible(
         b = await session.get(CampaignRecipient, boom_id)
     assert g.followup_status is None
     assert b.followup_status is None
-
-
-@pytest.mark.asyncio
-async def test_ops_new_clients_page_followup_static_body_label(http_client: AsyncClient) -> None:
-    """Follow-up шаблон имеет статическое тело — UI должен показывать лейбл вместо переменных."""
-    response = await http_client.get("/ops/campaigns/new-clients")
-    assert response.status_code == 200
-    text = response.text
-    # The follow-up block is rendered
-    assert "newsletter_new_clients_followup" in text
-    # The static-body fallback label is present (rendered because _NC_FOLLOWUP_PARAMS is empty)
-    assert "статическое тело" in text
-    assert "переменных нет" in text
 
 
 @pytest.mark.asyncio

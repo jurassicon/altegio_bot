@@ -22,8 +22,10 @@ from altegio_bot.campaigns.easyweek_voucher_delivery import runner as runner_mod
 from altegio_bot.campaigns.easyweek_voucher_delivery.identity import (
     ACTIVE_FUTURE_BOOKING_PRESENT,
     CANARY_DISABLED,
+    CUSTOMER_HISTORY_INCOMPLETE,
     DELIVERY_ALREADY_ATTEMPTED,
     DELIVERY_OUTCOME_UNKNOWN,
+    FIRST_VISIT_NOT_CURRENT,
     HMAC_KEY_MISSING,
     MANUAL_CLEANUP_REQUIRED,
     MUTATION_UNKNOWN,
@@ -327,6 +329,59 @@ async def test_an_active_future_booking_blocks_the_gift(session_maker, enabled) 
 
     assert plan.ready is False
     assert ACTIVE_FUTURE_BOOKING_PRESENT in plan.reasons
+
+
+@pytest.mark.asyncio
+async def test_two_completed_visits_do_not_invent_a_future_booking(session_maker, enabled) -> None:
+    """§47 FIX 2: the refusal says what is true and nothing more.
+
+    The customer has come back — two completed, non-cancelled visits — and has
+    nothing booked ahead. Before the fix the history proof returned at the
+    visit-count rule with ``no_active_future_booking`` still on its default
+    ``False``, and this path turned that default into
+    ``active_future_booking_present``: a reason nobody had evidence for, which
+    sent an operator looking for a booking that did not exist.
+
+    The pair that makes this meaningful is
+    :func:`test_an_active_future_booking_blocks_the_gift` above: when there IS
+    one, the reason is still claimed.
+    """
+    request, reader = await _ready(session_maker)
+    returned = booking_payload(uuid="33333333-3333-4333-8444-555555555555")
+    returned["start_time"] = "2026-10-20T10:00:00+00:00"
+    reader.pages = {1: history_page([booking_payload(), returned])}
+
+    plan, proof, _ = await _plan(session_maker, request, reader, STAGE_CREATE)
+
+    assert plan.ready is False
+    assert FIRST_VISIT_NOT_CURRENT in plan.reasons
+    assert ACTIVE_FUTURE_BOOKING_PRESENT not in plan.reasons
+    # Positively absent, not merely unclaimed: a complete history was read.
+    assert proof.checks["future_booking"] == "absent"
+    assert proof.checks["no_active_future_booking"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_history_claims_neither_presence_nor_absence(session_maker, enabled) -> None:
+    """A "not checked" history is its own answer, and it is not "there is a booking".
+
+    The envelope declares more rows than it carries, so the set is unusable. The
+    refusal is about the history being incomplete; nothing is said about future
+    bookings, and nothing is said about the number of visits.
+    """
+    request, reader = await _ready(session_maker)
+    page = history_page([booking_payload()])
+    page["meta"]["total"] = 4
+    page["meta"]["last_page"] = 1
+    reader.pages = {1: page}
+
+    plan, proof, _ = await _plan(session_maker, request, reader, STAGE_CREATE)
+
+    assert plan.ready is False
+    assert CUSTOMER_HISTORY_INCOMPLETE in plan.reasons
+    assert ACTIVE_FUTURE_BOOKING_PRESENT not in plan.reasons
+    assert proof.checks["future_booking"] == "unchecked"
+    assert proof.checks["no_active_future_booking"] is False
 
 
 @pytest.mark.asyncio

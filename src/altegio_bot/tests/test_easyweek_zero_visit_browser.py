@@ -624,8 +624,15 @@ async def test_a_card_for_another_customer_reads_as_an_identity_conflict(
     assert_no_page_errors(page)
 
 
+@pytest.mark.parametrize(
+    "card_fields",
+    [
+        pytest.param({"phone": "+4915100055555"}, id="changed"),
+        pytest.param({"phone": None, "data": {"custom_field": "example"}}, id="cleared-with-metadata"),
+    ],
+)
 async def test_a_number_that_changed_under_the_proof_reads_as_its_own_reason(
-    page, session_maker, monkeypatch: pytest.MonkeyPatch
+    page, session_maker, monkeypatch: pytest.MonkeyPatch, card_fields
 ) -> None:
     """Round 5, item 2: the sentence an operator reads for a stale contact.
 
@@ -635,7 +642,6 @@ async def test_a_number_that_changed_under_the_proof_reads_as_its_own_reason(
     in the text.
     """
     run_id, recipient_id, person = await _preview_without_stored_uuid(session_maker, monkeypatch)
-    moved = "+4915100055555"
     _install(
         monkeypatch,
         BrowserDirectory(
@@ -643,18 +649,31 @@ async def test_a_number_that_changed_under_the_proof_reads_as_its_own_reason(
             rows=[_history_row(booking_uuid=person.booking_uuid)],
             cards_in_sequence=[
                 {"uuid": str(CUSTOMER_UUID), "phone": person.phone, "first_name": "Synthetic"},
-                {"uuid": str(CUSTOMER_UUID), "phone": moved, "first_name": "Synthetic"},
+                {"uuid": str(CUSTOMER_UUID), "first_name": "Synthetic", **card_fields},
             ],
         ),
     )
 
-    text = await _press_check(page, run_id=run_id, recipient_id=recipient_id)
+    async with page.expect_response("**/api/recipients/zero-visit-history") as pending:
+        text = await _press_check(page, run_id=run_id, recipient_id=recipient_id)
+    response = await pending.value
+    assert response.status == 409
+    report = await response.json()
+    assert report["reason"] == "zero_visit_check_contact_proof_stale"
+    assert report["detail_reason"] == "zero_visit_lookup_card_contact_changed"
+    assert report["completed_visit_count"] is None
+    assert report["active_future_booking"] is None
+    assert report["pages_read"] == 0
+    assert report["recipient_changed"] is False
+    async with session_maker() as session:
+        row = await session.get(CampaignRecipient, recipient_id)
+        assert row.status == "skipped" and row.excluded_reason == ZERO_VISITS_REPORTED
 
     assert "контакт клиента в EasyWeek изменился" in text
     assert "больше не доказывает личность" in text
     assert "Можно повторить проверку позже." not in text
     assert "визитов по истории API" not in text
     assert "Эта проверка ничего не изменила." in text
-    for secret in (person.phone, moved, str(CUSTOMER_UUID)):
+    for secret in (person.phone, "+4915100055555", str(CUSTOMER_UUID)):
         assert secret not in text
     assert_no_page_errors(page)

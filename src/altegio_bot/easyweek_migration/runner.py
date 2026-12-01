@@ -34,7 +34,7 @@ from typing import Any, Final
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from altegio_bot.easyweek_client import EasyWeekError, EasyWeekNotFoundError
+from altegio_bot.easyweek_client import EasyWeekError, EasyWeekNotFoundError, EasyWeekThrottledError
 from altegio_bot.easyweek_migration import baseline_store
 from altegio_bot.easyweek_migration import ledger as ledger_module
 from altegio_bot.easyweek_migration.altegio_source import build_window, fetch_company_records
@@ -309,6 +309,13 @@ class RunInputs:
 CUSTOMER_UNADDRESSABLE: Final = "customer_transport_fields_missing"
 # A booking was created and could not be proven. The run stops there.
 APPLY_HALTED_UNPROVEN: Final = "run halted: a created booking could not be proven; no further bookings were created"
+# EasyWeek asked for a wait longer than the write client will honour. A stable
+# code rather than the transport's own text, because the report and the runbook
+# speak in codes and an operator needs to recognise this one on sight.
+APPLY_RATE_LIMITED: Final = "easyweek_rate_limited"
+APPLY_HALTED_RATE_LIMITED: Final = (
+    "run halted: EasyWeek is rate-limiting this key; the remaining positions were not attempted"
+)
 
 
 class ServiceEvidence:
@@ -925,6 +932,13 @@ async def run_apply(
             report.errors.append("run halted after an uncertain mutation; run reconcile before applying again")
             break
         report.service_evidence = evidence.as_safe_dict()
+        if reason == APPLY_RATE_LIMITED:
+            # Stop before the next position's POST. The first row keeps its
+            # durable refusal and its reason; every row after it stays
+            # unattempted, which is what "not attempted" has to mean for an
+            # operator deciding whether to run again.
+            report.errors.append(APPLY_HALTED_RATE_LIMITED)
+            break
         if outcome == CREATED and reason is not None:
             # The POST landed and the proof did not. The booking exists, its UUID
             # and the failing reason are recorded, and nothing else is created:
@@ -1294,6 +1308,7 @@ async def _apply_one(
             )
         return UNCERTAIN, _safe_error_code(exc)
     except EasyWeekError as exc:
+        reason = APPLY_RATE_LIMITED if isinstance(exc, EasyWeekThrottledError) else _safe_error_code(exc)
         async with session_maker() as session:
             async with session.begin():
                 await ledger_module.record_failed(
@@ -1301,7 +1316,7 @@ async def _apply_one(
                     run_id=inputs.run_id,
                     source_company_id=company_id,
                     source_record_id=record_id,
-                    reason_code=_safe_error_code(exc),
+                    reason_code=reason,
                 )
         if binding_for_proof is not None:
             await _store_canary_proof(
@@ -1314,7 +1329,7 @@ async def _apply_one(
                 target_snapshot=None,
                 failure_reason=CANARY_POST_FAILED,
             )
-        return FAILED, _safe_error_code(exc)
+        return FAILED, reason
 
     wanted = expected_target_for(decision, booking_uuid=created.booking_uuid, marker=marker, expectation=expectation)
 

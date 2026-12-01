@@ -53,6 +53,10 @@ from typing import Any, Final
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from altegio_bot.campaigns.easyweek_campaign_period import (
+    campaign_period_label_from_iso,
+    canonical_campaign_period,
+)
 from altegio_bot.campaigns.easyweek_voucher_batch.identity import (
     BATCH_SCHEMA_VERSION,
     BATCH_SCOPE,
@@ -312,9 +316,10 @@ class BatchSnapshot:
     @property
     def period_label(self) -> str | None:
         """``2026-08-01..2026-08-31``, or ``None`` before the freeze."""
-        if not self.campaign_period_start or not self.campaign_period_end:
-            return None
-        return f"{self.campaign_period_start[:10]}..{self.campaign_period_end[:10]}"
+        # The branch-calendar days, not the first ten characters of each stored
+        # instant: a correctly bounded Karlsruhe October starts at 22:00 on 30
+        # September, and slicing its text showed the month a day early.
+        return campaign_period_label_from_iso(self.campaign_period_start, self.campaign_period_end)
 
     def item(self, slot: int) -> ItemSnapshot | None:
         for entry in self.items:
@@ -681,6 +686,9 @@ async def freeze_batch(
             session.add(header)
             await session.flush()
 
+            entitlement_start, entitlement_end = canonical_campaign_period(
+                identity.campaign_period_start, identity.campaign_period_end
+            )
             for entry in identity.items:
                 session.add(
                     EasyWeekVoucherSnapshotBatchItem(
@@ -694,8 +702,11 @@ async def freeze_batch(
                         campaign_run_id=identity.campaign_run_id,
                         campaign_recipient_id=entry.campaign_recipient_id,
                         easyweek_customer_uuid=uuid_module.UUID(entry.easyweek_customer_uuid),
-                        campaign_period_start=identity.campaign_period_start,
-                        campaign_period_end=identity.campaign_period_end,
+                        # The entitlement identity of the campaign month rather
+                        # than the interval, for the table-wide unique key. See
+                        # `canonical_campaign_period`.
+                        campaign_period_start=entitlement_start,
+                        campaign_period_end=entitlement_end,
                         voucher_value_minor=UNIT_PRICE_MINOR,
                         voucher_quantity=1,
                         reconciliation_marker=entry.reconciliation_marker,

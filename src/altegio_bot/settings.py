@@ -109,6 +109,16 @@ class Settings(BaseSettings):
     # Local timezone for display (IANA name)
     ops_local_tz: str = "Europe/Berlin"
 
+    # The calendar an EasyWeek branch's own day is measured in (IANA name).
+    #
+    # Deliberately NOT `ops_local_tz`, which says which zone the Ops screens
+    # PRINT times in and may be set to the operator's own. A campaign month is a
+    # property of the salon: October begins when October begins at the branch,
+    # and §47 decides which visits fall in the wave by that. Every branch in the
+    # EasyWeek registry is a German salon, so one value covers them all; a
+    # deployment that adds a branch elsewhere sets this.
+    easyweek_branch_tz: str = "Europe/Berlin"
+
     # Temporary auto-suppression for wa error code 131026
     # (undeliverable recipient / WA unreachable).
     # After `threshold` failures within `window_days`, automated sends to

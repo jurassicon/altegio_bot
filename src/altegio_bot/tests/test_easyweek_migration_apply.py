@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 import httpx
 import pytest
@@ -645,6 +647,32 @@ async def test_bulk_proceeds_after_a_correct_canary(session_local, source):
             session_local, make_inputs(MODE_APPLY, verified_dry_run_id=plan.plan_digest), write_client=client
         )
     assert report.as_safe_dict()["totals"]["created"] == 2
+
+
+@pytest.mark.parametrize("header_form", ["seconds", "http-date"])
+async def test_long_rate_limit_halts_bulk_before_the_next_ready_row(session_local, source, monkeypatch, header_form):
+    transport = RecordingTransport()
+    await license_bulk(session_local, transport)
+    transport.requests.clear()
+    until = datetime.now(timezone.utc) + timedelta(days=1)
+    header = "86400" if header_form == "seconds" else format_datetime(until, usegmt=True)
+    monkeypatch.setattr(transport, "_create", lambda request: httpx.Response(429, headers={"Retry-After": header}))
+    plan = await run_dry_run(session_local)
+    assert plan.as_safe_dict()["totals"]["ready"] == 2
+
+    async with make_write_client(transport) as client:
+        report = await run_apply(
+            session_local, make_inputs(MODE_APPLY, verified_dry_run_id=plan.plan_digest), write_client=client
+        )
+
+    assert transport.mutations == report.mutations_attempted == 1
+    assert report.errors == [runner_module.APPLY_HALTED_RATE_LIMITED]
+    assert report.reasons[runner_module.APPLY_RATE_LIMITED] == 1
+    failed = [r for r in await ledger_rows(session_local) if r.status != "created"]
+    assert len(failed) == 1  # The canary and the rejected creation are the only durable claims.
+    assert failed[0].status == "failed"
+    assert failed[0].reason_code == runner_module.APPLY_RATE_LIMITED
+    assert failed[0].target_booking_uuid is None
 
 
 # ---------------------------------------------------------------------------

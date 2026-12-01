@@ -80,9 +80,16 @@ from typing import Any, Final
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from altegio_bot.campaigns.easyweek_campaign_period import (
+    campaign_period_label_from_iso,
+    entitlement_period_variants,
+)
 from altegio_bot.campaigns.easyweek_voucher_delivery.binding import voucher_code_matches
 from altegio_bot.campaigns.easyweek_voucher_production import delivery_evidence
-from altegio_bot.campaigns.easyweek_voucher_production.composition import source_proof_digest
+from altegio_bot.campaigns.easyweek_voucher_production.composition import (
+    available_entitlement_keys,
+    source_proof_digest,
+)
 from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     PRODUCTION_SCHEMA_VERSION,
     PRODUCTION_SCOPE,
@@ -250,6 +257,13 @@ FREEZE_APPLIED: Final = "freeze_applied"
 FREEZE_REFUSED_EXISTS: Final = "freeze_refused_exists"
 FREEZE_REFUSED_SNAPSHOT: Final = "freeze_refused_snapshot"
 FREEZE_REFUSED_APPROVAL: Final = "freeze_refused_approval"
+# Somebody in this snapshot already holds a voucher for these days, in a batch
+# that exists by the time this transaction looks. Its own outcome because the
+# unique index cannot catch all of it: the index compares the one value a new row
+# stores, and a row frozen under the previous code from the fixed form holds the
+# branch-local bounds instead. So the question is asked again here, under this
+# transaction's own locks, against every representation of the same days.
+FREEZE_REFUSED_ENTITLEMENT: Final = "freeze_refused_entitlement"
 
 
 @dataclass(frozen=True)
@@ -395,10 +409,15 @@ class BatchSnapshot:
 
     @property
     def period_label(self) -> str | None:
-        """``2026-08-01..2026-08-31``, or ``None`` when there is no batch."""
-        if not self.campaign_period_start or not self.campaign_period_end:
-            return None
-        return f"{self.campaign_period_start[:10]}..{self.campaign_period_end[:10]}"
+        """``2026-08-01..2026-08-31``, or ``None`` when there is no batch.
+
+        The two days the operator picked, resolved in the branch's own zone —
+        not the first ten characters of each instant. The header stores the
+        wave's real interval, and for a correctly bounded Karlsruhe October that
+        interval begins at 22:00 on 30 September: slicing its text showed the
+        month as starting a day early on every screen that reads this label.
+        """
+        return campaign_period_label_from_iso(self.campaign_period_start, self.campaign_period_end)
 
     def item(self, slot: int) -> ItemSnapshot | None:
         for entry in self.items:
@@ -679,9 +698,9 @@ class BatchHeadline:
     total_issue_price_minor: int = 0
 
     def as_safe_dict(self) -> dict[str, Any]:
-        period = None
-        if self.campaign_period_start and self.campaign_period_end:
-            period = f"{self.campaign_period_start[:10]}..{self.campaign_period_end[:10]}"
+        # The same branch-calendar label the snapshot shows, so a listing row and
+        # the batch it opens never name two different periods.
+        period = campaign_period_label_from_iso(self.campaign_period_start, self.campaign_period_end)
         return {
             "batch_id": self.batch_id,
             "campaign_run_id": self.campaign_run_id,
@@ -1024,10 +1043,13 @@ async def freeze_batch(
                     return FreezeOutcome(False, FREEZE_APPLIED, snapshot)
                 return FreezeOutcome(False, FREEZE_REFUSED_EXISTS, snapshot)
 
-            # 2. Under that lock, every recipient as it is NOW. A Remove that
+            # 2. Lock clients in a stable order: two different previews can list
+            # the same customers in opposite slot order. Snapshot order is used
+            # again when comparing active rows and when writing the slots.
+            # Under the run lock, every recipient is read as it is NOW. A Remove that
             # won the race has already set `status='skipped'`, and this is where
             # that becomes visible rather than in a check taken seconds ago.
-            for entry in identity.items:
+            for entry in sorted(identity.items, key=lambda item: item.easyweek_customer_uuid):
                 from altegio_bot.campaigns.easyweek_manual_identity import local_identity
 
                 recipient = await session.get(CampaignRecipient, entry.campaign_recipient_id)
@@ -1099,6 +1121,22 @@ async def freeze_batch(
             ):
                 return FreezeOutcome(False, FREEZE_REFUSED_APPROVAL, BatchSnapshot(exists=False))
 
+            # 5. And nobody in this snapshot may already hold a voucher for
+            # these days. Asked HERE, inside the writing transaction and after
+            # the run and every recipient row have been locked, because the plan
+            # asked it against a world that has since moved: two operators
+            # freezing two previews of one wave for one person both pass a
+            # pre-check, and only one of them may commit. The index settles the
+            # representation it compares; this settles the rest.
+            keys = await available_entitlement_keys(
+                session,
+                customer_uuids=[entry.easyweek_customer_uuid for entry in identity.items],
+                periods=entitlement_period_variants(identity.campaign_period_start, identity.campaign_period_end),
+                exclude_batch_id=None,
+            )
+            if keys is None:
+                return FreezeOutcome(False, FREEZE_REFUSED_ENTITLEMENT, BatchSnapshot(exists=False))
+
             now = utcnow()
             header = EasyWeekVoucherProductionBatch(
                 batch_scope=PRODUCTION_SCOPE,
@@ -1136,6 +1174,7 @@ async def freeze_batch(
             await session.flush()
 
             for entry in identity.items:
+                entitlement_start, entitlement_end = keys[entry.easyweek_customer_uuid]
                 session.add(
                     EasyWeekVoucherProductionBatchItem(
                         batch_id=header.id,
@@ -1153,8 +1192,8 @@ async def freeze_batch(
                         campaign_run_id=identity.campaign_run_id,
                         campaign_recipient_id=entry.campaign_recipient_id,
                         easyweek_customer_uuid=uuid_module.UUID(entry.easyweek_customer_uuid),
-                        campaign_period_start=identity.campaign_period_start,
-                        campaign_period_end=identity.campaign_period_end,
+                        campaign_period_start=entitlement_start,
+                        campaign_period_end=entitlement_end,
                         voucher_value_minor=identity.contract.face_value_minor,
                         voucher_quantity=1,
                         reconciliation_marker=entry.reconciliation_marker,

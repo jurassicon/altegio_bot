@@ -21,6 +21,14 @@ class ClientSnapshot:
     phone_e164: str | None
     wa_opted_out: bool
     provider: str = PROVIDER_ALTEGIO
+    # The EasyWeek card's own proven identity, where the UUID bridge has reached
+    # it. Carried on the snapshot because §47.1's live read has to hold the
+    # provider's answer about who owns the source booking NOW against the client
+    # the row is being published for — and a booking can be moved to another
+    # customer after the delivery that proved this candidate was stored. ``None``
+    # for every Altegio row and for an older EasyWeek card, which is identified
+    # by ``altegio_client_id`` (the external customer id) instead.
+    easyweek_customer_uuid: uuid.UUID | None = None
 
 
 @dataclass
@@ -49,6 +57,23 @@ class ClientCandidate:
     # fields above: it records which delivery a diagnostic row was attributed
     # to, and carries no claim that a first visit was proven.
     easyweek_zero_visit_source: dict[str, Any] | None = field(default=None)
+    # §47.1. What the live read of this candidate's own booking and customer
+    # history found, already serialised and PII-free, or ``None`` for every row
+    # the live phase was not about. Not one of the five proof fields either: it
+    # records what the PROVIDER currently says, which is the thing a local
+    # counter cannot know, and it is kept on excluded rows too so the exclusion
+    # can be investigated without reading anybody's history again.
+    easyweek_preview_history: dict[str, Any] | None = field(default=None)
+    # §44.2's contact route, for §47.1's identity check only: the number this
+    # workspace captured AT THE SOURCE BOOKING, as the webhook normalised it.
+    #
+    # TRANSIENT. It exists for the few seconds between segmentation and the live
+    # read, so an older card with no stored customer UUID and no workspace
+    # binding can still prove that the customer EasyWeek now names is the same
+    # person. Nothing persists it: no recipient column, no meta key, no digest,
+    # no log line and nothing a browser is served. Treat adding it to any of
+    # those as introducing a phone number into a durable diagnostic.
+    source_captured_contact: str | None = field(default=None)
 
     @property
     def is_eligible(self) -> bool:

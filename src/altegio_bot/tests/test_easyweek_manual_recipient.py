@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
@@ -37,7 +37,7 @@ from altegio_bot.campaigns.easyweek_manual_recipient import (
     ACTION_UNCHANGED,
     add_manual_recipient,
 )
-from altegio_bot.easyweek_client import EasyWeekAuthError, EasyWeekError, EasyWeekRetryableError
+from altegio_bot.easyweek_client import EasyWeekAuthError, EasyWeekClient, EasyWeekError, EasyWeekRetryableError
 from altegio_bot.main import app
 from altegio_bot.models.models import (
     PROVIDER_ALTEGIO,
@@ -160,7 +160,7 @@ async def _rows(session_maker, run_id: int) -> list[CampaignRecipient]:
         )
 
 
-async def _add(session_maker, run_id: int, reader: _Reader | None = None, **kwargs: Any):
+async def _add(session_maker, run_id: int, reader: manual_module.CustomerReader | None = None, **kwargs: Any):
     return await add_manual_recipient(
         session_maker,
         run_id=run_id,
@@ -301,9 +301,6 @@ async def test_two_customers_on_one_number_are_refused_without_picking(session_m
         pytest.param(_row(uuid=OTHER_UUID), None, manual_module.CUSTOMER_UNPROVEN, id="uuid_mismatch"),
         pytest.param(_row(phone="+4915100009999"), None, manual_module.CUSTOMER_UNPROVEN, id="phone_mismatch"),
         pytest.param({"nonsense": True}, None, manual_module.CUSTOMER_UNPROVEN, id="malformed"),
-        pytest.param(_row(data=None), None, manual_module.CUSTOMER_UNPROVEN, id="null_data_envelope"),
-        pytest.param(_row(data=[]), None, manual_module.CUSTOMER_UNPROVEN, id="list_data_envelope"),
-        pytest.param(_row(data="invalid"), None, manual_module.CUSTOMER_UNPROVEN, id="text_data_envelope"),
         pytest.param([_row()], None, manual_module.CUSTOMER_UNPROVEN, id="list_top_level"),
         pytest.param(_row(first_name="   "), None, manual_module.CUSTOMER_NAME_MISSING, id="blank_name"),
         pytest.param(None, EasyWeekError("boom"), manual_module.CUSTOMER_UNPROVEN, id="transport"),
@@ -344,10 +341,34 @@ async def test_a_lookup_that_never_read_the_workspace_writes_nothing(session_mak
 
 
 @pytest.mark.asyncio
-async def test_a_valid_customer_data_envelope_is_accepted(session_maker, configuration) -> None:
+@pytest.mark.parametrize(
+    ("body", "accepted"),
+    [
+        pytest.param({"data": _row()}, True, id="card"),
+        pytest.param({"data": _row(data=None)}, True, id="card-with-null-field"),
+        pytest.param({"data": _row(data={"custom_field": "example"})}, True, id="card-with-metadata"),
+        pytest.param(_row(data=None), False, id="null_data_envelope"),
+        pytest.param(_row(data=[]), False, id="list_data_envelope"),
+        pytest.param(_row(data="invalid"), False, id="text_data_envelope"),
+    ],
+)
+async def test_manual_add_reads_the_card_from_the_http_envelope(session_maker, configuration, body, accepted) -> None:
     run_id = await _preview(session_maker)
-    outcome = await _add(session_maker, run_id, _Reader(card={"data": _row()}))
-    assert outcome.ok is True
+
+    def respond(request: Request) -> Response:
+        assert request.method == "GET"
+        if request.url.path.endswith("/customers"):
+            assert request.url.params["phone"] == PHONE
+            return Response(200, json=_page([_row()]))
+        assert request.url.path.endswith(f"/customers/{CUSTOMER_UUID}")
+        return Response(200, json=body)
+
+    async with EasyWeekClient(api_key="fixture", workspace_slug="fixture", transport=MockTransport(respond)) as reader:
+        outcome = await _add(session_maker, run_id, reader)
+    assert outcome.ok is accepted
+    if not accepted:
+        assert outcome.reason == manual_module.CUSTOMER_UNPROVEN
+        assert await _rows(session_maker, run_id) == []
 
 
 @pytest.mark.asyncio
@@ -880,23 +901,33 @@ async def test_the_form_offers_easyweek_and_its_registry_branches(http_client, m
 
     page = (await http_client.get("/ops/campaigns/new-clients")).text
 
-    assert '<option value="easyweek">easyweek</option>' in page
+    # §47.2: the provider is stated by the form, not chosen in it, so there is no
+    # provider option to assert. What the operator picks is the branch, and the
+    # list is the server's registry rendered.
+    assert '<select id="f-ew-company"' in page
+    assert 'id="f-provider"' not in page
     for company_id in (308697, 315607, 322579):
         assert f'value="{company_id}"' in page
-    # And says plainly that this phase does not send.
-    assert "§37.1" in page and "закрыт" in page
+    # And says plainly that this screen does not send.
+    assert "Наличие preview не разрешает отправку" in page
 
 
 @pytest.mark.asyncio
-async def test_the_form_hides_the_altegio_only_controls_for_easyweek(http_client, configuration) -> None:
-    """Not removed for Altegio — hidden when they do not apply."""
+async def test_the_form_removes_the_altegio_controls_rather_than_hiding_them(http_client, configuration) -> None:
+    """§47.2 replaces the §37.1 show/hide with a removal.
+
+    Hiding was the right answer while the form served two providers. It is the
+    wrong one now: a hidden control keeps its load-time requests, and this form
+    must ask for no Altegio data at all. There is no provider switch left, so
+    there are no per-provider visibility classes either.
+    """
     page = (await http_client.get("/ops/campaigns/new-clients")).text
 
-    assert "altegio-only" in page and "easyweek-only" in page
-    assert "onProviderChange()" in page
-    # The Altegio controls still exist for Altegio.
-    assert 'id="f-card-type"' in page
-    assert 'id="f-followup-enabled"' in page
+    assert "altegio-only" not in page
+    assert "easyweek-only" not in page
+    assert "onProviderChange" not in page
+    assert 'id="f-card-type"' not in page
+    assert 'id="f-followup-enabled"' not in page
 
 
 @pytest.mark.asyncio
@@ -1247,15 +1278,21 @@ async def test_the_easyweek_detail_page_shows_real_reasons_not_altegio_zeros(
 
 
 @pytest.mark.asyncio
-async def test_the_preview_page_keeps_the_card_cleanup_altegio_only(http_client, configuration) -> None:
+async def test_the_new_form_no_longer_drives_the_card_cleanup(http_client, configuration) -> None:
+    """§47.2: Altegio card management is deactivated on this form.
+
+    The panel deleted real loyalty cards from a screen whose only remaining job
+    is building an EasyWeek preview, and its load-time read was one of the
+    background Altegio requests this revision removes. The provider guard that
+    used to protect it now protects nothing on this page — the endpoints keep
+    their own, which the next test still exercises.
+    """
     page = (await http_client.get("/ops/campaigns/new-clients")).text
 
-    # The destructive call checks the provider itself, not only the button's
-    # visibility, and a stale in-flight read cannot repaint the panel.
-    assert "OUTSTANDING_GENERATION" in page
-    assert "if (isEasyWeek()) {" in page
-    assert 'provider: "altegio"' in page
-    assert "provider=altegio" in page
+    assert "OUTSTANDING_GENERATION" not in page
+    assert "deleteOutstandingCards" not in page
+    assert "/outstanding-cards" not in page
+    assert "/bulk-delete-cards" not in page
 
 
 @pytest.mark.asyncio
@@ -1458,25 +1495,30 @@ async def test_the_altegio_preview_contract_is_unchanged(http_client, configurat
 
 
 @pytest.mark.asyncio
-async def test_the_inline_table_has_an_easyweek_branch_with_basis_columns(http_client, configuration) -> None:
+async def test_the_inline_table_is_easyweek_only_with_basis_and_history_columns(http_client, configuration) -> None:
+    """One schema, because the form now builds previews for one provider.
+
+    The Altegio branch of this renderer described runs this screen no longer
+    creates; the Altegio columns live on the run's own detail page, where an
+    Altegio run can still be read.
+    """
     page = (await http_client.get("/ops/campaigns/new-clients")).text
 
-    table_fn = page[page.find("function renderRecipientsTable") :][:3000]
-    # Two branches, chosen by the provider of the RUN being drawn rather than by
-    # the dropdown — which may have moved since the answer was requested.
-    assert 'const easyweek = (provider || schemaProvider(PREVIEW_CONTEXT)) === "easyweek";' in table_fn
-    assert "isEasyWeek()" not in table_fn
-    # The EasyWeek columns.
+    table_fn = page[page.find("function renderRecipientsTable") :][:4000]
     for column in ("Основание", "Было исключено автоматически", "EasyWeek customer"):
+        assert column in table_fn
+    # §47.1's own columns, including the three-valued future-booking state.
+    for column in ("Проверка истории", "Визитов в периоде", "После периода", "Будущая запись"):
         assert column in table_fn
     # The three bases, with short labels.
     for basis in ("earned_first_visit", "operator_manual_selection", "owner_test_account"):
         assert basis in table_fn
     for label in (">auto<", ">manual<", ">test<"):
         assert label in table_fn
-    # Altegio keeps its own columns.
+    # No Altegio columns and no provider branch left in the renderer.
     for column in ("Ресничных", "Подтверждённых лаш", "До периода (CRM)"):
-        assert column in table_fn
+        assert column not in table_fn
+    assert "schemaProvider" not in page
     # And no customer UUID is ever rendered — presence only.
     assert "easyweek_customer_recorded" in table_fn
     assert "easyweek_customer_uuid" not in table_fn
@@ -1523,7 +1565,7 @@ async def test_the_recipients_json_shows_a_manual_override(session_maker, config
 async def test_the_easyweek_template_block_never_shows_the_altegio_newsletter(http_client, configuration) -> None:
     page = (await http_client.get("/ops/campaigns/new-clients")).text
 
-    ew_block = page[page.find("Шаблон EasyWeek") : page.find("БЛОК ШАБЛОНА: ALTEGIO")]
+    ew_block = page[page.find("Шаблон EasyWeek") : page.find("КНОПКА PREVIEW")]
     assert "new_client_voucher" in ew_block
     assert "<code>easyweek</code>" in ew_block
     # The approved Meta name and the language are filled in only after THIS
@@ -1534,11 +1576,9 @@ async def test_the_easyweek_template_block_never_shows_the_altegio_newsletter(ht
     assert "kitilash_ka_new_client_voucher_v1" not in ew_block
     for altegio_only in ("newsletter_new_clients_monthly", "newsletter_new_clients_followup"):
         assert altegio_only not in ew_block
-    # And it says what §37.1 does not open.
-    assert "закрыт" in ew_block
-    # The Altegio block still exists, for Altegio.
-    assert "БЛОК ШАБЛОНА: ALTEGIO" in page
-    assert "altegio-only" in page
+    # §47.2: there is no second, Altegio template block to tell it apart from.
+    assert "БЛОК ШАБЛОНА: ALTEGIO" not in page
+    assert "altegio-only" not in page
 
 
 @pytest.mark.asyncio
@@ -1587,30 +1627,25 @@ def _js(page: str, name: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_late_answer_for_another_branch_cannot_repaint_or_be_deleted(http_client, configuration) -> None:
-    """A → B → B answers → A answers. A must not paint, and Delete must refuse.
+async def test_a_late_answer_for_another_branch_cannot_repaint_the_preview(http_client, configuration) -> None:
+    """The same race rule, on what is left to race: the preview and its rows.
 
-    Checked on the shipped code rather than a re-implementation: every guard the
-    ordering depends on has to be present, and the load must take a NEW token
-    each time rather than reusing one per provider.
+    The loyalty-card panel these guards protected is gone from this form, so
+    the assertions move to the surface that still has in-flight reads. The
+    discipline is unchanged — a newer read or a moved branch voids an answer —
+    and the ordering itself is executed in the booted-page suite.
     """
     page = (await http_client.get("/ops/campaigns/new-clients")).text
-    load_fn = _js(page, "loadOutstandingCards")
-    delete_fn = _js(page, "deleteOutstandingCards")
+    recipients_fn = _js(page, "loadRecipients")
 
-    # A new token per load — not one per provider change.
-    assert "const generation = ++OUTSTANDING_GENERATION;" in load_fn
-    # The answer is discarded unless it is the newest AND the branch still matches.
-    assert "generation !== OUTSTANDING_GENERATION" in load_fn
-    assert "currentCompany !== scope.companyId" in load_fn
-    # The painted table records what it is showing.
-    assert "OUTSTANDING_SCOPE = scope;" in load_fn
-    # Delete refuses when the screen and the loaded scope disagree.
-    assert "OUTSTANDING_SCOPE.companyId !== String(companyId)" in delete_fn
-    assert 'OUTSTANDING_SCOPE.provider !== "altegio"' in delete_fn
-    assert "Загрузите список заново" in delete_fn
-    # Switching branch or provider drops both.
-    assert page.count("OUTSTANDING_SCOPE = null;") >= 3
+    # A new token per read, and an answer may paint only while it is the newest,
+    # about the same run, and in the same branch scope.
+    assert "const token = ++RECIPIENTS_GENERATION;" in recipients_fn
+    assert "token === RECIPIENTS_GENERATION" in recipients_fn
+    assert "runId === previewRunId" in recipients_fn
+    assert "scopeMatches(asked, currentScope())" in recipients_fn
+    # Changing the branch takes the preview down rather than leaving it on screen.
+    assert "invalidatePreviewContext();" in page
 
 
 def test_the_outstanding_card_race_rules_hold_when_answers_land_out_of_order() -> None:

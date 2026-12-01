@@ -27,6 +27,7 @@ from altegio_bot.easyweek_client import (
     EasyWeekPermanentError,
     EasyWeekProtocolError,
     EasyWeekRetryableError,
+    EasyWeekThrottledError,
     _is_retryable_status,
     _parse_retry_after,
 )
@@ -773,21 +774,70 @@ async def test_backoff_is_bounded_and_never_really_sleeps() -> None:
 
 
 @pytest.mark.asyncio
-async def test_retry_after_header_is_honoured_and_capped() -> None:
+@pytest.mark.parametrize(
+    ("raw", "reference", "expected"),
+    [
+        # RFC 9110 allows both forms and a server picks one. Understanding only
+        # delta-seconds meant an HTTP-date was read as "no instruction at all",
+        # and the client went straight back to its own backoff — against a key
+        # that had just told it to wait.
+        ("Wed, 21 Oct 2026 07:28:00 GMT", 1792567620.0, 60.0),
+        ("Wed, 21 Oct 2026 07:28:00 GMT", 1792567680.0, 0.0),
+        # Already past is "you may retry", never a negative wait.
+        ("Mon, 01 Jan 2001 00:00:00 GMT", 1792567680.0, 0.0),
+        # An offset other than GMT is honoured as written.
+        ("Wed, 21 Oct 2026 09:28:00 +0200", 1792567620.0, 60.0),
+    ],
+)
+async def test_parse_retry_after_accepts_the_http_date_form(raw: str, reference: float, expected: float) -> None:
+    assert _parse_retry_after(raw, now=reference) == expected
+
+
+async def test_a_retry_after_this_client_will_wait_for_is_waited_for_in_full() -> None:
+    """A delay inside the ceiling is obeyed exactly, not rounded or backed off."""
     calls = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
         if calls["n"] == 1:
-            # Hostile/mistaken value: must be clamped, not obeyed literally.
-            return httpx.Response(429, headers={"Retry-After": "99999"})
+            return httpx.Response(429, headers={"Retry-After": "7"})
         return httpx.Response(200, json={"ping": "pong"})
 
     sleeps = _Sleeps()
     async with _client(handler, sleep=sleeps) as client:
         await client.ping()
 
-    assert sleeps.delays == [10.0]  # _RETRY_AFTER_MAX_SEC
+    assert sleeps.delays == [7.0]
+    assert calls["n"] == 2
+
+
+async def test_a_retry_after_longer_than_the_ceiling_abandons_the_attempt() -> None:
+    """The ceiling limits WAITING, not the value the server is allowed to state.
+
+    It used to clamp the header and then sleep on it, so ``Retry-After: 99999``
+    — and, far more often in practice, ``Retry-After: 60`` — was answered by a
+    repeat request at the tenth second, against a key that had just been
+    throttled. The attempt is abandoned instead, with a typed error that says the
+    workspace is rate-limiting rather than that a request failed, and the delay it
+    asked for is carried on it.
+    """
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(429, headers={"Retry-After": "99999"})
+
+    sleeps = _Sleeps()
+    async with _client(handler, sleep=sleeps) as client:
+        with pytest.raises(EasyWeekThrottledError) as raised:
+            await client.ping()
+
+    assert calls["n"] == 1, "the client repeated a request the server had deferred"
+    assert sleeps.delays == [], "the client slept on a delay it was not prepared to honour"
+    assert raised.value.retry_after == 99999.0
+    # Still retryable for the caller's own classification: coming back later is
+    # exactly what the server asked for.
+    assert raised.value.retryable is True
 
 
 async def test_the_retry_barrier_is_asked_after_the_delay_and_before_the_repeat() -> None:
@@ -814,8 +864,13 @@ async def test_the_retry_barrier_is_asked_after_the_delay_and_before_the_repeat(
     async with _client(handler, sleep=sleep) as client:
         with client.retry_barrier(barrier):
             assert await client.ping() == {"ping": "pong"}
-        # Removed again, so it cannot reach into the next caller's reads.
-        assert client._before_retry is None
+        # Removed again, so it cannot reach into the next caller's reads. Held in
+        # a context variable rather than on the client, because one client is
+        # shared by concurrent readers and an attribute would be one slot for all
+        # of them.
+        from altegio_bot.easyweek_client import _retry_barrier
+
+        assert _retry_barrier.get() is None
 
     assert events == ["request", "sleep", "barrier", "request"]
 
@@ -864,10 +919,15 @@ async def test_without_a_barrier_the_retry_path_is_unchanged() -> None:
         ("1", 1.0),
         ("0", 0.0),
         ("2.5", 2.5),
-        ("99999", 10.0),  # capped
+        # Not capped: what the server asked for and what this client is willing
+        # to wait are two different facts, and collapsing them is what turned a
+        # sixty-second instruction into a ten-second retry.
+        ("99999", 99999.0),
+        ("inf", None),
+        ("NaN", None),
         ("-5", None),  # negative ignored
-        ("Wed, 21 Oct 2026 07:28:00 GMT", None),  # HTTP-date form falls back
         ("garbage", None),
+        ("", None),
         (None, None),
     ],
 )

@@ -42,6 +42,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from altegio_bot.campaigns.easyweek_preview_history import history_check_view
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import VoucherDeliveryClient
 from altegio_bot.campaigns.easyweek_voucher_production import composition as composition_module
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
@@ -374,6 +375,32 @@ class RecipientLine:
     # value is good enough to FIND the row on screen and is not evidence of
     # anything.
     name_from_preview: bool = False
+    # §47 item 3: WHY this row did not pass, as facts rather than a code — how
+    # many completed visits fell inside the campaign's month, how many happened
+    # before it, how many after it, whether the source visit is still in the
+    # period at all, the three-valued future-booking state, and when the read
+    # was taken. Built by the same server-side view the preview screens use, so
+    # the sentence an operator reads here is the sentence they read there.
+    #
+    # ``None`` means this row was not part of a live history read: a row nobody
+    # reached, a refusal that happened before the reads, or a manual row the
+    # contract does not apply to. Deliberately distinct from "read and not
+    # verified", which carries facts.
+    history_check: dict[str, Any] | None = None
+    # §47 item 5. The row's refusals MINUS the one the live history read
+    # produced, so the screen can state three different things separately:
+    # what the local chain knows about this row, what EasyWeek actually
+    # confirmed, and what nobody checked. Printing them as one list made
+    # "there is a booking ahead in our own records" and "EasyWeek says there is
+    # a booking ahead" look like the same finding, and an operator acts
+    # differently on each — the first is a local record to go and look at, the
+    # second is the provider's current state.
+    local_reasons: tuple[str, ...] = ()
+    # §47 review item 6. The reason in the vocabulary it was decided in, and the
+    # system that decided it, carried through both translations so the operator
+    # reads the actual cause on the actual row.
+    origin_reason: str | None = None
+    origin_source: str | None = None
 
     def as_ui_dict(self) -> dict[str, Any]:
         # Named `as_ui_dict`, not `as_safe_dict`, on purpose: the name is the
@@ -387,7 +414,11 @@ class RecipientLine:
             "manual_policy": self.manual_policy,
             "state": self.state,
             "reasons": list(self.reasons),
+            "local_reasons": list(self.local_reasons),
+            "origin_reason": self.origin_reason,
+            "origin_source": self.origin_source,
             "name_from_preview": self.name_from_preview,
+            "history_check": self.history_check,
         }
 
 
@@ -498,6 +529,11 @@ class CompositionView:
     # NOT what the page builds its own deadline from: a page that learned its
     # deadline from answers has no deadline for the answer that never arrives.
     read_budget_seconds: int = 0
+    # §47: when this read was taken. A composition check is a FRESH read of the
+    # provider, and on an old preview its answer may legitimately differ from the
+    # facts the snapshot was published on — so the screen has to say which moment
+    # it is showing. ``None`` only where no read was attempted at all.
+    checked_at: datetime | None = None
 
     @property
     def proven_line_count(self) -> int:
@@ -536,6 +572,7 @@ class CompositionView:
             "payment_account_label": self.payment_account_label,
             "composition_digest": self.composition_digest,
             "read_budget_seconds": self.read_budget_seconds,
+            "checked_at": self.checked_at.isoformat() if self.checked_at is not None else None,
             "recipients": [line.as_ui_dict() for line in self.lines],
             "earned_recipient_count": sum(line.recipient_basis == "earned_first_visit" for line in self.lines),
             "manual_recipient_count": sum(line.recipient_basis == "operator_manual_selection" for line in self.lines),
@@ -591,6 +628,8 @@ async def inspect_composition(
     # guess about it — and so the answer can carry the number the page should wait.
     budget = composition_read_budget_seconds(await active_recipient_count(session_maker, preview_run_id))
     carrier = transports or Transports()
+    # Captured once, and reported: the moment this check read the provider.
+    checked_at = utcnow()
     try:
         async with carrier.reader() as reader:
             async with session_maker() as session:
@@ -599,7 +638,7 @@ async def inspect_composition(
                         session,
                         preview_run_id=preview_run_id,
                         client_reader=reader,
-                        now=utcnow(),
+                        now=checked_at,
                         approval=None,
                         schema_version=new_mailing_contract().request_schema_version,
                     )
@@ -620,6 +659,7 @@ async def inspect_composition(
             known=False,
             blockers=(COMPOSITION_READ_TIMEOUT,),
             read_budget_seconds=budget,
+            checked_at=checked_at,
         )
     except EasyWeekConfigError:
         return CompositionView(
@@ -635,6 +675,7 @@ async def inspect_composition(
             known=False,
             read_budget_seconds=budget,
             blockers=(RUNTIME_IDENTITY_UNUSABLE,),
+            checked_at=checked_at,
         )
     except EasyWeekError:
         return CompositionView(
@@ -650,6 +691,7 @@ async def inspect_composition(
             known=False,
             read_budget_seconds=budget,
             blockers=(API_UNAVAILABLE,),
+            checked_at=checked_at,
         )
     except SQLAlchemyError:
         return CompositionView(
@@ -665,6 +707,7 @@ async def inspect_composition(
             known=False,
             read_budget_seconds=budget,
             blockers=(DATABASE_UNAVAILABLE,),
+            checked_at=checked_at,
         )
 
     reasons = tuple(reason for reason in composition.reasons if reason not in _APPROVAL_NUMBER_REASONS)
@@ -696,6 +739,7 @@ async def inspect_composition(
         observed_active=composition.observed_active or composition.recipient_count,
         blockers=blockers,
         read_budget_seconds=budget,
+        checked_at=checked_at,
     )
 
 
@@ -767,6 +811,11 @@ async def _composition_lines(
     lines: list[RecipientLine] = []
     for member in composition.members:
         reasons = [composition_module.translate_reason(reason) for reason in member.proof.reasons]
+        live_facts = history_check_view(getattr(member.proof, "history_facts", None))
+        origin_reason = getattr(member.proof, "origin_reason", None)
+        # Downstream guards can return compatibility codes for the same failure.
+        # Only the originating decision establishes which system supplied it.
+        local_codes = [] if origin_reason else reasons.copy()
         if member.slot in duplicates:
             # The one batch-level blocker that CAN be pinned to rows reliably: the
             # duplicate is these two members and nobody else, which is what the
@@ -774,6 +823,7 @@ async def _composition_lines(
             # of this preview are named — no customer UUID, and nothing about any
             # other campaign's people.
             reasons.append(COMPOSITION_DUPLICATE_CUSTOMER)
+            local_codes.append(COMPOSITION_DUPLICATE_CUSTOMER)
         proven_name = (member.proof.client_display_name or "").strip()
         fallback = preview_names.get(member.campaign_recipient_id, "") if not proven_name else ""
         lines.append(
@@ -794,6 +844,14 @@ async def _composition_lines(
                 # come from the preview, and false for the placeholder, which came
                 # from nowhere.
                 name_from_preview=bool(fallback),
+                # The live findings for THIS row, rendered once on the server.
+                # Asked for rather than assumed: a manual member carries a proof
+                # of a different shape, with no first-visit history contract to
+                # report, and for that row the answer is honestly nothing.
+                history_check=live_facts,
+                local_reasons=tuple(dict.fromkeys(local_codes)),
+                origin_reason=origin_reason,
+                origin_source=getattr(member.proof, "origin_source", None),
             )
         )
     return tuple(lines)

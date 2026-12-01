@@ -430,6 +430,68 @@ async def test_checking_the_composition_does_not_freeze_anything(
     assert_no_page_errors(page)
 
 
+@pytest.mark.parametrize("blocker", ["future_booking", "duplicate"])
+async def test_composition_explains_each_blocked_earned_row(
+    session_maker, production_configuration, binding_key, page, transports, monkeypatch, blocker
+):
+    from altegio_bot.models.models import Record
+    from altegio_bot.tests.easyweek_voucher_mixed_ui_fixtures import MixedReader, seed_mixed_editor
+    from altegio_bot.utils import utcnow
+
+    monkeypatch.setattr(settings_module.settings, "easyweek_allowed_service_categories", '["Wimpernverlängerung"]')
+    run_id, recipient_id = await seed_mixed_editor(session_maker)
+    reader = MixedReader(count=1)
+    transports.use(reader=reader)
+    async with session_maker() as session, session.begin():
+        row = await session.get(CampaignRecipient, recipient_id)
+        if blocker == "future_booking":
+            session.add(
+                Record(
+                    provider=row.provider,
+                    company_id=row.company_id,
+                    client_id=row.client_id,
+                    altegio_record_id=990001,
+                    starts_at=utcnow() + timedelta(days=4),
+                    raw={},
+                )
+            )
+        else:
+            # Two earned rows can resolve to one customer while their stored
+            # manual-customer UUIDs are both NULL.
+            session.add(
+                CampaignRecipient(
+                    provider=row.provider,
+                    company_id=row.company_id,
+                    campaign_run_id=run_id,
+                    client_id=row.client_id,
+                    phone_e164=row.phone_e164,
+                    display_name=row.display_name,
+                    status="candidate",
+                    recipient_basis=row.recipient_basis,
+                    source_easyweek_event_id=row.source_easyweek_event_id,
+                    source_record_id=row.source_record_id,
+                    source_booking_uuid=row.source_booking_uuid,
+                    source_visits_total=row.source_visits_total,
+                    source_visits_total_updated_at=row.source_visits_total_updated_at,
+                )
+            )
+
+    await page.goto(f"/ops/voucher-mailings/prepare?preview_run_id={run_id}")
+    await page.click("#btn-load")
+    await page.wait_for_selector("#composition-table tbody tr")
+    rows = await page.locator("#composition-table tbody tr").all_inner_texts()
+    if blocker == "future_booking":
+        assert len(rows) == 1
+        assert "easyweek_campaign_future_booking_known_locally" in rows[0]
+        assert "без запросов к EasyWeek" in rows[0]
+        assert "EasyWeek-клиент изменился" not in rows[0]
+        assert reader.history_calls == []
+    else:
+        assert len(rows) == 2
+        assert all("voucher_production_composition_duplicate_customer" in text for text in rows)
+        assert all("Не прошёл проверку" in text for text in rows)
+
+
 async def test_wrong_numbers_do_not_create_a_batch(
     session_maker, production_configuration, binding_key, executor_enabled, page, transports
 ):
@@ -2232,6 +2294,58 @@ async def test_a_refused_check_shows_every_row_with_its_own_reason(
     # And there is no way forward from a refused list.
     assert await page.is_hidden("#freeze-panel")
     assert await page.locator(f"button[data-exclude-recipient='{blocked_id}']").count() == 1
+    assert_no_page_errors(page)
+
+
+@pytest.mark.parametrize("status", [429, 503, None], ids=["429", "503", "transport-timeout"])
+async def test_retryable_voucher_check_reports_the_same_response_in_ops_and_json(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, monkeypatch, status
+):
+    import httpx
+
+    from altegio_bot.easyweek_client import CANONICAL_API_BASE_URL, EasyWeekClient
+    from altegio_bot.tests.easyweek_voucher_delivery_fixtures import BOOKING_UUID, seed_recipient
+
+    monkeypatch.setattr(settings_module.settings, "easyweek_allowed_service_categories", '["Wimpernverlängerung"]')
+    run_id, _ = await seed_recipient(session_maker)
+    await seed_template_and_sender(session_maker)
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        if status is None:
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
+        return httpx.Response(status)
+
+    async with EasyWeekClient(
+        api_key="synthetic",
+        workspace_slug="synthetic",
+        base_url=CANONICAL_API_BASE_URL,
+        transport=httpx.MockTransport(respond),
+        sleep=lambda _: asyncio.sleep(0),
+        max_attempts=3,
+    ) as client:
+        transports.use(reader=client)
+        await page.goto(f"/ops/voucher-mailings/prepare?preview_run_id={run_id}")
+        async with page.expect_response("**/api/composition") as pending:
+            await page.click("#btn-load")
+        response = await pending.value
+        (row,) = (await response.json())["recipients"]
+        await page.wait_for_selector("#composition-table")
+
+    assert len(paths) == 3 and all(path.endswith(str(BOOKING_UUID)) for path in paths)
+    facts = row["history_check"]
+    assert row["origin_reason"] == facts["reason"] == "easyweek_campaign_api_retryable_uncertainty"
+    assert facts["requests_started"] == 3 and facts["http_status"] == status
+    assert facts["response_received"] is (status is not None)
+    table = await page.inner_text("#composition-table")
+    assert facts["summary"] in table and facts["reason_text"] in table
+    if status is None:
+        assert "ответа EasyWeek нет" in table and "HTTP " not in table
+    else:
+        assert f"HTTP {status}" in table
+        assert "не ответил" not in table and "ответа EasyWeek нет" not in table
+    assert await page.is_hidden("#freeze-panel")
     assert_no_page_errors(page)
 
 

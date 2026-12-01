@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
 import altegio_bot.campaigns.configuration as configuration
+import altegio_bot.campaigns.easyweek_preview_history as preview_history
 import altegio_bot.campaigns.easyweek_segment as segment
 import altegio_bot.campaigns.runner as runner
 import altegio_bot.scripts.easyweek_campaign_preflight as preflight
@@ -19,6 +22,11 @@ from altegio_bot.campaigns.configuration import resolve_campaign_readiness
 from altegio_bot.campaigns.easyweek_customer_history import (
     API_CONFIGURATION_UNAVAILABLE,
     API_RETRYABLE_UNCERTAINTY,
+    API_THROTTLED,
+    CANDIDATE_IDENTITY_AMBIGUOUS,
+    CANDIDATE_IDENTITY_LISTING_INCOMPLETE,
+    CUSTOMER_NOT_FOUND,
+    HISTORY_UNREADABLE,
 )
 from altegio_bot.campaigns.easyweek_eligibility import (
     BOOKING_CANCELED,
@@ -30,6 +38,7 @@ from altegio_bot.campaigns.easyweek_eligibility import (
     CONFLICTING_FIRST_VISIT_EVIDENCE,
     evaluate_booking_response,
     evaluate_local_evidence,
+    evaluate_recipient,
 )
 from altegio_bot.campaigns.easyweek_segment import (
     SEGMENT_SOURCE,
@@ -43,6 +52,7 @@ from altegio_bot.campaigns.provider import (
 from altegio_bot.campaigns.runner import RunParams
 from altegio_bot.easyweek_client import (
     EasyWeekAuthError,
+    EasyWeekClient,
     EasyWeekConfigError,
     EasyWeekNotFoundError,
     EasyWeekRetryableError,
@@ -125,6 +135,11 @@ def _configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+# The one number this module's synthetic client, its delivery and its live card
+# all carry. §44.2's contact route compares the captured one with the card's.
+CLIENT_PHONE = "+4915112345678"
+
+
 def _payload(**changes: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "uid": str(BOOKING_UUID),
@@ -133,6 +148,11 @@ def _payload(**changes: Any) -> dict[str, Any]:
         "location_uuid": LOCATION_UUID,
         "customer_id": CUSTOMER_ID,
         "visits_total": 1,
+        # The contact every real delivery carries, and where ``phone_e164`` comes
+        # from. §44.2's contact route reads it to prove that the customer EasyWeek
+        # names is this card's owner, so a delivery without it leaves an older
+        # card unidentifiable.
+        "customer_phone": CLIENT_PHONE,
     }
     payload.update(changes)
     return payload
@@ -162,7 +182,7 @@ async def _seed(
     starts_at: datetime = START,
     deleted: bool = False,
     raw: dict | None = None,
-    phone: str | None = "+4915112345678",
+    phone: str | None = CLIENT_PHONE,
     opted_out: bool = False,
 ) -> tuple[EasyWeekEvent, Record, Client]:
     async with session_maker() as session:
@@ -567,10 +587,27 @@ async def test_period_is_half_open_and_order_is_deterministic(
     assert [x.candidate.client.id for x in first.candidates] == [x.candidate.client.id for x in second.candidates]
 
 
+def _patch_preview_reader(monkeypatch: pytest.MonkeyPatch, reader: Any) -> None:
+    """Give the §47.1 live phase a synthetic reader for this preview.
+
+    Preview creation now re-proves every locally proven candidate against the
+    provider, so a test that wants a PUBLISHED automatic audience has to say
+    what the provider answers. Nothing is stubbed out: the real check runs, over
+    a reader whose booking and history are the fixture's own.
+    """
+
+    @asynccontextmanager
+    async def factory():
+        yield reader
+
+    monkeypatch.setattr(preview_history, "default_reader", factory)
+
+
 async def test_preview_persists_subset_without_jobs_or_outbox(session_maker, monkeypatch: pytest.MonkeyPatch) -> None:
     await _seed(session_maker)
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    _patch_preview_reader(monkeypatch, _Reader())
     run = await runner.run_preview(
         RunParams(
             provider=PROVIDER_EASYWEEK,
@@ -587,6 +624,10 @@ async def test_preview_persists_subset_without_jobs_or_outbox(session_maker, mon
     async with session_maker() as session:
         recipient = await session.scalar(select(CampaignRecipient).where(CampaignRecipient.campaign_run_id == run.id))
         assert recipient is not None and recipient.source_easyweek_event_id is not None
+        # §47.1: a published row is one the live check verified, and the facts it
+        # was published on are kept with it.
+        assert recipient.status == "candidate"
+        assert recipient.excluded_reason is None
         assert await session.scalar(select(func.count()).select_from(MessageJob)) == 0
         assert await session.scalar(select(func.count()).select_from(OutboxMessage)) == 0
 
@@ -671,6 +712,12 @@ class _Reader:
         self.calls: list[str] = []
         self.customer_calls: list[str] = []
         self.history_calls: list[tuple[str, int, int]] = []
+        self.customer_lookup_calls: list[tuple[str, int]] = []
+        # What the workspace answers for the captured number. ``None`` means the
+        # honest one card; a test overrides it to make the number ambiguous,
+        # absent or unreadable.
+        self.customer_lookup: dict[str, Any] | None = None
+        self.customer_uuid = CUSTOMER_UUID
 
     async def get_booking(self, booking_uuid: str) -> dict[str, Any]:
         self.calls.append(booking_uuid)
@@ -680,7 +727,8 @@ class _Reader:
 
     async def get_customer(self, customer_uuid: str) -> dict[str, Any]:
         self.customer_calls.append(customer_uuid)
-        return {"uuid": customer_uuid}
+        # With its number, as a real card has one.
+        return {"uuid": customer_uuid, "phone": CLIENT_PHONE}
 
     async def list_customer_bookings(self, customer_uuid: str, page: int, per_page: int = 100) -> dict[str, Any]:
         self.history_calls.append((customer_uuid, page, per_page))
@@ -689,11 +737,30 @@ class _Reader:
             "meta": {"current_page": page, "last_page": 1, "per_page": 100, "total": 1},
         }
 
+    async def list_customers(self, *, params: Any) -> dict[str, Any]:
+        """§44.2's workspace uniqueness lookup, as the real client provides it.
+
+        One customer on this number, which is what makes the identity of a card
+        the UUID bridge has not reached provable at all. The ``customer_lookup``
+        override is how a test says otherwise.
+        """
+        phone = params.get("phone")
+        page = int(params.get("page", 1))
+        self.customer_lookup_calls.append((str(phone), page))
+        if self.customer_lookup is not None:
+            return self.customer_lookup
+        rows = [{"uuid": str(self.customer_uuid), "phone": phone, "first_name": "Test Client"}]
+        return {
+            "data": rows,
+            "meta": {"current_page": page, "last_page": 1, "per_page": 100, "total": len(rows)},
+        }
+
 
 async def _preview(session_maker, monkeypatch: pytest.MonkeyPatch) -> CampaignRun:
     await _seed(session_maker)
     monkeypatch.setattr(segment, "SessionLocal", session_maker)
     monkeypatch.setattr(runner, "SessionLocal", session_maker)
+    _patch_preview_reader(monkeypatch, _Reader())
     return await runner.run_preview(
         RunParams(
             provider=PROVIDER_EASYWEEK,
@@ -756,6 +823,129 @@ async def test_preflight_classifies_api_without_writes_or_attempts(
     assert report.send_ready_count == 0
     assert report.ready_for_send is False
     assert before == after == (0, 0)
+
+
+@pytest.mark.parametrize(
+    ("stage", "not_found_reason"),
+    [
+        ("booking", BOOKING_NOT_FOUND),
+        ("card", CUSTOMER_NOT_FOUND),
+        ("lookup", CANDIDATE_IDENTITY_LISTING_INCOMPLETE),
+        ("history", HISTORY_UNREADABLE),
+    ],
+)
+@pytest.mark.parametrize("status", [404, 429, None], ids=["not-found", "throttled", "transport-timeout"])
+async def test_recheck_distinguishes_http_refusals_from_an_unanswered_request(
+    session_maker, monkeypatch: pytest.MonkeyPatch, stage: str, not_found_reason: str, status: int | None
+) -> None:
+    run = await _preview(session_maker, monkeypatch)
+    stages = ["booking", "card", "lookup", "history"]
+    paths = [f"/bookings/{BOOKING_UUID}", f"/customers/{CUSTOMER_UUID}", "/customers", "/bookings"]
+    requests = []
+    card = {"uuid": str(CUSTOMER_UUID), "phone": CLIENT_PHONE, "first_name": "Fixture"}
+    responses = {
+        "booking": _api(),
+        "card": card,
+        "lookup": {"data": [card], "meta": {"current_page": 1, "last_page": 1, "total": 1}},
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        current = next(
+            stage_name for stage_name, path in zip(stages, paths, strict=True) if request.url.path.endswith(path)
+        )
+        requests.append(current)
+        if current != stage:
+            return httpx.Response(200, json=responses[current])
+        if status is None:
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
+        return httpx.Response(status, headers={"Retry-After": "3600"} if status == 429 else {})
+
+    async def no_delay(_: float) -> None:
+        pass
+
+    async with (
+        EasyWeekClient(
+            api_key="fixture-key",
+            workspace_slug="fixture",
+            transport=httpx.MockTransport(respond),
+            max_attempts=2,
+            sleep=no_delay,
+        ) as reader,
+        session_maker() as session,
+    ):
+        recipient = await session.scalar(select(CampaignRecipient).where(CampaignRecipient.campaign_run_id == run.id))
+        assert recipient is not None
+        result = await evaluate_recipient(
+            session,
+            run=run,
+            recipient=recipient,
+            registry=_registry(),
+            allowed_categories_raw=json.dumps(["Wimpernverlängerung"]),
+            client_reader=reader,
+            now=NOW,
+        )
+    expected = stages[: stages.index(stage) + 1]
+    if status is None:
+        expected.append(stage)  # The timeout retries once at the actual transport boundary.
+    assert requests == expected
+    assert not result.live_guard_ready
+    assert result.origin_reason == {404: not_found_reason, 429: API_THROTTLED, None: API_RETRYABLE_UNCERTAINTY}[status]
+    view = preview_history.history_check_view(result.history_facts)
+    assert view is not None and view["attempted"] is True
+    assert result.origin_source == view["fact_source"] == ("easyweek" if status is not None else None)
+    assert result.history_facts["requests_started"] == view["requests_started"] == len(requests)
+    assert result.history_facts["response_received"] is view["response_received"] is (status is not None)
+    assert view["http_status"] == status
+    assert f"Запросов к EasyWeek по этой строке — {len(requests)}." in view["summary"]
+    assert (f"HTTP {status}" if status is not None else "ответа EasyWeek нет") in view["summary"]
+
+
+async def test_recheck_reports_local_contact_conflict_after_booking_and_card_gets(
+    session_maker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = await _preview(session_maker, monkeypatch)
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path.endswith(f"/bookings/{BOOKING_UUID}"):
+            return httpx.Response(200, json=_api())
+        assert request.url.path.endswith(f"/customers/{CUSTOMER_UUID}")
+        return httpx.Response(200, json={"uuid": str(CUSTOMER_UUID), "phone": CLIENT_PHONE})
+
+    async with (
+        EasyWeekClient(
+            api_key="fixture-key", workspace_slug="fixture", transport=httpx.MockTransport(respond)
+        ) as reader,
+        session_maker() as session,
+    ):
+        session.add(
+            Client(
+                provider=PROVIDER_EASYWEEK,
+                company_id=OTHER_COMPANY_ID,
+                altegio_client_id=CUSTOMER_ID + 1,
+                phone_e164=CLIENT_PHONE,
+                raw={},
+            )
+        )
+        await session.flush()
+        recipient = await session.scalar(select(CampaignRecipient).where(CampaignRecipient.campaign_run_id == run.id))
+        result = await evaluate_recipient(
+            session,
+            run=run,
+            recipient=recipient,
+            registry=_registry(),
+            allowed_categories_raw=json.dumps(["Wimpernverlängerung"]),
+            client_reader=reader,
+            now=NOW,
+        )
+    assert len(requests) == 2 and not result.live_guard_ready
+    assert result.origin_reason == CANDIDATE_IDENTITY_AMBIGUOUS
+    view = preview_history.history_check_view(result.history_facts)
+    assert result.origin_source == view["fact_source"] == "local"
+    assert view["requests_started"] == 2 and view["response_received"] is False
+    assert "по локальным данным" in view["summary"] and "без запросов" not in view["summary"]
 
 
 async def test_preflight_success_is_partial_truncatable_and_never_send_ready(

@@ -1,15 +1,29 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.altegio_loyalty import AltegioLoyaltyClient
 from altegio_bot.campaigns.contracts import ClientCandidate, ClientSnapshot
+from altegio_bot.campaigns.easyweek_customer_history import (
+    FACT_SOURCE_UNCHECKED,
+    FirstVisitHistoryFacts,
+    LiveProofDisposition,
+)
+from altegio_bot.campaigns.easyweek_eligibility import REGISTRY_UNAVAILABLE
+from altegio_bot.campaigns.easyweek_preview_history import (
+    HISTORY_CHECK_NOT_ATTEMPTED,
+    PREVIEW_HISTORY_META_KEY,
+    PreviewCandidate,
+    PreviewHistoryOutcome,
+    verify_preview_candidates,
+)
 from altegio_bot.campaigns.easyweek_zero_visit import ZERO_VISIT_SOURCE_META_KEY
 from altegio_bot.campaigns.loyalty_cleanup import (
     cleanup_campaign_cards,
@@ -26,6 +40,7 @@ from altegio_bot.campaigns.provider import (
 )
 from altegio_bot.campaigns.source import find_candidates_for_provider
 from altegio_bot.db import SessionLocal
+from altegio_bot.easyweek_locations import configured_easyweek_locations
 from altegio_bot.message_planner import add_job, make_dedupe_key
 from altegio_bot.models.models import (
     PROVIDER_ALTEGIO,
@@ -218,6 +233,82 @@ async def _mark_run_failed(run_id: int, error: str) -> None:
             run.completed_at = utcnow()
 
 
+# Interrupted-publication settlements that outlived their caller. Kept so the
+# loop cannot drop a task that is still finishing the status of a run.
+_settlements: set[asyncio.Task[Any]] = set()
+
+PUBLICATION_ROLLED_BACK: Final = "campaign_preview_publication_rolled_back"
+# The task was cancelled before the publishing transaction was reached at all —
+# during segmentation, while waiting for the workspace read allowance, or inside
+# a live GET. Its own reason because nothing was written and nothing was rolled
+# back: there is no partial audience to look for, only a run that was stopped.
+PREVIEW_CANCELLED: Final = "campaign_preview_cancelled"
+
+
+async def _settle_interrupted_preview(run_id: int, *, reason: str = PUBLICATION_ROLLED_BACK) -> CampaignRun | None:
+    """Decide what an interrupted publication actually did, then finish it.
+
+    Called when the final transaction raised — and that single fact does not say
+    what happened. A refused flush, a lost connection before ``COMMIT`` and a
+    lost connection *during* ``COMMIT`` all look the same from here: the first
+    two wrote nothing, the third may have written everything. Guessing either
+    way is wrong, so the state is read instead of assumed.
+
+    Returns the run when the publication turns out to have landed after all —
+    the caller then reports success, because that is what the database holds —
+    and ``None`` in every other case, so the original exception propagates.
+
+    Only ``running`` is ever changed, and only to ``failed``. A run another
+    process has already finished, failed or re-queued is left exactly as it is:
+    this function exists to close a status nobody else will, not to have the
+    last word over whoever did.
+
+    Its own failure is swallowed on purpose. The database being unreachable is
+    why we are here; raising a second exception out of an exception handler
+    would replace the real cause with its consequence.
+    """
+    try:
+        async with SessionLocal() as session:
+            async with session.begin():
+                run = await session.get(CampaignRun, run_id, with_for_update=True)
+                if run is None:
+                    return None
+                if run.status == "completed":
+                    # The commit landed. Nothing to settle, and nothing to
+                    # overwrite: the snapshot and its counters are published.
+                    return run
+                if run.status != "running":
+                    return None
+                meta = dict(run.meta or {})
+                meta["last_error"] = reason
+                run.meta = meta
+                run.status = "failed"
+                run.completed_at = utcnow()
+    except Exception:
+        logger.exception("preview run_id=%d: could not settle an interrupted publication", run_id)
+        return None
+    logger.error("preview run_id=%d: publication rolled back; run marked failed", run_id)
+    return None
+
+
+def _recipient_meta(candidate: ClientCandidate) -> dict[str, object]:
+    """The row's own diagnostics: ids, counters and stable codes, never payloads.
+
+    Two independent keys, because they answer two different questions and a row
+    may legitimately have one, the other or neither. The zero-counter binding
+    says which delivery a diagnostic row was attributed to. The §47.1 history
+    facts say what EasyWeek currently reports about this candidate's visits —
+    kept on an excluded row as well as a published one, so an operator can see
+    WHY without a second live read.
+    """
+    meta: dict[str, object] = {}
+    if candidate.easyweek_zero_visit_source is not None:
+        meta[ZERO_VISIT_SOURCE_META_KEY] = candidate.easyweek_zero_visit_source
+    if candidate.easyweek_preview_history is not None:
+        meta[PREVIEW_HISTORY_META_KEY] = candidate.easyweek_preview_history
+    return meta
+
+
 def _build_recipient(
     run_id: int,
     provider: str,
@@ -251,15 +342,10 @@ def _build_recipient(
         source_booking_uuid=candidate.source_booking_uuid,
         source_visits_total=candidate.source_visits_total,
         source_visits_total_updated_at=candidate.source_visits_total_updated_at,
-        # Only the zero-counter diagnostic has one, and only on the preview that
-        # created the row: it says which delivery and which record this row was
-        # attributed to, so opening it later re-proves that chain instead of
-        # re-deriving a new one. Ids only — never a payload, a phone or a UUID.
-        meta=(
-            {ZERO_VISIT_SOURCE_META_KEY: candidate.easyweek_zero_visit_source}
-            if candidate.easyweek_zero_visit_source is not None
-            else {}
-        ),
+        # The row's own diagnostics, and only ever on the preview that created
+        # it: see `_recipient_meta`. Ids, counters and stable codes — never a
+        # payload, a phone or a UUID.
+        meta=_recipient_meta(candidate),
     )
     return recipient
 
@@ -317,6 +403,123 @@ def _update_run_exclusion_counters(
             run.excluded_returned_after_visit += 1
 
 
+async def _verify_easyweek_candidates(
+    candidates: list[ClientCandidate],
+    *,
+    company_id: int,
+    period_start: datetime,
+    period_end: datetime,
+    cutoff: datetime,
+) -> PreviewHistoryOutcome:
+    """§47.1: re-prove every preliminary automatic candidate before publishing it.
+
+    Always returns an outcome for an EasyWeek preview, even when there was
+    nothing to verify — then it is an empty one, recorded with zero candidates
+    and no request made at all. That is deliberate: an absent record and an
+    empty record are different facts. "No key in the meta" means this preview
+    was created before §47 existed; "a key saying zero candidates" means the
+    phase ran and there was nobody to check. A screen that collapsed the two
+    would describe a historical snapshot as a verified empty audience.
+
+    Rows the segmenter had already excluded — including the zero-counter
+    diagnostic — are not candidates and are left exactly as they are: this phase
+    narrows the automatic audience and never widens it, so an excluded row can
+    neither be revived here nor have its reason overwritten.
+
+    Every verdict is written back onto the candidate itself:
+
+    * verified — the row keeps its durable proof and stays in the audience, with
+      the live facts recorded beside it;
+    * a proven business exclusion, or any technical uncertainty — the row is
+      excluded with the reason the check reported, and keeps both its source
+      binding and the facts, so the exclusion can be investigated later without
+      reading anybody's history again.
+
+    The source binding is deliberately NOT cleared on exclusion. It names which
+    booking the row was attributed to, which is the first thing an operator needs
+    in order to look at the right person; the row is skipped, so no constraint
+    and no downstream path reads it as a published first-visit proof.
+    """
+    registry = configured_easyweek_locations()
+    location = registry.locations.get(company_id) if registry.ready else None
+    by_client: dict[int, ClientCandidate] = {}
+    pending: list[PreviewCandidate] = []
+    for candidate in candidates:
+        if candidate.excluded_reason is not None or candidate.source_booking_uuid is None:
+            continue
+        client_id = candidate.client.id
+        if client_id is None:  # pragma: no cover - the segmenter always resolves one
+            continue
+        by_client[client_id] = candidate
+        pending.append(
+            PreviewCandidate(
+                client_id=client_id,
+                booking_uuid=candidate.source_booking_uuid,
+                # The local card's own binding, so the provider's answer about
+                # who owns that booking NOW can be held against it. A booking
+                # that has moved to another customer must not be answered with
+                # that other person's card and history.
+                stored_customer_uuid=candidate.client.easyweek_customer_uuid,
+                numeric_customer_id=candidate.client.altegio_client_id,
+                # §44.2's contact route for a card the UUID bridge has not
+                # reached: the number this booking's own delivery captured, which
+                # is the only thing such a card can still be proven by.
+                captured_contact=candidate.source_captured_contact,
+                # The number this row would actually be published with. §44.2's
+                # contact route holds it against what the provider confirms for
+                # the proven identity: "we identified X" is no licence to send
+                # to Y.
+                row_contact=candidate.client.phone_e164,
+            )
+        )
+    if not pending:
+        # Nothing to verify, and no request is made. Recorded anyway, with the
+        # same two moments and an explicit zero, so the snapshot says the phase
+        # ran and found nobody — rather than saying nothing at all.
+        empty = PreviewHistoryOutcome(cutoff=cutoff, started_at=cutoff, finished_at=utcnow())
+        empty.coverage["history_candidates"] = 0
+        return empty
+    if location is None:
+        # The branch left the registry between segmentation and this phase. The
+        # source booking cannot be bound to a location UUID, so nothing can be
+        # verified and nothing is published as verified.
+        outcome = PreviewHistoryOutcome(cutoff=cutoff, started_at=cutoff, finished_at=utcnow())
+        for client_id, candidate in sorted(by_client.items()):
+            facts = FirstVisitHistoryFacts(
+                disposition=LiveProofDisposition.PERMANENT_REFUSAL,
+                reason=REGISTRY_UNAVAILABLE,
+                requests_started=0,
+                fact_source=FACT_SOURCE_UNCHECKED,
+                response_received=False,
+                checked_at=outcome.finished_at,
+            )
+            outcome.facts[client_id] = facts
+            outcome.coverage["history_candidates"] += 1
+            # Not "checked": no request was made for this row, because there is
+            # no location UUID to bind its booking to. Counted as not attempted,
+            # so the totals cannot report verification that never happened.
+            outcome.coverage["history_not_attempted"] += 1
+            outcome.reason_counts[REGISTRY_UNAVAILABLE] += 1
+            candidate.excluded_reason = REGISTRY_UNAVAILABLE
+            candidate.easyweek_preview_history = facts.as_safe_dict()
+        return outcome
+
+    outcome = await verify_preview_candidates(
+        pending,
+        location=location,
+        period_start=period_start,
+        period_end=period_end,
+        cutoff=cutoff,
+    )
+    for client_id, facts in outcome.facts.items():
+        candidate = by_client[client_id]
+        candidate.easyweek_preview_history = facts.as_safe_dict()
+        if facts.ready:
+            continue
+        candidate.excluded_reason = facts.reason or HISTORY_CHECK_NOT_ATTEMPTED
+    return outcome
+
+
 async def run_preview(params: RunParams) -> CampaignRun:
     """Запустить preview: сегментация без отправки.
 
@@ -327,12 +530,74 @@ async def run_preview(params: RunParams) -> CampaignRun:
     """
     provider = validate_campaign_provider(params.provider)
 
-    # Фаза 1: создать run (короткая транзакция)
-    async with SessionLocal() as session:
-        async with session.begin():
-            run = await _create_run(session, params, status="running")
-            run_id = run.id
+    # §47.1: ONE server moment, taken before anything is read, defines this whole
+    # preview. The local pre-selection's "is anything booked ahead" question and
+    # the live history check are both applied against it, so two rows can never
+    # be judged against two different "nows" and re-reading the snapshot later
+    # gives the same answer. The moment each live read actually happened is
+    # recorded separately, per row, because an operator needs both.
+    cutoff = utcnow()
 
+    # Фаза 1: создать run (короткая транзакция)
+    #
+    # The id is recorded the moment the row HAS one — after the flush and before
+    # the commit — and the guard below starts here rather than after this block.
+    # There is a real window in between: a cancellation delivered inside the
+    # commit, or while this session is being closed, used to leave a committed
+    # `running` run with nobody holding its id, which is the one state nothing
+    # downstream can settle. What actually happened is not guessed either way;
+    # the settlement reads it, and finds nothing at all if the commit rolled
+    # back.
+    #
+    # The phases below answer every failure they can see; this answers the one
+    # they cannot — cancellation, which is a `BaseException` and therefore walks
+    # straight through `except Exception`. It used to be caught only around the
+    # final transaction, so a task cancelled during segmentation, while queueing
+    # for the read allowance, or inside a live GET left the run `running` for
+    # ever: no snapshot, no failure, nothing for an operator to retry.
+    #
+    # The settlement is shielded so the cancellation that reached us does not
+    # also abort the read that decides the status, and it is deliberately
+    # idempotent: the publication's own handler may already have settled this
+    # run, in which case this one finds a terminal status and changes nothing.
+    created: list[int] = []
+    try:
+        async with SessionLocal() as session:
+            async with session.begin():
+                run = await _create_run(session, params, status="running")
+                created.append(int(run.id))
+        run_id = created[0]
+        return await _run_preview_phases(run_id, provider=provider, params=params, cutoff=cutoff)
+    except asyncio.CancelledError:
+        if created:
+            await _settle_now(created[0], reason=PREVIEW_CANCELLED)
+        raise
+
+
+async def _settle_now(run_id: int, *, reason: str) -> None:
+    """Settle an interrupted run without letting a second cancellation stop it."""
+    settlement = asyncio.create_task(_settle_interrupted_preview(run_id, reason=reason))
+    _settlements.add(settlement)
+    settlement.add_done_callback(_settlements.discard)
+    try:
+        await asyncio.shield(settlement)
+    except asyncio.CancelledError:
+        pass
+
+
+async def _run_preview_phases(
+    run_id: int,
+    *,
+    provider: str,
+    params: RunParams,
+    cutoff: datetime,
+) -> CampaignRun:
+    """Segmentation, the live check and the one publishing transaction.
+
+    Split out of :func:`run_preview` for one reason: the run row already exists
+    when this is entered, so the caller can wrap the whole of it — not just its
+    last transaction — in the guard that guarantees a terminal status.
+    """
     source_meta: dict[str, object]
     if provider == PROVIDER_EASYWEEK:
         # Separate local source: no Altegio CRM/loyalty/service API and no
@@ -348,6 +613,7 @@ async def run_preview(params: RunParams) -> CampaignRun:
                 company_id=params.company_id,
                 period_start=params.period_start,
                 period_end=params.period_end,
+                now=cutoff,
             )
         except EasyWeekSegmentUnavailable as exc:
             await _mark_run_failed(run_id, exc.reason)
@@ -369,9 +635,36 @@ async def run_preview(params: RunParams) -> CampaignRun:
                 candidate.source_booking_uuid = item.proof.booking_uuid
                 candidate.source_visits_total = item.proof.visits_total
                 candidate.source_visits_total_updated_at = item.proof.visits_total_updated_at
+                # In memory only, for §44.2's contact route during the live
+                # check. Never written to the recipient row — see
+                # `ClientCandidate.source_captured_contact`.
+                candidate.source_captured_contact = item.proof.captured_contact
             candidate.easyweek_zero_visit_source = item.zero_source
             candidates.append(candidate)
         source_meta = segment.safe_meta()
+
+        # §47.1: the live phase, between segmentation and persistence and with no
+        # session open. A locally proven candidate is still only PRELIMINARY —
+        # the counter in a webhook is a claim about a moment that has passed —
+        # so every one of them is re-proven against its own booking and its
+        # customer's complete booking history before the audience is written.
+        try:
+            history = await _verify_easyweek_candidates(
+                candidates,
+                company_id=params.company_id,
+                period_start=params.period_start,
+                period_end=params.period_end,
+                cutoff=cutoff,
+            )
+        except Exception:
+            # The live phase answers every provider failure with a reason on the
+            # row, so reaching here means a fault rather than a refusal. The run
+            # is marked failed instead of being left `running` forever, and
+            # nothing is published: an audience nobody verified must not become
+            # a snapshot just because the verifier itself broke.
+            await _mark_run_failed(run_id, "easyweek_campaign_history_check_failed")
+            raise
+        source_meta["live_history_check"] = history.safe_meta()
     else:
         # Фаза 2: Altegio CRM HTTP-запросы (без открытой транзакции БД)
         try:
@@ -387,6 +680,49 @@ async def run_preview(params: RunParams) -> CampaignRun:
         source_meta = {"discovery_source": "crm_api"}
 
     # Фаза 3: сохранить результаты (короткая транзакция)
+    #
+    # Atomic by construction — one transaction writes every recipient row, every
+    # counter, the source meta and the terminal status, so there is no state in
+    # which a snapshot exists without its totals. What this block adds is what
+    # happens when that transaction does NOT commit: a refusal, a lost
+    # connection or a cancelled task must not leave the run `running` for ever,
+    # and must not report success for rows nobody wrote. See
+    # `_settle_interrupted_preview`.
+    try:
+        return await _publish_preview(
+            run_id,
+            provider=provider,
+            params=params,
+            candidates=candidates,
+            source_meta=source_meta,
+        )
+    except asyncio.CancelledError:
+        # The task was cancelled, possibly mid-commit — the one place where the
+        # outcome is genuinely unknown, which is why this keeps its own reason
+        # rather than the generic cancellation one. The settlement reads the
+        # actual state and is shielded, so the cancellation that reached us does
+        # not also abort the read that decides the run's status.
+        await _settle_now(run_id, reason=PUBLICATION_ROLLED_BACK)
+        raise
+    except Exception:
+        settled = await _settle_interrupted_preview(run_id)
+        if settled is not None:
+            # The commit had landed before the failure reached us. The snapshot
+            # is published, so reporting a failure would be the false answer.
+            logger.warning("preview run_id=%d: publication committed despite a failure afterwards", run_id)
+            return settled
+        raise
+
+
+async def _publish_preview(
+    run_id: int,
+    *,
+    provider: str,
+    params: RunParams,
+    candidates: list[ClientCandidate],
+    source_meta: dict[str, object],
+) -> CampaignRun:
+    """The one short transaction that publishes a preview, or writes nothing."""
     async with SessionLocal() as session:
         async with session.begin():
             run = await session.get(CampaignRun, run_id)
