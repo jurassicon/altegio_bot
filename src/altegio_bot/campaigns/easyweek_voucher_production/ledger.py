@@ -1958,6 +1958,7 @@ async def claim_send(
     sender_phone_number_id: str | None = None,
     destination_phone: str | None = None,
     honour_stop: bool = False,
+    production_approval_id: int | None = None,
 ) -> ClaimOutcome:
     """Reserve the ONE delivery of this slot, and write its intent, before sending.
 
@@ -2018,6 +2019,7 @@ async def claim_send(
             session.add(
                 EasyWeekVoucherProductionBatchAttempt(
                     item_id=row.id,
+                    production_approval_id=production_approval_id,
                     intent_uuid=intent,
                     template_code=template_code,
                     meta_template_name=meta_template_name,

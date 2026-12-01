@@ -1,0 +1,127 @@
+"""Operator access to the authorisation captured alongside a primary DELIVER."""
+
+from __future__ import annotations
+
+from collections import Counter
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import and_, case, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from altegio_bot.models.models import (
+    EasyWeekVoucherFollowupSchedule as Schedule,
+)
+from altegio_bot.models.models import (
+    EasyWeekVoucherFollowupScheduleItem as Item,
+)
+from altegio_bot.models.models import (
+    EasyWeekVoucherFollowupSend as Send,
+)
+from altegio_bot.models.models import (
+    EasyWeekVoucherProductionBatch as Batch,
+)
+from altegio_bot.models.models import (
+    EasyWeekVoucherProductionBatchAttempt as Attempt,
+)
+from altegio_bot.models.models import (
+    EasyWeekVoucherProductionBatchItem as Source,
+)
+
+SCHEDULE_POLICY_VERSION: Final = "scheduled-v1"
+KARLSRUHE_ZONE: Final = ZoneInfo("Europe/Berlin")
+
+
+async def stop_schedule(
+    sessions: async_sessionmaker[AsyncSession], *, batch_id: int, schedule_id: int, principal: str
+) -> bool:
+    """Serialize cancellation and claims on the original batch. A spent POST keeps its outcome."""
+    async with sessions.begin() as db:
+        await db.scalar(select(Batch.id).where(Batch.id == batch_id).with_for_update())
+        schedule = await db.scalar(
+            select(Schedule).where(Schedule.id == schedule_id, Schedule.source_batch_id == batch_id).with_for_update()
+        )
+        if schedule is None:
+            return False
+        if schedule.stopped_at is None:
+            now = datetime.now(UTC)
+            schedule.stopped_at, schedule.stopped_by = now, principal
+            await db.execute(
+                update(Item)
+                .where(Item.schedule_id == schedule_id, Item.status.in_(("waiting", "checking")))
+                .values(
+                    status="stopped",
+                    reason_code="schedule_stopped",
+                    next_check_at=None,
+                    lease_token=None,
+                    checked_at=now,
+                )
+            )
+        return True
+
+
+async def schedule_reports(session: AsyncSession, *, batch_id: int) -> list[dict[str, Any]]:
+    """Read one consistent statement; expose positions and proof outcomes without customer identifiers."""
+    records = await session.execute(
+        select(
+            Schedule,
+            Item,
+            Source.slot,
+            case((and_(Attempt.id.is_not(None), Source.send_attempt_count == 1), Source.send_attempted_at)),
+            Send.status,
+            Send.attempt_count,
+            Send.reason_code,
+        )
+        .join(Item, Item.schedule_id == Schedule.id)
+        .join(Source, Source.id == Item.source_item_id)
+        .outerjoin(
+            Attempt,
+            and_(
+                Attempt.item_id == Source.id,
+                Attempt.intent_uuid == Source.outbound_intent_uuid,
+                Attempt.claimed_at == Source.send_attempted_at,
+                Attempt.batch_id == Schedule.source_batch_id,
+                Attempt.slot == Source.slot,
+                Attempt.production_approval_id == Schedule.production_approval_id,
+            ),
+        )
+        .outerjoin(Send, Send.schedule_item_id == Item.id)
+        .where(Schedule.source_batch_id == batch_id)
+        .order_by(Schedule.id, Source.slot)
+    )
+    reports: dict[int, dict[str, Any]] = {}
+    for schedule, item, slot, sent_at, outcome, attempts, send_reason in records:
+        if schedule.id not in reports:
+            reports[schedule.id] = {
+                "id": schedule.id,
+                "audience_mode": schedule.audience_mode,
+                "start_days": schedule.start_days,
+                "end_days": schedule.end_days,
+                "authorized_count": schedule.authorized_count,
+                "authorized_at": schedule.authorized_at.isoformat(),
+                "stopped_at": schedule.stopped_at.isoformat() if schedule.stopped_at else None,
+                "counters": Counter(),
+                "attempts": 0,
+                "rows": [],
+            }
+        report = reports[schedule.id]
+        report["counters"][item.status] += 1
+        report["attempts"] += attempts or 0
+        report["rows"].append(
+            {
+                "slot": slot,
+                "status": item.status,
+                "reason_code": item.reason_code or send_reason,
+                "checked_at": item.checked_at.astimezone(KARLSRUHE_ZONE).isoformat() if item.checked_at else None,
+                "opens_at": (sent_at + timedelta(days=schedule.start_days)).astimezone(KARLSRUHE_ZONE).isoformat()
+                if sent_at
+                else None,
+                "closes_at": (sent_at + timedelta(days=schedule.end_days)).astimezone(KARLSRUHE_ZONE).isoformat()
+                if sent_at
+                else None,
+                "attempts": attempts or 0,
+                "outcome": outcome,
+            }
+        )
+    return list(reports.values())

@@ -52,6 +52,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from altegio_bot.campaigns import easyweek_manual_batch
 from altegio_bot.campaigns.easyweek_campaign_period import campaign_period_label
 from altegio_bot.campaigns.easyweek_preview_history import HISTORY_CHECK_ABSENT_TEXT
+from altegio_bot.campaigns.easyweek_voucher_followup import schedule_authorisation as scheduling
 from altegio_bot.campaigns.easyweek_voucher_production import dispatch as dispatch_module
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
 from altegio_bot.campaigns.easyweek_voucher_production import operations as operations_module
@@ -124,6 +125,7 @@ CLIENT_NAME_PLACEHOLDER = "<Name der Kundin>"
 
 
 class PlanRequest(BaseModel):
+    schedule: scheduling.ScheduleSelection | None = None
     stage: str
     preview_run_id: int
     batch_id: int | None = None
@@ -134,6 +136,9 @@ class PlanRequest(BaseModel):
 
 
 class ConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirmed_followup_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     approval_id: int
     # What the operator agreed to for THIS stage. Compared against the stored
     # approval and then discarded: they prove a human said this count and this
@@ -361,6 +366,7 @@ async def api_plan(request: Request, payload: PlanRequest) -> JSONResponse:
         expected_recipient_count=payload.expected_recipient_count,
         approved_exposure_minor=payload.approved_exposure_minor,
         staffer_uuid_from_client=payload.staffer_uuid,
+        schedule=payload.schedule,
     )
     return JSONResponse(status_code=200 if offer.ready else 409, content=offer.as_safe_dict())
 
@@ -385,6 +391,7 @@ async def api_confirm(request: Request, payload: ConfirmRequest) -> JSONResponse
         confirmed_count=payload.confirmed_count,
         confirmed_amount_minor=payload.confirmed_amount_minor,
         executor_available=_executor_available,
+        confirmed_followup_digest=payload.confirmed_followup_digest,
     )
     body: dict[str, Any] = {
         "accepted": outcome.accepted,
@@ -1158,6 +1165,33 @@ function planFreeze() {{
     return _page(f"Подготовка рассылки #{preview_run_id}", body)
 
 
+def _scheduled_followup_inputs() -> str:
+    return """
+<div id="schedule-controls" class="mb-3 d-none" oninput="scheduleChanged()">
+  <label><input id="schedule-enabled" type="checkbox"> Запланировать follow-up</label>
+  <fieldset id="schedule-fields" class="mt-2 d-none" disabled>
+    <label>Группа
+      <select id="schedule-mode" class="form-select form-select-sm">
+        <option value="">Выберите группу</option>
+        <option value="delivered_unread">Доставлено, прочтение не подтверждено</option>
+        <option value="delivered_unread_or_read">Доставлено или прочитано</option>
+      </select>
+    </label>
+    <label>От, дней включительно
+      <input id="schedule-start" class="form-control form-control-sm" type="number" min="1" max="364" step="1">
+    </label>
+    <label>До, дней исключительно
+      <input id="schedule-end" class="form-control form-control-sm" type="number" min="2" max="365" step="1">
+    </label>
+    <div class="form-text">
+      Срок отсчитывается от исходной отправки каждому клиенту. Например, от 7 до 10 дней
+      означает, что сообщение можно отправить спустя 7 суток и до истечения 10 суток.
+      Обычный ответ клиента сохраняет возможность отправки. Отписка или запись её исключает.
+    </div>
+  </fieldset>
+</div>"""
+
+
 @router.get("/{batch_id}", response_class=HTMLResponse)
 async def page_mailing(request: Request, batch_id: int) -> str:
     """One mailing: stages, progress, per-recipient results, recovery."""
@@ -1204,10 +1238,7 @@ async def page_mailing(request: Request, batch_id: int) -> str:
   Preview <a href="/ops/campaigns/{preview_run_id}">#{preview_run_id}</a>.
   Период кампании — это волна, за которую положен ваучер, а не месяц отправки.
   <a href="/ops/voucher-mailings/report?batch_id={batch_id}">Компактный отчёт и записи после отправки</a>.
-  <!-- §46.6. The one way into the follow-up stage, and it leads to a PREVIEW:
-       there is no send for a repeat message in this version, and that page says
-       so in its own banner. Nothing here changes what this page can do. -->
-  <a href="/ops/voucher-mailings/{batch_id}/followup">Повторное сообщение: предпросмотр</a>.
+  <a href="/ops/voucher-mailings/{batch_id}/followup">Повторное сообщение: предпросмотр и расписания</a>.
 </p>
 {_issuer_banner()}
 {_readiness_block(await _readiness(schema_version))}
@@ -1223,6 +1254,7 @@ async def page_mailing(request: Request, batch_id: int) -> str:
   Каждый шаг подтверждается отдельно. Завершение одного шага не разрешает следующий,
   и кнопки, которая прошла бы их подряд, здесь нет.
 </p>
+{_scheduled_followup_inputs() if stop_is_terminal and scheduling.enabled() else ""}
 <div class="d-flex gap-2 flex-wrap mb-3">
   <button id="btn-stage-create" class="btn btn-outline-primary btn-sm" onclick="planStage('create', {{}})">
     Создать ваучеры…
@@ -1381,6 +1413,18 @@ function confirmSummary(offer) {
   } else if (stage === "deliver") {
     lines.push("Будет отправлено сообщений: " + t.stage_target_count + ".");
     lines.push("Одна попытка на получателя, повторной не будет.");
+    const rule = offer.approval && offer.approval.scheduled_followup;
+    if (rule) {
+      const group = rule.audience_mode === "delivered_unread" ?
+        "Доставлено, прочтение не подтверждено" : "Доставлено или прочитано";
+      lines.push("Автоматический follow-up. Группа — " + group + ".");
+      lines.push("Окно после исходной отправки каждому получателю — от " + rule.start_days +
+        " до " + rule.end_days + " суток, конец не включается.");
+      lines.push("Одним подтверждением вы разрешаете до " + rule.authorized_count +
+        " повторных сообщений. После проверки в срок фактическое число может быть нулевым.");
+      lines.push(rule.template_example);
+    }
+
   } else if (stage === "refund") {
     const slot = (t.target_slots && t.target_slots.length === 1) ? t.target_slots[0] : null;
     lines.push("Возврат " + moneyLabel(charged) + " — " +
@@ -1688,6 +1732,7 @@ function forgetOffer() {
 function offerStillFresh() {
   if (!OFFER || !OFFER.approval || !OFFER.targets) return false;
   if (OFFER_EPOCH !== COMPOSITION_EPOCH) return false;
+  if (OFFER_STAGE === "deliver") return scheduleMatchesOffer(OFFER);
   if (OFFER_STAGE !== "freeze") return true;
   return COMPOSITION !== null && COMPOSITION_FREEZABLE && !COMPOSITION_STALE;
 }
@@ -1894,6 +1939,34 @@ function prefillApprovalFields(data) {
   }
 }
 
+function scheduleChanged() {
+  const enabled = document.getElementById("schedule-enabled").checked;
+  const fields = document.getElementById("schedule-fields");
+  fields.disabled = !enabled;
+  fields.classList.toggle("d-none", !enabled);
+  forgetOffer();
+}
+
+function scheduleSelection() {
+  const optIn = document.getElementById("schedule-enabled");
+  if (!optIn || !optIn.checked) return null;
+  return {
+    audience_mode: document.getElementById("schedule-mode").value,
+    start_days: Number(document.getElementById("schedule-start").value),
+    end_days: Number(document.getElementById("schedule-end").value)
+  };
+}
+
+function scheduleMatchesOffer(offer) {
+  const selected = scheduleSelection();
+  const rule = offer.approval && offer.approval.scheduled_followup;
+  if (!selected || !rule) return !selected && !rule;
+  return selected.audience_mode === rule.audience_mode && selected.start_days === rule.start_days &&
+    selected.end_days === rule.end_days && rule.authorized_count === offer.targets.stage_target_count &&
+    /^[0-9a-f]{64}$/.test(rule.confirmation_digest) && typeof rule.template_example === "string" &&
+    rule.template_example.length > 0;
+}
+
 async function planStage(stage, options) {
   /* Preparing a step is a competing action, so it takes the same lock a check does.
      Without it an operator could re-read the audience while a freeze plan was still
@@ -1905,6 +1978,19 @@ async function planStage(stage, options) {
   const epoch = COMPOSITION_EPOCH;
   const payload = {stage: stage, preview_run_id: PREVIEW_RUN_ID};
   if (BATCH_ID !== null) payload.batch_id = BATCH_ID;
+  if (stage === "deliver") {
+    const selection = scheduleSelection();
+    if (selection) {
+      if (!selection.audience_mode || !Number.isInteger(selection.start_days) ||
+          !Number.isInteger(selection.end_days) || selection.start_days < 1 ||
+          selection.end_days <= selection.start_days || selection.end_days > 365) {
+        forgetOffer();
+        setAlert("warning", "Выберите группу и окно от 1 до 365 суток. Конец должен быть позже начала.");
+        return;
+      }
+      payload.schedule = selection;
+    }
+  }
   if (options && options.slot !== undefined) payload.slot = options.slot;
   if (options && options.count !== undefined) {
     payload.expected_recipient_count = options.count;
@@ -1970,6 +2056,11 @@ function renderOffer(stage, result, options, epoch) {
       markCompositionStale("Состав изменился после проверки. Проверьте список заново.");
       return;
     }
+  }
+  if (stage === "deliver" && (!data.targets || !scheduleMatchesOffer(data))) {
+    forgetOffer();
+    setAlert("warning", "Условия автоматического follow-up изменились. Подготовьте отправку заново.");
+    return;
   }
   OFFER = data;
   /* What this offer is for, and which state it belongs to. Both are read again
@@ -2427,7 +2518,9 @@ async function confirmStage() {
   const result = await postJson("/ops/voucher-mailings/api/confirm", {
     approval_id: OFFER.approval.approval_id,
     confirmed_count: OFFER.targets.stage_target_count,
-    confirmed_amount_minor: OFFER.targets.stage_amount_minor
+    confirmed_amount_minor: OFFER.targets.stage_amount_minor,
+    ...(OFFER.approval.scheduled_followup ?
+      {confirmed_followup_digest: OFFER.approval.scheduled_followup.confirmation_digest} : {})
   });
   /* The approval is spent either way, so the offer is dropped before anything
      else: a second press must not be able to send the same id again. The server
@@ -2557,6 +2650,10 @@ async function loadRecipients() {
 function reasonLabel(reason) {
   /* §45.4: the term belongs to EasyWeek, so the only validity answer left is the
      provider having said this voucher is unusable. */
+  if (reason === "followup_schedule_disabled") return "Автоматический follow-up отключён";
+  if (reason === "followup_schedule_rule_unconfirmed") return "Правило follow-up требует нового подтверждения";
+  if (reason === "followup_schedule_source_unproven") return "Исходный состав для расписания не подтверждён";
+  if (reason === "followup_schedule_slot_already_authorized") return "Для этих позиций расписание уже подтверждено";
   if (reason === "voucher_production_voucher_expired") {
     return "EasyWeek сообщает, что ваучер недействителен — отправка закрыта";
   }
@@ -2962,6 +3059,8 @@ function renderStatus(state) {
    an enabled button they should not have gets a refusal, not an effect. */
 function applyStageAvailability(state) {
   const next = nextAction(state);
+  const schedule = document.getElementById("schedule-controls");
+  if (schedule) schedule.classList.toggle("d-none", next !== "deliver");
   for (const stage of ["create", "pay", "deliver"]) {
     const button = document.getElementById("btn-stage-" + stage);
     if (button) button.disabled = next !== stage;

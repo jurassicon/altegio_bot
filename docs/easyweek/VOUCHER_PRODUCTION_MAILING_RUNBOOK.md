@@ -2159,3 +2159,63 @@ The operator-visible corrections are:
   counters and the stop button appear without a reload, and the stop button
   addresses that run. A confirmation whose answer is lost is read back from the
   durable state; it never resends.
+
+## 19. Scheduling one follow-up with a new Karlsruhe voucher mailing
+
+Deploy with `EASYWEEK_VOUCHER_FOLLOWUP_SCHEDULER_ENABLED=false`. Verify the
+effective values separately in the API and the dedicated follow-up executor.
+Editing an env file takes effect when a container is recreated. A later
+deployment can therefore apply a value that is already true on disk. Review the
+historical refusal dry-run, any source gaps, the primary send route and signed
+receipt evidence before enabling this mode. Enabling the scheduler requires
+the separate send permission and a configured dedicated executor as in §18.
+
+In Ops, open the new Karlsruhe batch and prepare DELIVER. To authorise a repeat,
+check the scheduling option, select the audience and enter the opening and
+closing offsets (whole days, 1 ≤ start < end ≤ 365). Review the template, maximum
+recipient count and window before confirming DELIVER. To send only the original
+vouchers, leave the option unchecked. An eligible slot can receive its repeat
+automatically after its own opening time. There is no second confirmation.
+
+Open the batch's follow-up page to see the schedule. Slot windows appear once the
+source attempt has a time. Times include the Karlsruhe offset. Read the status,
+reason, spent attempts and provider outcome separately. A customer saying
+“Danke” may still get a follow-up; STOP, a new booking or an active future
+booking blocks it. A closed window stays closed across downtime. Use the schedule
+stop control to cancel the remaining positions, including before a first run.
+The stop control remains available when sending is disabled. A terminal stop also
+closes the covered source positions to manual follow-up. Read the stored
+attempt outcome after any interruption. When a provider requests a pause,
+checks on other Karlsruhe schedules also wait. The closing time of each
+position stays fixed.
+
+A pending read receipt or failure for a relevant WhatsApp message can also put a
+position on hold. The executor checks again after the inbox worker has processed
+the event, while the position's window is open. In the narrow audience, a
+confirmed read then excludes the position. In the broader audience, the other
+eligibility checks still apply.
+
+An authenticated GET to `/ops/voucher-mailings/{batch_id}/followup/status`
+returns the same schedule information. For database diagnostics, run the following
+in a read-only transaction on the intended database. It returns counts without
+phones, client or provider message IDs, message contents or credentials.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '5s';
+SELECT s.id, s.source_batch_id, s.audience_mode, s.start_days, s.end_days,
+       s.authorized_count, s.stopped_at, i.status, count(*) AS positions,
+       coalesce(sum(f.attempt_count), 0) AS spent_attempts
+FROM easyweek_voucher_followup_schedules s
+JOIN easyweek_voucher_followup_schedule_items i ON i.schedule_id = s.id
+LEFT JOIN easyweek_voucher_followup_sends f ON f.schedule_item_id = i.id
+GROUP BY s.id, i.status
+ORDER BY s.id DESC, i.status;
+ROLLBACK;
+```
+
+To suspend future automatic claims, disable the scheduler flag. To stop a
+specific authorisation permanently, use its stop control. A spent attempt is
+never reset for a retry. The schema downgrade refuses to erase schedules or
+a live primary offer carrying an automatic rule; keep the additive schema
+when disabling the feature after real use.

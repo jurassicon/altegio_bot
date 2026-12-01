@@ -489,8 +489,8 @@ async def test_the_section_exposes_exactly_the_five_followup_routes(session_make
     makes it useful in both directions: a sixth endpoint, a GET that gained a
     POST, or a path that quietly started executing something fails here. The
     preview-only inventory this replaced was the PR-22.2 contract; PR-22.3 adds
-    the plan, the confirmation, the stop and the read-only status, and nothing
-    more.
+    the plan, confirmation, run stop and read-only status. Scheduled primary
+    deliveries additionally support a terminal schedule stop.
     """
     from altegio_bot.main import app
 
@@ -506,6 +506,7 @@ async def test_the_section_exposes_exactly_the_five_followup_routes(session_make
         "/ops/voucher-mailings/{batch_id}/followup/confirm": ["POST"],
         "/ops/voucher-mailings/{batch_id}/followup/stop": ["POST"],
         "/ops/voucher-mailings/{batch_id}/followup/status": ["GET"],
+        "/ops/voucher-mailings/{batch_id}/followup/schedules/{schedule_id}/stop": ["POST"],
     }
     # Everything that can start work is a POST, and the two reads are reads.
     for path, methods in followup_routes.items():

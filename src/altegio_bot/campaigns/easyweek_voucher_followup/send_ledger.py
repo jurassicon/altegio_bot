@@ -81,7 +81,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from altegio_bot.campaigns.easyweek_voucher_followup import preview as preview_module
@@ -102,6 +102,7 @@ from altegio_bot.models.models import (
     FOLLOWUP_RUN_RUNNING,
     FOLLOWUP_RUN_STOPPED,
     FOLLOWUP_RUN_TERMINAL,
+    FOLLOWUP_SEND_BLOCKING_STATUSES,
     FOLLOWUP_SEND_CLAIMED,
     FOLLOWUP_SEND_PLANNED,
     FOLLOWUP_SEND_SKIPPED,
@@ -110,6 +111,8 @@ from altegio_bot.models.models import (
     EasyWeekVoucherFollowupApproval,
     EasyWeekVoucherFollowupPreviewRow,
     EasyWeekVoucherFollowupRun,
+    EasyWeekVoucherFollowupSchedule,
+    EasyWeekVoucherFollowupScheduleItem,
     EasyWeekVoucherFollowupSend,
     EasyWeekVoucherProductionBatch,
 )
@@ -583,6 +586,18 @@ async def unsendable_source_items(
         # spent attempt of another row of the same person.
         if found.get(int(item_id)) != ids.TERMINALLY_STOPPED:
             found[int(item_id)] = reason
+    stopped = await session.scalars(
+        select(EasyWeekVoucherFollowupScheduleItem.source_item_id)
+        .join(
+            EasyWeekVoucherFollowupSchedule,
+            EasyWeekVoucherFollowupSchedule.id == EasyWeekVoucherFollowupScheduleItem.schedule_id,
+        )
+        .where(
+            EasyWeekVoucherFollowupSchedule.source_batch_id == int(source_batch_id),
+            EasyWeekVoucherFollowupSchedule.stopped_at.is_not(None),
+        )
+    )
+    found.update((int(item_id), ids.TERMINALLY_STOPPED) for item_id in stopped)
     return found
 
 
@@ -1457,6 +1472,8 @@ class GuardVerdict:
 
     eligible: bool
     reason: str | None = None
+    group_code: str | None = None
+    unknown: bool = False
 
 
 @dataclass(frozen=True)
@@ -1470,6 +1487,59 @@ class ClaimOutcome:
     # True when the refusal is the run's terminal stop, which the executor reads
     # as "stop the whole run" rather than "skip this row".
     stopped: bool = False
+    unknown: bool = False
+
+
+async def occupied_reason(session: AsyncSession, row: EasyWeekVoucherFollowupSend) -> str | None:
+    """Check all three one-attempt keys under the source batch lock."""
+    status = await session.scalar(
+        select(EasyWeekVoucherFollowupSend.status)
+        .where(
+            EasyWeekVoucherFollowupSend.status.in_(FOLLOWUP_SEND_BLOCKING_STATUSES),
+            or_(
+                and_(
+                    EasyWeekVoucherFollowupSend.source_batch_id == row.source_batch_id,
+                    or_(
+                        EasyWeekVoucherFollowupSend.source_slot == row.source_slot,
+                        EasyWeekVoucherFollowupSend.easyweek_customer_uuid == row.easyweek_customer_uuid,
+                    ),
+                ),
+                EasyWeekVoucherFollowupSend.source_entitlement_digest == row.source_entitlement_digest,
+            ),
+        )
+        .limit(1)
+    )
+    if status is None:
+        return None
+    return ids.TERMINALLY_STOPPED if status == FOLLOWUP_SEND_STOPPED else ids.ATTEMPT_ALREADY_USED
+
+
+async def spend_attempt(
+    session: AsyncSession,
+    row: EasyWeekVoucherFollowupSend,
+    *,
+    moment: datetime,
+    sender_digest: str,
+    recipient_digest: str,
+    consent_fingerprint: str,
+) -> ClaimOutcome:
+    """Shared durable attempt boundary. Caller owns header, consent and authorization locks."""
+    reason = await occupied_reason(session, row)
+    if reason:
+        return ClaimOutcome(False, reason)
+    intent = uuid_module.uuid4()
+    row.status = FOLLOWUP_SEND_CLAIMED
+    row.attempt_count = 1
+    row.intent_uuid = intent
+    row.claimed_at = moment
+    row.reason_code = None
+    row.sender_digest = sender_digest
+    row.recipient_digest = recipient_digest
+    row.consent_fingerprint = consent_fingerprint
+    row.updated_at = moment
+    session.add(row)
+    await session.flush()
+    return ClaimOutcome(True, None, send_id=int(row.id), intent_uuid=str(intent))
 
 
 async def claim_send(
@@ -1572,7 +1642,7 @@ async def claim_send(
                     .execution_options(populate_existing=True)
                 )
             ).scalar_one_or_none()
-            if row is None or int(row.run_id) != int(run_id):
+            if row is None or row.run_id != int(run_id):
                 return ClaimOutcome(False, ids.APPROVAL_UNKNOWN)
             if row.status != FOLLOWUP_SEND_PLANNED:
                 # Somebody else already accounted for this attempt: another
@@ -1601,18 +1671,28 @@ async def claim_send(
                 if not verdict.eligible:
                     return ClaimOutcome(False, verdict.reason or ids.CONSENT_MOVED)
 
-            intent = uuid_module.uuid4()
-            row.status = FOLLOWUP_SEND_CLAIMED
-            row.attempt_count = 1
-            row.intent_uuid = intent
-            row.claimed_at = moment
-            row.reason_code = None
-            row.sender_digest = str(sender_digest)
-            row.recipient_digest = str(recipient_digest)
-            row.consent_fingerprint = guard.fingerprint
-            row.updated_at = moment
-            await session.flush()
-            return ClaimOutcome(True, None, send_id=int(row.id), intent_uuid=str(intent))
+            schedule_stopped = await session.scalar(
+                select(EasyWeekVoucherFollowupScheduleItem.id)
+                .join(
+                    EasyWeekVoucherFollowupSchedule,
+                    EasyWeekVoucherFollowupSchedule.id == EasyWeekVoucherFollowupScheduleItem.schedule_id,
+                )
+                .where(
+                    EasyWeekVoucherFollowupScheduleItem.source_item_id == row.source_item_id,
+                    EasyWeekVoucherFollowupSchedule.stopped_at.is_not(None),
+                )
+                .limit(1)
+            )
+            if schedule_stopped is not None:
+                return ClaimOutcome(False, ids.TERMINALLY_STOPPED)
+            return await spend_attempt(
+                session,
+                row,
+                moment=moment,
+                sender_digest=str(sender_digest),
+                recipient_digest=str(recipient_digest),
+                consent_fingerprint=guard.fingerprint,
+            )
 
 
 async def record_send_outcome(

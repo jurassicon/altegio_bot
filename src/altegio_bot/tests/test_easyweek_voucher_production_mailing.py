@@ -3164,7 +3164,7 @@ async def test_the_production_scope_is_not_pinned_to_one_row(session_maker):
 
 
 async def test_the_altegio_path_is_untouched(session_maker):
-    """This phase's tables reference only the shared campaign tables."""
+    """Primary voucher FKs stay inside the voucher domain and shared campaign tables."""
     production_tables = {
         "easyweek_voucher_production_batches",
         "easyweek_voucher_production_batch_items",
@@ -3175,18 +3175,27 @@ async def test_the_altegio_path_is_untouched(session_maker):
             (
                 await session.execute(
                     text(
-                        "SELECT tc.table_name, ccu.table_name AS target "
+                        "SELECT tc.table_name, kcu.column_name, ccu.table_name AS target, ccu.column_name "
                         "FROM information_schema.table_constraints tc "
+                        "JOIN information_schema.key_column_usage kcu "
+                        "  ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema "
                         "JOIN information_schema.constraint_column_usage ccu "
-                        "  ON tc.constraint_name = ccu.constraint_name "
+                        "  ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema "
                         "WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_name = ANY(:names)"
                     ),
                     {"names": list(production_tables)},
                 )
             ).all()
         )
-    targets = {row[1] for row in rows}
-    assert targets <= {"campaign_runs", "campaign_recipients"} | production_tables
+    allowed_targets = {"campaign_runs", "campaign_recipients"} | production_tables
+    assert {tuple(row) for row in rows if row[2] not in allowed_targets} == {
+        (
+            "easyweek_voucher_production_batch_attempts",
+            "production_approval_id",
+            "easyweek_voucher_production_approvals",
+            "id",
+        )
+    }
 
 
 # ===========================================================================

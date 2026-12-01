@@ -3546,3 +3546,24 @@ async def test_a_sender_disabled_during_the_claim_wait_is_excluded_without_spend
     assert rows[1].status == "skipped"
     assert rows[1].reason_code == "followup_sender_unproven"
     assert int(rows[1].attempt_count) == 0
+
+
+async def test_scheduling_upgrade_preserves_old_source_attempt_without_authorizing_it(disposable_database: str):
+    from altegio_bot.tests.test_easyweek_voucher_production_migration import _fetch
+
+    upgraded = _alembic(disposable_database, "upgrade", "d4a1c6b87e03")
+    assert upgraded.returncode == 0, upgraded.stderr
+    batch, item = await _seed_one_attempt(disposable_database)
+    upgraded = _alembic(disposable_database, "upgrade", "head")
+    assert upgraded.returncode == 0, upgraded.stderr
+    assert await _fetch(
+        disposable_database,
+        "SELECT batch_id, item_id, production_approval_id FROM easyweek_voucher_production_batch_attempts",
+    ) == [(batch, item, None)]
+    assert await _fetch(disposable_database, "SELECT count(*) FROM easyweek_voucher_followup_schedules") == [(0,)]
+    assert await _fetch(disposable_database, "SELECT count(*) FROM easyweek_voucher_followup_schedule_items") == [(0,)]
+    downgraded = _alembic(disposable_database, "downgrade", "d4a1c6b87e03")
+    assert downgraded.returncode == 0, downgraded.stderr
+    assert await _fetch(disposable_database, "SELECT item_id FROM easyweek_voucher_production_batch_attempts") == [
+        (item,)
+    ]

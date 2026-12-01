@@ -131,6 +131,16 @@ class ScriptError(RuntimeError):
     """Expected configuration/API error with a user-safe message."""
 
 
+class MetaTemplateRateLimited(ScriptError):
+    """HTTP 429. Only the provider's parsed waiting time can leave the client."""
+
+    def __init__(self, message: str, *, retry_after: str | None) -> None:
+        from altegio_bot.easyweek_client import _parse_retry_after
+
+        super().__init__(message)
+        self.retry_after_seconds = _parse_retry_after(retry_after)
+
+
 class TemplateStatus(StrEnum):
     """Outcome of inspecting one source template."""
 
@@ -841,6 +851,10 @@ class MetaTemplateClient:
                 message = "; ".join(details)
         except ValueError:
             pass
+        if response.status_code == 429:
+            raise MetaTemplateRateLimited(
+                f"cannot {operation}: {message}", retry_after=response.headers.get("Retry-After")
+            )
         raise ScriptError(f"cannot {operation}: {message}")
 
 

@@ -69,6 +69,7 @@ from altegio_bot.campaigns.easyweek_voucher_followup.identity import (
     SENDER_UNPROVEN,
     TEMPLATE_UNPROVEN,
 )
+from altegio_bot.campaigns.easyweek_voucher_followup.schedule_authorisation import enabled as scheduling_enabled
 from altegio_bot.campaigns.easyweek_voucher_production.operations import OpsPrincipal
 from altegio_bot.easyweek_client import EasyWeekClient, EasyWeekConfigError
 from altegio_bot.models.models import (
@@ -803,95 +804,22 @@ async def execute_run(
                 reasons.append(claim.reason or ids.CONSENT_MOVED)
                 continue
 
-            # Past the boundary. This recipient's one extra attempt is spent
-            # whatever happens from here, and nothing may try again.
             attempted += 1
-            # The raw sender id for THIS request, read now rather than cached at
-            # the start of the run: the per-row re-check above just proved the
-            # sender is active and still digests to the frozen route, and this
-            # reads the value that proof was about. ``None`` cannot happen after
-            # that proof; it is handled as an unknown rather than asserted,
-            # because the attempt is already spent.
-            row_sender_id = await _active_sender_id(
+            status, reason, requests = await deliver_claimed(
                 session_maker,
+                carrier=carrier,
                 company_id=run.company_id,
-                expected_digest=contract.sender_digest,
+                contract=contract,
+                verdict=verdict,
+                send_id=send_id,
+                now=now,
             )
-            if row_sender_id is None:
-                await ledger.record_send_outcome(
-                    session_maker,
-                    send_id=send_id,
-                    status=FOLLOWUP_SEND_UNKNOWN,
-                    reason_code=SENDER_UNPROVEN,
-                    now=now(),
-                )
-                unknown += 1
-                reasons.append(SENDER_UNPROVEN)
-                continue
-            params = verdict.params()
-            try:
-                async with carrier.sender() as sender:
-                    meta_requests += 1
-                    answer = await sender.send_voucher_template(
-                        phone_number_id=row_sender_id,
-                        to_e164=verdict.address,
-                        template_name=contract.meta_template_name,
-                        language=contract.template_language,
-                        params=params,
-                    )
-            except Exception:  # noqa: BLE001 - an unknown is the honest outcome
-                # The request may have left this process. Never a retry.
-                logger.exception("followup_send: transport failure for run=%s slot=%s — UNKNOWN", run.id, slot)
-                await ledger.record_send_outcome(
-                    session_maker,
-                    send_id=send_id,
-                    status=FOLLOWUP_SEND_UNKNOWN,
-                    reason_code=ids.META_UNKNOWN,
-                    now=now(),
-                )
-                unknown += 1
-                reasons.append(ids.META_UNKNOWN)
-                continue
-            finally:
-                del params
-
-            if answer.outcome == DELIVERY_ACCEPTED and answer.provider_message_id:
-                await ledger.record_send_outcome(
-                    session_maker,
-                    send_id=send_id,
-                    status=FOLLOWUP_SEND_ACCEPTED,
-                    reason_code=None,
-                    provider_message_id=answer.provider_message_id,
-                    http_status=answer.http_status,
-                    now=now(),
-                )
-                accepted += 1
-            elif answer.outcome == DELIVERY_REJECTED:
-                # Meta refused the request itself. The attempt is still spent:
-                # §46.7 allows one extra message for the lifetime of the row,
-                # and a rejection does not re-open it.
-                await ledger.record_send_outcome(
-                    session_maker,
-                    send_id=send_id,
-                    status=FOLLOWUP_SEND_REJECTED,
-                    reason_code=ids.META_REJECTED,
-                    http_status=answer.http_status,
-                    now=now(),
-                )
-                rejected += 1
-                reasons.append(ids.META_REJECTED)
-            else:
-                await ledger.record_send_outcome(
-                    session_maker,
-                    send_id=send_id,
-                    status=FOLLOWUP_SEND_UNKNOWN,
-                    reason_code=ids.META_UNKNOWN,
-                    provider_message_id=answer.provider_message_id,
-                    http_status=answer.http_status,
-                    now=now(),
-                )
-                unknown += 1
-                reasons.append(ids.META_UNKNOWN)
+            meta_requests += requests
+            accepted += int(status == FOLLOWUP_SEND_ACCEPTED)
+            rejected += int(status == FOLLOWUP_SEND_REJECTED)
+            unknown += int(status == FOLLOWUP_SEND_UNKNOWN)
+            if reason:
+                reasons.append(reason)
 
     outcome = "stopped" if stopped else ("sent" if attempted else "nothing_to_do")
     report = RunReport(
@@ -928,6 +856,62 @@ async def execute_run(
         meta_requests,
     )
     return report
+
+
+async def deliver_claimed(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    carrier: Transports,
+    company_id: int,
+    contract: recheck_module.SendContract,
+    verdict: recheck_module.RowRecheck,
+    send_id: int,
+    now: Callable[[], datetime],
+    expires_at: datetime | None = None,
+) -> tuple[str, str | None, int]:
+    """One non-retrying POST after the durable claim; shared by both authorizations."""
+    sender_id = await _active_sender_id(session_maker, company_id=company_id, expected_digest=contract.sender_digest)
+    status, reason, requests = FOLLOWUP_SEND_UNKNOWN, SENDER_UNPROVEN, 0
+    message_id = http_status = None
+    if sender_id is not None:
+        reason = ids.META_UNKNOWN
+        answer = None
+        try:
+            async with carrier.sender() as sender:
+                if contract.scheduled and not scheduling_enabled():
+                    reason = ids.SEND_DISABLED
+                elif expires_at is not None and now() >= expires_at:
+                    # No POST began, but the durable claim is irrevocable.
+                    reason = "followup_expired_before_post"
+                else:
+                    requests = 1
+                    answer = await sender.send_voucher_template(
+                        phone_number_id=sender_id,
+                        to_e164=verdict.address,
+                        template_name=contract.meta_template_name,
+                        language=contract.template_language,
+                        params=verdict.params(),
+                    )
+        except Exception:  # noqa: BLE001 - a transport exception may follow transmission
+            logger.warning("followup transport returned no result for send=%s", send_id)
+        if answer is not None:
+            http_status = answer.http_status
+            message_id = answer.provider_message_id
+            if answer.outcome == DELIVERY_ACCEPTED and message_id:
+                status, reason = FOLLOWUP_SEND_ACCEPTED, None
+            elif answer.outcome == DELIVERY_REJECTED:
+                status, reason, message_id = FOLLOWUP_SEND_REJECTED, ids.META_REJECTED, None
+
+    await ledger.record_send_outcome(
+        session_maker,
+        send_id=send_id,
+        status=status,
+        reason_code=reason,
+        provider_message_id=message_id,
+        http_status=http_status,
+        now=now(),
+    )
+    return status, reason, requests
 
 
 async def _active_sender_id(

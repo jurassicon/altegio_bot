@@ -356,7 +356,7 @@ async def record_followup_callback(
             "authenticity": INBOUND_AUTHENTICITY_SIGNED if signature_verified else INBOUND_AUTHENTICITY_UNVERIFIED,
             "match_state": match_state,
             "send_id": int(row.id),
-            "run_id": int(row.run_id),
+            "run_id": row.run_id,
             "source_batch_id": int(row.source_batch_id),
             "source_slot": int(row.source_slot),
             "provider_message_id": provider_message_id,
@@ -529,7 +529,7 @@ async def bind_unmatched_locked(
         if conflict is None and after_success:
             conflict = CONFLICT_AFTER_SUCCESS
         fact.send_id = int(send_row.id)
-        fact.run_id = int(send_row.run_id)
+        fact.run_id = send_row.run_id
         fact.source_batch_id = int(send_row.source_batch_id)
         fact.source_slot = int(send_row.source_slot)
         fact.updated_at = now

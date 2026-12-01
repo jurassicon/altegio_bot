@@ -2,11 +2,11 @@
 
 This is the tracked contract for the follow-up **send**: how one extra WhatsApp
 message per recipient of an original production voucher mailing is authorised,
-executed exactly once, recorded and stopped.
+attempted at most once, recorded and stopped.
 
 It describes what is now true in the code. It is **not** a statement that a
 follow-up may be sent on a production audience: the send has its own fence, it
-is closed by default, and §11 below lists the prerequisites that are not
+is closed by default, and §13 below lists the prerequisites that are not
 satisfied.
 
 Read with `VOUCHER_FOLLOWUP_PREVIEW_CONTRACT.md` (PR-22.2, the proposal this
@@ -17,6 +17,8 @@ the original mailing is operated, and §18 there for this one's operation) and
 prove).
 
 ---
+
+Section 14 covers the separate opt-in captured during primary DELIVER. Sections 1–13 describe manual follow-up.
 
 ## 1. The four steps, and why they are four
 
@@ -592,3 +594,60 @@ Before this is used on a production audience, in this order:
 
 Production access, including read-only, needs permission for the specific
 operation. Development does not grant it, and neither does this document.
+
+## 14. Optional scheduled follow-up for a new Karlsruhe DELIVER
+
+The four steps above still govern manual runs. A new primary DELIVER can also
+carry a separate, explicit permission for one future message per offered slot.
+The operator selects a filter and two offsets in days and confirms the displayed
+maximum. The primary approval, source positions, operator, sender, template digest
+and policy version bind this permission. Confirmation creates the schedule and its
+positions in the same transaction as the primary operation. A different DELIVER
+sending the same slot cannot spend the first operation's permission.
+
+| Filter | Evidence at the final check |
+| --- | --- |
+| Delivered without confirmed read | Signed delivery on the exact original message and route, with no recorded read. A later read removes this position. |
+| Delivered or read | The first group plus a proven read. A change from delivered to read still permits at most one attempt. |
+
+A read timestamp without supporting proof cannot qualify for either group. Neither
+an ordinary incoming reply nor Meta acceptance establishes delivery. In the
+scheduled mode a reply such as “Danke” permits the check to continue. The existing
+global opt-out projection and final consent boundary still apply. An unclassified
+inbound message that could be a refusal holds the slot. A confirmed opt-out,
+including STOP or СТОП, vetoes sending. A manual confirmation retains its reply veto.
+
+The scheduled check also reads unprocessed WhatsApp status events, including
+events accepted before an upgrade. A queued read on the original message or a
+queued failure on that customer's exact source or earlier voucher message holds
+the position until the inbox worker settles the evidence. Signed delivery alone
+cannot override a pending read. A failed inbox task keeps the hold until resolved.
+An explicit foreign route or recipient is disregarded. Failing to prove the
+check within its per-recipient limits leaves the position waiting.
+Ingress and the final claim use ordered message locks after their consent locks.
+A callback accepted before the claim takes effect before spending the attempt.
+Once claimed, a later callback cannot retract a POST already in progress.
+
+For both filters the send checks the current sender and UUID, original voucher,
+approved German template and complete booking evidence across the configured
+workspace. A booking made after the source attempt, even if cancelled later,
+or an active future booking excludes the customer. The original earned visit
+alone is allowed. For a previous send, a proven permanent Meta failure on the
+same customer, sender and recipient is a veto; conflicting or unclassified
+attributable evidence is insufficient. The primary mailing's delivery and read
+statistics remain historical facts.
+
+The executor derives each window from that position's original attempt, in elapsed
+24-hour days. Start is inclusive, end exclusive. Pending positions survive restarts
+within their windows. Safe reads can be repeated before spending an attempt.
+The executor persists a provider's Retry-After for the shared Karlsruhe integration.
+It observes the pause across positions, schedules and restarts, including when
+the operator stops the schedule that received the response. Each window still
+expires at its original closing time.
+A committed claim uses the same unique slot, customer and entitlement constraints
+as a manual send. After a crash or an ambiguous POST, the attempt remains spent.
+A signed late callback can still update its delivery outcome. The operator can
+stop a schedule before any attempt. A stop cannot retract an already started POST.
+
+Existing batches and old DELIVER approvals do not acquire a schedule on upgrade.
+The operator runbook §19 covers the additional default-off switch and diagnostics.
