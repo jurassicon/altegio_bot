@@ -933,15 +933,21 @@ async def test_the_form_prefills_an_old_runs_month_rather_than_the_day_before(ht
             await session.flush()
             run_id = run.id
 
+    detail = await http_client.get(f"/ops/campaigns/runs/{run_id}")
+    assert detail.status_code == 200
+    # Use this run's actual API response. Start on a different month so
+    # the form's defaults can never pass as its saved period.
     driver = """
+RUN = %s;
+preset({"f-period-start": "2026-11-01", "f-period-end": "2026-11-30"});
 await boot();
-await settle();
-emit({start: el("f-period-start").value, end: el("f-period-end").value});
-"""
+emit(state());
+""" % json.dumps(detail.json())
     answer = _run_node(await _browser(http_client, f"?from_preview={run_id}"), driver)
 
-    assert answer["start"] == "2026-10-01"
-    assert answer["end"] == "2026-10-31"
+    assert answer["previewRunId"] == run_id
+    assert answer["periodStart"] == "2026-10-01"
+    assert answer["periodEnd"] == "2026-10-31"
 
 
 # ===========================================================================
