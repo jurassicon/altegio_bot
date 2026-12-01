@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 import pytest
 from sqlalchemy import func, select
 
-from altegio_bot.campaigns.easyweek_voucher_followup import failure_policy, scheduled_dispatch
+from altegio_bot.campaigns.easyweek_voucher_followup import failure_policy, scheduled_dispatch, send_identity
 from altegio_bot.campaigns.easyweek_voucher_followup import followup_template_contract as message
 from altegio_bot.campaigns.easyweek_voucher_followup import schedule as schedule_policy
 from altegio_bot.campaigns.easyweek_voucher_followup import schedule_authorisation as scheduling
@@ -151,18 +152,21 @@ async def test_disabled_or_wrong_stage_or_invalid_schedule_cannot_create_an_offe
     assert ordinary.json()["approval"]["scheduled_followup"] is None
 
 
-async def confirm_delivery(ui_client, payload):
-    offer = await ui_client.post(PLAN_URL, json=payload)
-    assert offer.status_code == 200, offer.text
-    approval = offer.json()["approval"]
+def _confirmation(approval):
     rule = approval["scheduled_followup"]
-    data = {
+    return {
         "approval_id": approval["approval_id"],
         "confirmed_count": approval["stage_target_count"],
         "confirmed_amount_minor": approval["stage_amount_minor"],
         "confirmed_followup_digest": rule["confirmation_digest"] if rule else None,
     }
-    result = await ui_client.post(CONFIRM_URL, json=data)
+
+
+async def confirm_delivery(ui_client, payload):
+    offer = await ui_client.post(PLAN_URL, json=payload)
+    assert offer.status_code == 200, offer.text
+    approval = offer.json()["approval"]
+    result = await ui_client.post(CONFIRM_URL, json=_confirmation(approval))
     assert result.status_code == 200 and result.json()["created"], result.text
     return approval["approval_id"]
 
@@ -315,3 +319,128 @@ async def test_later_primary_deliver_cannot_activate_a_different_expired_approva
         (report,) = await schedule_policy.schedule_reports(db, batch_id=item.batch_id)
         (row,) = report["rows"]
         assert (row["status"], row["reason_code"]) == ("unknown", scheduled_dispatch.AUTH_CHANGED)
+
+
+async def _expire_primary(session_maker, transports):
+    operation = await operations.claim_next_operation(session_maker, owner="test-expiry")
+    result = await dispatch.execute_operation(
+        session_maker, operation=operation, owner="test-expiry", now=utcnow() + timedelta(days=1), transports=transports
+    )
+    assert result.status == "expired"
+
+
+@pytest.mark.parametrize("old_worker_resolved", [False, True])
+async def test_expired_unsent_primary_requires_fresh_permission_and_competing_confirms_choose_one(
+    session_maker,
+    production_configuration,
+    binding_key,
+    executor_enabled,
+    ui_client,
+    transports,
+    monkeypatch,
+    old_worker_resolved,
+):
+    payload = await prepare_delivery(session_maker, transports, monkeypatch, count=1)
+    original = {**payload, "schedule": {"audience_mode": "delivered_unread", "start_days": 2, "end_days": 4}}
+    first_approval = await confirm_delivery(ui_client, original)
+    await _expire_primary(session_maker, transports)
+    if old_worker_resolved:
+        assert await scheduled_dispatch.run_due_once(session_maker, transports=transports)
+    replacement = {**payload, "schedule": {"audience_mode": "delivered_unread_or_read", "start_days": 3, "end_days": 5}}
+    offers = [await ui_client.post(PLAN_URL, json=replacement) for _ in range(2)]
+    assert [offer.status_code for offer in offers] == [200, 200]
+    answers = await asyncio.gather(
+        *(ui_client.post(CONFIRM_URL, json=_confirmation(offer.json()["approval"])) for offer in offers)
+    )
+    assert sorted(response.status_code for response in answers) == [200, 409]
+    winner = next(
+        offer.json()["approval"]["approval_id"] for offer, answer in zip(offers, answers) if answer.status_code == 200
+    )
+    item = await record_delivery(session_maker, FakeSender(), transports)
+    async with session_maker() as db:
+        old, new = (
+            await db.scalars(select(EasyWeekVoucherFollowupSchedule).order_by(EasyWeekVoucherFollowupSchedule.id))
+        ).all()
+        assert (old.production_approval_id, new.production_approval_id) == (first_approval, winner)
+        assert not await scheduling.authorizes_item(db, old, item.id)
+        assert await scheduling.authorizes_item(db, new, item.id)
+        prior, current = await schedule_policy.schedule_reports(db, batch_id=payload["batch_id"])
+        assert prior["rows"][0]["opens_at"] is None
+        assert prior["rows"][0]["reason_code"] == scheduled_dispatch.PRIMARY_NOT_SENT
+        assert current["rows"][0]["opens_at"] is not None
+        assert prior["attempts"] == current["attempts"] == 0
+    # Even after a new explicit opt-in, stopping a schedule covering this
+    # original voucher protects that slot before its follow-up window opens.
+    assert await schedule_policy.stop_schedule(
+        session_maker, batch_id=payload["batch_id"], schedule_id=old.id, principal="ops"
+    )
+    assert await scheduled_dispatch.run_due_once(
+        session_maker, transports=transports, now=lambda: item.send_attempted_at + timedelta(days=3)
+    )
+    async with session_maker() as db:
+        prior, current = await schedule_policy.schedule_reports(db, batch_id=payload["batch_id"])
+        assert prior["rows"][0]["reason_code"] == scheduled_dispatch.PRIMARY_NOT_SENT
+        assert (current["rows"][0]["status"], current["rows"][0]["reason_code"]) == (
+            "stopped",
+            send_identity.TERMINALLY_STOPPED,
+        )
+        assert current["attempts"] == 0
+
+
+async def test_new_primary_schedule_cannot_reopen_a_terminal_schedule_stop(
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
+):
+    payload = await prepare_delivery(session_maker, transports, monkeypatch, count=1)
+    payload["schedule"] = {"audience_mode": "delivered_unread", "start_days": 2, "end_days": 4}
+    await confirm_delivery(ui_client, payload)
+    await _expire_primary(session_maker, transports)
+    # A different operator may already be holding a fresh offer when STOP is clicked.
+    offer = await ui_client.post(PLAN_URL, json=payload)
+    assert offer.status_code == 200, offer.text
+    async with session_maker() as db:
+        schedule_id = await db.scalar(select(EasyWeekVoucherFollowupSchedule.id))
+    assert await schedule_policy.stop_schedule(
+        session_maker, batch_id=payload["batch_id"], schedule_id=schedule_id, principal="ops"
+    )
+    answer = await ui_client.post(CONFIRM_URL, json=_confirmation(offer.json()["approval"]))
+    assert answer.status_code == 409
+    assert (await ui_client.post(PLAN_URL, json=payload)).status_code == 409
+    async with session_maker() as db:
+        assert await db.scalar(select(func.count()).select_from(EasyWeekVoucherFollowupSchedule)) == 1
+
+
+async def test_new_primary_after_partial_delivery_can_authorize_only_the_unattempted_suffix(
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
+):
+    payload = await prepare_delivery(session_maker, transports, monkeypatch, count=2)
+    payload["schedule"] = {"audience_mode": "delivered_unread", "start_days": 2, "end_days": 4}
+    await confirm_delivery(ui_client, payload)
+    sender = FakeSender()
+    transports.use(reader=transports.reader_obj, sender=sender)
+    real_claim = ledger.claim_send
+
+    async def stop_process_at_second_position(*args, **kwargs):
+        if kwargs["slot"] == 2:
+            raise asyncio.CancelledError
+        return await real_claim(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "claim_send", stop_process_at_second_position)
+        with pytest.raises(asyncio.CancelledError):
+            await ui_execute(session_maker)
+    assert sender.calls == 1
+    interrupted = await operations.interrupt_abandoned(session_maker, include_all_running=True)
+    assert len(interrupted) == 1 and interrupted[0].status == "interrupted"
+    offer = await ui_client.post(PLAN_URL, json=payload)
+    assert offer.status_code == 200, offer.text
+    approval = offer.json()["approval"]
+    assert approval["scheduled_followup"]["authorized_count"] == 1
+    assert (await ui_client.post(CONFIRM_URL, json=_confirmation(approval))).status_code == 200
+    assert (await ui_execute(session_maker)).status == "completed"
+    assert sender.calls == 2
+    async with session_maker() as db:
+        first, second = await schedule_policy.schedule_reports(db, batch_id=payload["batch_id"])
+        assert [row["slot"] for row in first["rows"]] == [1, 2]
+        assert [row["slot"] for row in second["rows"]] == [2]
+        assert first["rows"][0]["opens_at"] and first["rows"][1]["opens_at"] is None
+        assert second["rows"][0]["opens_at"]

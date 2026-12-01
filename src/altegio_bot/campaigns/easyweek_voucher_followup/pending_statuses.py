@@ -14,6 +14,7 @@ from typing import Any
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.models import whatsapp_status_keys_v1 as status_keys
 from altegio_bot.models.models import (
     PROVIDER_EASYWEEK,
 )
@@ -69,18 +70,21 @@ async def fence_ingress(session: AsyncSession, payload: dict[str, Any]) -> None:
 # never the route of this status. Return only distinct attributable status
 # variants. A failed inbox task remains evidence to resolve. A processed one
 # has passed the baton to the ordinary receipt/failure ledger in its commit.
-_QUEUED = text("""
+_QUEUED = text(f"""
+    WITH matching_events AS MATERIALIZED (
+        SELECT payload FROM whatsapp_events
+         WHERE {status_keys.PENDING}
+           AND wa_status_id_keys_v1(payload) && ARRAY(SELECT md5(id) FROM unnest(CAST(:related AS text[])) AS id)
+    )
     SELECT DISTINCT
            CASE WHEN jsonb_typeof(v->'metadata'->'phone_number_id') = 'string'
                 THEN v->'metadata'->>'phone_number_id' END AS sender,
            CASE WHEN jsonb_typeof(s->'recipient_id') = 'string'
                 THEN s->>'recipient_id' END AS recipient
-      FROM whatsapp_events e,
+      FROM matching_events e,
            LATERAL jsonb_path_query(e.payload, '$.entry[*].changes[*].value') v,
            LATERAL jsonb_path_query(v, '$.statuses[*]') s
-     WHERE e.status NOT IN ('processed', 'ignored')
-       AND jsonb_path_exists(e.payload, '$.entry[*].changes[*].value.statuses[*]')
-       AND jsonb_typeof(s->'id') = 'string'
+     WHERE jsonb_typeof(s->'id') = 'string'
        AND (
          (lower(btrim(s->>'status', :ws)) = 'read' AND btrim(s->>'id', :ws) = :source_id)
          OR
@@ -88,24 +92,6 @@ _QUEUED = text("""
        )
      LIMIT :limit
 """)
-
-# Match the ingress/worker's str.strip() after the JSON has been sanitized.
-_WHITESPACE = "".join(
-    chr(cp)
-    for cp in (
-        *range(9, 14),
-        *range(28, 33),
-        0x85,
-        0xA0,
-        0x1680,
-        *range(0x2000, 0x200B),
-        0x2028,
-        0x2029,
-        0x202F,
-        0x205F,
-        0x3000,
-    )
-)
 
 
 async def pending_status_reason(
@@ -151,7 +137,7 @@ async def pending_status_reason(
             {
                 "source_id": item.provider_message_id,
                 "related": sorted(ids),
-                "ws": _WHITESPACE,
+                "ws": status_keys.WHITESPACE,
                 "limit": MAX_STATUS_VARIANTS + 1,
             },
         )

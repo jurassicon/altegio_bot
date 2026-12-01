@@ -33,6 +33,17 @@ SCHEDULE_POLICY_VERSION: Final = "scheduled-v1"
 KARLSRUHE_ZONE: Final = ZoneInfo("Europe/Berlin")
 
 
+async def source_schedule_stopped(session: AsyncSession, *, source_item_id: int) -> bool:
+    return bool(
+        await session.scalar(
+            select(Item.id)
+            .join(Schedule, Schedule.id == Item.schedule_id)
+            .where(Item.source_item_id == source_item_id, Schedule.stopped_at.is_not(None))
+            .limit(1)
+        )
+    )
+
+
 async def stop_schedule(
     sessions: async_sessionmaker[AsyncSession], *, batch_id: int, schedule_id: int, principal: str
 ) -> bool:

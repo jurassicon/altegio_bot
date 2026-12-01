@@ -3567,3 +3567,140 @@ async def test_scheduling_upgrade_preserves_old_source_attempt_without_authorizi
     assert await _fetch(disposable_database, "SELECT item_id FROM easyweek_voucher_production_batch_attempts") == [
         (item,)
     ]
+
+
+async def test_online_pending_status_upgrade_allows_ingress_while_waiting_for_voucher_reader(disposable_database):
+    import asyncpg
+
+    previous = await asyncio.to_thread(_alembic, disposable_database, "upgrade", "d4a1c6b87e03")
+    assert previous.returncode == 0, previous.stderr
+    dsn = disposable_database.replace("postgresql+asyncpg://", "postgresql://", 1)
+    reader = await asyncpg.connect(dsn)
+    webhook = await asyncpg.connect(dsn)
+    migration = None
+    try:
+        async with reader.transaction():
+            await reader.fetch("SELECT id FROM easyweek_voucher_production_batch_attempts LIMIT 1")
+            migration = asyncio.create_task(asyncio.to_thread(_alembic, disposable_database, "upgrade", "head"))
+            async with asyncio.timeout(30):
+                while not await webhook.fetchval("""
+                    SELECT EXISTS (SELECT FROM pg_locks
+                     WHERE relation = 'easyweek_voucher_production_batch_attempts'::regclass
+                       AND mode = 'AccessExclusiveLock' AND NOT granted)
+                """):
+                    await asyncio.sleep(0.05)
+            # A real INSERT through another connection must commit even while
+            # the target ALTER on an unrelated voucher table is still waiting.
+            await webhook.execute("SET lock_timeout = '1s'")
+            await webhook.execute("""
+                INSERT INTO whatsapp_events (dedupe_key, status, query, headers, payload)
+                VALUES ('during-upgrade', 'received', '{}', '{}', '{}')
+            """)
+    finally:
+        await reader.close()
+        await webhook.close()
+        if migration is not None:
+            result = await migration
+            assert result.returncode == 0, result.stderr
+
+
+async def test_pending_status_index_recovers_invalid_build_and_reuses_completed_build(disposable_database):
+    import asyncpg
+
+    async def migrate(*command):
+        result = await asyncio.to_thread(_alembic, disposable_database, *command)
+        assert result.returncode == 0, result.stderr
+
+    await migrate("upgrade", "e5b249c8130f")
+    connection = await asyncpg.connect(disposable_database.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        # An installation on the first published version can already have
+        # the old index and webhook events written by legacy ingress.
+        await connection.execute("""
+            CREATE INDEX ix_wa_pending_delivery_status ON whatsapp_events (id)
+            WHERE status NOT IN ('processed','ignored') AND
+                  jsonb_path_exists(payload,'$.entry[*].changes[*].value.statuses[*]')
+        """)
+        await connection.execute("""
+            INSERT INTO whatsapp_events (dedupe_key, status, query, headers, payload)
+            SELECT key, 'failed', '{}', '{}',
+              '{"entry":[{"changes":[{"value":{"statuses":[{"id":" old.id ","status":"read"}]}}]}]}'
+            FROM unnest(ARRAY['one','two']) key
+        """)
+        # A concurrent build that fails after registration leaves an invalid
+        # index. Exercise the actual recovery path without writing pg_catalog.
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await connection.execute(
+                "CREATE UNIQUE INDEX CONCURRENTLY ix_wa_pending_status_message_keys ON whatsapp_events (status)"
+            )
+        index_info = """
+            SELECT i.indexrelid, i.indisvalid, am.amname
+            FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN pg_am am ON am.oid = c.relam
+            WHERE i.indexrelid = to_regclass('ix_wa_pending_status_message_keys')
+        """
+        assert not (await connection.fetchrow(index_info))["indisvalid"]
+        await migrate("upgrade", "f6b3c19d275a")
+        index = await connection.fetchrow(index_info)
+        assert index["indisvalid"] and index["amname"] == "gin"
+        assert await connection.fetchval("SELECT to_regclass('ix_wa_pending_delivery_status') IS NULL")
+        assert (
+            await connection.fetchval("""
+            SELECT count(*) FROM whatsapp_events WHERE wa_status_id_keys_v1(payload) && ARRAY[md5('old.id')]
+        """)
+            == 2
+        )
+        # Simulate interruption between completion of the concurrent build
+        # and Alembic's revision stamp. Do not rebuild an already valid index.
+        await migrate("stamp", "e5b249c8130f")
+        await migrate("upgrade", "f6b3c19d275a")
+        assert await connection.fetchrow(index_info) == index
+        await migrate("downgrade", "e5b249c8130f")
+        assert await connection.fetchval("SELECT to_regclass('ix_wa_pending_status_message_keys') IS NULL")
+        assert await connection.fetchval("SELECT to_regprocedure('wa_status_id_keys_v1(jsonb)') IS NULL")
+    finally:
+        await connection.close()
+
+
+async def test_reauthorizing_unused_slot_keeps_old_migration_history_on_upgrade_and_refuses_lossy_downgrade(
+    disposable_database, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
+):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from altegio_bot.campaigns.easyweek_voucher_followup.schedule import schedule_reports
+    from altegio_bot.ops import voucher_mailing
+    from altegio_bot.tests.test_easyweek_voucher_schedule_authorisation import (
+        _expire_primary,
+        confirm_delivery,
+        prepare_delivery,
+    )
+
+    # The old revision's UNIQUE(source_item_id) and the already obtained
+    # permission are both real here; metadata.create_all would skip the upgrade.
+    parent = "f6b3c19d275a"
+    upgraded = _alembic(disposable_database, "upgrade", parent)
+    assert upgraded.returncode == 0, upgraded.stderr
+    engine = create_async_engine(disposable_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(voucher_mailing, "SessionLocal", sessions)
+    try:
+        payload = await prepare_delivery(sessions, transports, monkeypatch, count=1)
+        payload["schedule"] = {"audience_mode": "delivered_unread", "start_days": 2, "end_days": 4}
+        await confirm_delivery(ui_client, payload)
+        await _expire_primary(sessions, transports)
+        async with sessions() as db:
+            before = await schedule_reports(db, batch_id=payload["batch_id"])
+        upgraded = _alembic(disposable_database, "upgrade", "head")
+        assert upgraded.returncode == 0, upgraded.stderr
+        async with sessions() as db:
+            assert await schedule_reports(db, batch_id=payload["batch_id"]) == before
+        await confirm_delivery(ui_client, payload)
+        async with sessions() as db:
+            after = await schedule_reports(db, batch_id=payload["batch_id"])
+        assert len(after) == 2 and after[0]["rows"][0]["reason_code"] == "followup_primary_not_attempted"
+        refused = _alembic(disposable_database, "downgrade", parent)
+        assert refused.returncode != 0 and "Cannot remove the history of reauthorized follow-up slots" in refused.stderr
+        async with sessions() as db:
+            assert await schedule_reports(db, batch_id=payload["batch_id"]) == after
+    finally:
+        await engine.dispose()

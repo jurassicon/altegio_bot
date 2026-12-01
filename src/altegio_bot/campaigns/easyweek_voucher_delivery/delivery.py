@@ -36,6 +36,7 @@ from typing import Any, Final
 
 import httpx
 
+from altegio_bot.easyweek_client import _parse_retry_after
 from altegio_bot.settings import settings
 
 logger = logging.getLogger("easyweek_voucher_delivery")
@@ -77,6 +78,7 @@ class DeliveryOutcome:
     reason: str | None = None
     provider_message_id: str | None = None
     http_status: int | None = None
+    retry_after_seconds: float | None = None
 
     @property
     def accepted(self) -> bool:
@@ -238,11 +240,21 @@ class VoucherDeliveryClient:
             )
 
         if status == 429:
-            return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_RATE_LIMITED, http_status=status)
+            return DeliveryOutcome(
+                outcome=DELIVERY_UNKNOWN,
+                reason=REASON_RATE_LIMITED,
+                http_status=status,
+                retry_after_seconds=_parse_retry_after(response.headers.get("Retry-After")),
+            )
         if status == 409:
             return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_CONFLICT, http_status=status)
         if 500 <= status < 600:
-            return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_SERVER_ERROR, http_status=status)
+            return DeliveryOutcome(
+                outcome=DELIVERY_UNKNOWN,
+                reason=REASON_SERVER_ERROR,
+                http_status=status,
+                retry_after_seconds=_parse_retry_after(response.headers.get("Retry-After")),
+            )
 
         if status in _PROVEN_REJECTION_STATUSES and _carries_meta_error(response):
             # Meta's own error envelope on a status it decides before acting.

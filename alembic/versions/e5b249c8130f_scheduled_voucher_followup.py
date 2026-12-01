@@ -22,15 +22,9 @@ APPROVALS = "easyweek_voucher_production_approvals"
 
 
 def upgrade() -> None:
-    op.create_index(
-        "ix_wa_pending_delivery_status",
-        "whatsapp_events",
-        ["id"],
-        postgresql_where=sa.text(
-            "status NOT IN ('processed','ignored') AND "
-            "jsonb_path_exists(payload,'$.entry[*].changes[*].value.statuses[*]')"
-        ),
-    )
+    # The successor builds the queue index concurrently after this transaction.
+    # Acquiring a write-blocking lock on the shared inbox here would hold up
+    # webhook ingress while unrelated voucher DDL waits for a reader.
     op.add_column(
         "easyweek_voucher_production_batch_attempts",
         sa.Column("production_approval_id", sa.BigInteger(), nullable=True),
@@ -148,6 +142,6 @@ def downgrade() -> None:
     op.drop_column(SENDS, "schedule_item_id")
     op.drop_table(ITEMS)
     op.drop_table(SCHEDULES)
-    op.drop_index("ix_wa_pending_delivery_status", table_name="whatsapp_events")
+    op.drop_index("ix_wa_pending_delivery_status", table_name="whatsapp_events", if_exists=True)
     op.drop_column(APPROVALS, "followup_rule")
     op.drop_column("easyweek_voucher_production_batch_attempts", "production_approval_id")

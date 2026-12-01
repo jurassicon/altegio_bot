@@ -46,7 +46,14 @@ from typing import Any, Callable, Final, Sequence
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from altegio_bot.campaigns.easyweek_customer_history import CustomerBookingSet
+from altegio_bot.campaigns.easyweek_candidate_owner import contact_route_lookup_refusal, lookup_workspace_contact
+from altegio_bot.campaigns.easyweek_customer_history import (
+    CANDIDATE_CONTACT_NOT_CONFIRMED,
+    CANDIDATE_IDENTITY_AMBIGUOUS,
+    CUSTOMER_UUID_MISMATCH,
+    ContactVerdict,
+    CustomerBookingSet,
+)
 from altegio_bot.campaigns.easyweek_customer_history import (
     read_customer_bookings as _read_customer_bookings,
 )
@@ -97,6 +104,7 @@ from altegio_bot.campaigns.easyweek_voucher_followup.scheduled_failures import (
     scheduled_failure_blocker,
 )
 from altegio_bot.campaigns.easyweek_voucher_production.booking_attribution import CaptureScan, scan_capture
+from altegio_bot.easyweek_client import EasyWeekThrottledError
 from altegio_bot.easyweek_locations import configured_easyweek_locations
 from altegio_bot.models.models import (
     DELIVERY_FAILURE_MATCH_CONFIRMED,
@@ -113,6 +121,9 @@ from altegio_bot.models.models import (
     EasyWeekVoucherProductionDeliveryFailure,
     EasyWeekVoucherProductionDeliveryReceipt,
 )
+
+DESTINATION_UNPROVEN: Final = "followup_destination_unproven"
+
 
 __all__ = [
     "BOOKING_LINK_UNPROVEN",
@@ -727,7 +738,33 @@ async def prepare_row(
             group_code=local.group_code,
             evidence={"phase": "bookings", "booking_proof": "reader_unavailable"},
         )
-    bookings: CustomerBookingSet = await read_bookings(booking_reader, customer_uuid=local.customer_uuid)
+    if contract.scheduled:
+        # Prove both directions before claiming the original number. The lookup
+        # covers the whole workspace; the following direct card GET verifies the
+        # same phone and UUID and is also the first read of the booking history.
+        try:
+            listing = await lookup_workspace_contact(booking_reader, local.address)
+            refusal = contact_route_lookup_refusal(
+                listing,
+                observed_customer_uuid=local.customer_uuid,
+                observed_contact=local.address,
+                row_contact=local.address,
+            )
+        except EasyWeekThrottledError as exc:
+            return RowRecheck(
+                False, DESTINATION_UNPROVEN, unknown=True, rate_limited=True, retry_after_seconds=exc.retry_after
+            )
+        except Exception as exc:  # noqa: BLE001 - a failed lookup cannot authorize the destination
+            refusal = ContactVerdict.from_read_error(exc, stage="lookup")
+        if refusal is not None:
+            conflict = refusal.reason in {CANDIDATE_CONTACT_NOT_CONFIRMED, CANDIDATE_IDENTITY_AMBIGUOUS}
+            return RowRecheck(False, IDENTITY_CONFLICT if conflict else DESTINATION_UNPROVEN, unknown=not conflict)
+        bookings = await read_bookings(booking_reader, customer_uuid=local.customer_uuid, expected_phone=local.address)
+        if not bookings.identity_current:
+            conflict = bookings.reason in {CANDIDATE_CONTACT_NOT_CONFIRMED, CUSTOMER_UUID_MISMATCH}
+            return RowRecheck(False, IDENTITY_CONFLICT if conflict else DESTINATION_UNPROVEN, unknown=not conflict)
+    else:
+        bookings = await read_bookings(booking_reader, customer_uuid=local.customer_uuid)
 
     # The stored creation deliveries, in a session of its own with nothing
     # external in flight. It needs the live read's answer, which is why it is a

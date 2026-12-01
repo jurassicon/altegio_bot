@@ -138,3 +138,84 @@ async def test_unprocessed_failure_of_an_earlier_primary_attempt_of_the_same_cus
     )
     assert await reports(session_maker) == ([("excluded", "followup_serious_delivery_failure")], [])
     assert sender.count == 0
+
+
+async def test_failed_mixed_webhook_holds_after_the_exact_signed_read_was_saved(session_maker, monkeypatch):
+    from sqlalchemy import select
+
+    from altegio_bot.models.models import EasyWeekVoucherProductionDeliveryReceipt as Receipt
+    from altegio_bot.workers import whatsapp_inbox_worker
+
+    batch, carrier, sender = await authorize(session_maker, mode="delivered_unread_or_read")
+    monkeypatch.setattr(settings, "whatsapp_allowed_phone_number_ids", PHONE_NUMBER_ID)
+    data = payload(f"wamid.b{batch}s1", "read")
+    data["entry"][0]["changes"][0]["value"]["messages"] = [
+        {
+            "id": "synthetic.unrelated",
+            "from": person(9)["phone"][1:],
+            "type": "text",
+            "text": {"body": "Hallo!"},
+            "timestamp": str(int(NOW.timestamp())),
+        }
+    ]
+    response = await _ingest(session_maker, data, monkeypatch=monkeypatch)
+    assert response.status_code == 200
+    event_id = response.json()["id"]
+
+    async def fail_after_status(*args, **kwargs):
+        assert kwargs["statuses_handled"]
+        raise RuntimeError("synthetic failure processing the other recipient")
+
+    monkeypatch.setattr(whatsapp_inbox_worker, "handle_event", fail_after_status)
+    await _process(session_maker, CaptureProvider(), event_id)
+    async with session_maker() as session:
+        assert (await session.get(WhatsAppEvent, event_id)).status == "failed"
+        receipt = (await session.scalars(select(Receipt).where(Receipt.whatsapp_event_id == event_id))).one()
+        assert receipt.kind == "read" and receipt.authenticity == "signature_verified" and receipt.route_proven
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    assert await reports(session_maker) == ([("waiting", pending_statuses.PENDING_STATUS)], [])
+    assert sender.count == 0
+
+
+async def test_old_pending_events_are_searched_by_id_before_unpacking_their_statuses(session_maker):
+    import json
+
+    from sqlalchemy import text
+
+    # The last event was accepted by an older ingress. Its ID and kind have
+    # whitespace accepted by str.strip(). Neither a row cap nor exact raw JSON
+    # containment may hide it.
+    sample = payload("\u00a0fixture-message-ID\u202f", "\tRead\u3000")
+    async with session_maker.begin() as db:
+        await db.execute(
+            text("""
+                INSERT INTO whatsapp_events (dedupe_key, status, query, headers, payload)
+                SELECT 'bulk-' || n, 'failed', '{}', '{}',
+                       CAST(replace(:sample, 'fixture-message-ID', 'message-' || n) AS jsonb)
+                  FROM generate_series(1, 20000) n
+            """),
+            {"sample": json.dumps(sample)},
+        )
+        await db.execute(text("ANALYZE whatsapp_events"))
+        for message_id, matches in (("message-20000", 1), ("message-20001", 0)):
+            params = {
+                "source_id": message_id,
+                "related": [message_id],
+                "limit": 257,
+                "ws": "\u00a0 \t\u202f\u3000",
+            }
+            plan = await db.scalar(
+                text("EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) " + pending_statuses._QUEUED.text), params
+            )
+            root = plan[0]["Plan"]
+            assert root["Actual Rows"] == matches
+            pending = [root]
+            index_names = []
+            while pending:
+                node = pending.pop()
+                if node.get("Function Name") == "jsonb_path_query":
+                    assert node["Actual Loops"] <= matches
+                if "Index Name" in node:
+                    index_names.append(node["Index Name"])
+                pending.extend(node.get("Plans", ()))
+            assert "ix_wa_pending_status_message_keys" in index_names

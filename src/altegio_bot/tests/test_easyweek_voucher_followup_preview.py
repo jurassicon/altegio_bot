@@ -230,7 +230,19 @@ class FakeHistoryReader:
         self.customer_calls.append(customer_uuid)
         if self.customer_error is not None:
             raise self.customer_error
-        return {"uuid": self.wrong_customer or customer_uuid}
+        person_id = customer_uuid.split("-", 1)[0]
+        card = {"uuid": self.wrong_customer or customer_uuid}
+        if person_id.isdecimal():
+            who = person(int(person_id))
+            if who["customer_uuid"] == customer_uuid:
+                card["phone"] = who["phone"]
+        return card
+
+    async def list_customers(self, *, params: dict[str, Any]) -> dict[str, Any]:
+        phone = params["phone"]
+        who = person(int(phone[-5:]))
+        cards = [{"uuid": who["customer_uuid"], "phone": phone}] if who["phone"] == phone else []
+        return {"data": cards, "meta": {"current_page": 1, "last_page": 1, "total": len(cards)}}
 
     async def list_customer_bookings(
         self, customer_uuid: str, page: int, per_page: int = CUSTOMER_BOOKINGS_PER_PAGE

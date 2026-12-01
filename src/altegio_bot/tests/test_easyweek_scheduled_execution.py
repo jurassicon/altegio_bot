@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 import respx
 from pydantic import SecretStr
-from sqlalchemy import select, update
+from sqlalchemy import delete, insert, select
 
 from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch as scheduler
 from altegio_bot.campaigns.easyweek_voucher_followup.schedule import stop_schedule
@@ -31,10 +31,13 @@ from altegio_bot.models.models import (
     EasyWeekVoucherProductionBatchItem as Source,
 )
 from altegio_bot.models.models import (
+    EasyWeekVoucherProductionDeliveryReceipt as Receipt,
+)
+from altegio_bot.models.models import (
     EasyWeekVoucherProductionOperation as Operation,
 )
 from altegio_bot.settings import settings
-from altegio_bot.tests.easyweek_voucher_followup_fixtures import ATTEMPTED_AT, NOW, location_map
+from altegio_bot.tests.easyweek_voucher_followup_fixtures import ATTEMPTED_AT, NOW, location_map, person
 from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import (
     CountingSender,
     StubTransports,
@@ -75,6 +78,26 @@ async def authorize(session_maker, *, mode="delivered_unread", slots=None, start
         batch = await session.get(Batch, batch_id)
         items = list(await session.scalars(select(Source).where(Source.batch_id == batch_id).order_by(Source.slot)))
         saved = {row.id: {field: getattr(row, field) for field in fields} for row in items}
+        # The shared fixture describes an already-sent batch. Keep the original
+        # signed receipts and exact route evidence for replay after DELIVER.
+        receipts = (
+            (
+                await session.execute(
+                    delete(Receipt.__table__).where(Receipt.batch_id == batch_id).returning(Receipt.__table__)
+                )
+            )
+            .mappings()
+            .all()
+        )
+        attempts = (
+            (
+                await session.execute(
+                    delete(Attempt.__table__).where(Attempt.batch_id == batch_id).returning(Attempt.__table__)
+                )
+            )
+            .mappings()
+            .all()
+        )
         for row in items:
             for field in fields:
                 setattr(row, field, {"send_attempt_count": 0, "status": "paid"}.get(field))
@@ -125,11 +148,14 @@ async def authorize(session_maker, *, mode="delivered_unread", slots=None, start
         op.finished_at = ATTEMPTED_AT
         for item_id, facts in saved.items():
             row = await session.get(Source, item_id)
-            await session.execute(
-                update(Attempt).where(Attempt.item_id == item_id).values(production_approval_id=approval.id)
-            )
             for field, value in facts.items():
                 setattr(row, field, value)
+        if attempts:
+            await session.execute(
+                insert(Attempt.__table__), [dict(a, production_approval_id=approval.id) for a in attempts]
+            )
+        if receipts:
+            await session.execute(insert(Receipt.__table__), receipts)
     sender = CountingSender()
     return batch_id, StubTransports(reader=FakeHistoryReader(batch_id=batch_id), sender=sender), sender
 
@@ -504,3 +530,50 @@ async def test_only_one_matching_primary_attempt_can_supply_a_scheduled_window(s
     await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
     assert await reports(session_maker) == ([("unknown", scheduler.AUTH_CHANGED)], [])
     assert sender.count == 0
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("unchanged", "attempted"),
+        ("changed_card_phone", "excluded"),
+        ("reassigned", "excluded"),
+        ("shared_number", "excluded"),
+        ("duplicate_page", "waiting"),
+        ("card_missing_phone", "waiting"),
+    ],
+)
+async def test_scheduled_dispatch_proves_current_destination(session_maker, monkeypatch, scenario, expected):
+    _, carrier, sender = await authorize(session_maker)
+    original, other = person(1), person(2)
+    pages = []
+
+    async def list_customers(*, params):
+        assert params["phone"] == original["phone"]
+        page = params["page"]
+        pages.append(page)
+        ids = [other] if scenario == "reassigned" else [original]
+        if scenario == "shared_number":
+            ids.append(other)
+        rows = [{"uuid": who["customer_uuid"], "phone": original["phone"]} for who in ids]
+        last = 2 if scenario == "duplicate_page" else 1
+        return {"data": rows, "meta": {"current_page": page, "last_page": last, "total": last * len(rows)}}
+
+    async def get_customer(customer_uuid):
+        assert customer_uuid == original["customer_uuid"]
+        if scenario == "card_missing_phone":
+            return {"uuid": customer_uuid}
+        phone = other["phone"] if scenario == "changed_card_phone" else original["phone"]
+        return {"uuid": customer_uuid, "phone": phone}
+
+    monkeypatch.setattr(carrier.reader_obj, "list_customers", list_customers, raising=False)
+    monkeypatch.setattr(carrier.reader_obj, "get_customer", get_customer)
+    assert await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    positions, sends = await reports(session_maker)
+    assert positions[0][0] == expected
+    if expected == "attempted":
+        assert sends == [("accepted", 1)]
+        assert [call["to_e164"] for call in sender.calls] == [original["phone"]]
+    else:
+        assert sends == [] and sender.count == 0
+    assert pages == ([1, 2] if scenario == "duplicate_page" else [1])

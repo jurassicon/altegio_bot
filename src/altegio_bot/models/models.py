@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    DDL,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -18,12 +19,15 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PostgresUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from . import whatsapp_status_keys_v1 as status_keys
 
 # ---------------------------------------------------------------------------
 # CRM provider scoping
@@ -1008,12 +1012,10 @@ class WhatsAppEvent(Base):
     __tablename__ = "whatsapp_events"
     __table_args__ = (
         Index(
-            "ix_wa_pending_delivery_status",
-            "id",
-            postgresql_where=text(
-                "status NOT IN ('processed','ignored') AND "
-                "jsonb_path_exists(payload,'$.entry[*].changes[*].value.statuses[*]')"
-            ),
+            status_keys.INDEX_NAME,
+            text("wa_status_id_keys_v1(payload)"),
+            postgresql_using="gin",
+            postgresql_where=text(status_keys.PENDING),
         ),
     )
 
@@ -1126,6 +1128,12 @@ class WhatsAppEvent(Base):
         String(24),
         nullable=True,
     )
+
+
+event.listen(
+    WhatsAppEvent.__table__, "before_create", DDL(status_keys.CREATE_FUNCTION).execute_if(dialect="postgresql")
+)
+event.listen(WhatsAppEvent.__table__, "after_drop", DDL(status_keys.DROP_FUNCTION).execute_if(dialect="postgresql"))
 
 
 # ---------------------------------------------------------------------------
@@ -6630,6 +6638,15 @@ class EasyWeekVoucherFollowupScheduleItem(Base):
             name="ck_ew_schedule_item_status",
         ),
         UniqueConstraint("id", "source_item_id", name="uq_ew_schedule_item_source"),
+        UniqueConstraint("source_item_id", "schedule_id", name="uq_ew_schedule_slot_permission"),
+        Index(
+            "uq_ew_schedule_reserved_source",
+            "source_item_id",
+            unique=True,
+            postgresql_where=text(
+                "status <> 'excluded' OR reason_code IS DISTINCT FROM 'followup_primary_not_attempted'"
+            ),
+        ),
         Index(
             "ix_ew_schedule_item_due", "next_check_at", "id", postgresql_where=text("status IN ('waiting','checking')")
         ),
@@ -6639,7 +6656,7 @@ class EasyWeekVoucherFollowupScheduleItem(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     schedule_id: Mapped[int] = mapped_column(ForeignKey("easyweek_voucher_followup_schedules.id", ondelete="RESTRICT"))
     source_item_id: Mapped[int] = mapped_column(
-        ForeignKey("easyweek_voucher_production_batch_items.id", ondelete="RESTRICT"), unique=True
+        ForeignKey("easyweek_voucher_production_batch_items.id", ondelete="RESTRICT")
     )
     status: Mapped[str] = mapped_column(String(16), server_default=text("'waiting'"))
     reason_code: Mapped[str | None] = mapped_column(String(96))

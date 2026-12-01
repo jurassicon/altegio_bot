@@ -57,6 +57,7 @@ from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import (
     VoucherDeliveryClient,
 )
 from altegio_bot.campaigns.easyweek_voucher_followup import preview as preview_module
+from altegio_bot.campaigns.easyweek_voucher_followup import schedule_cooldown
 from altegio_bot.campaigns.easyweek_voucher_followup import send_eligibility as recheck_module
 from altegio_bot.campaigns.easyweek_voucher_followup import send_identity as ids
 from altegio_bot.campaigns.easyweek_voucher_followup import send_ledger as ledger
@@ -858,6 +859,33 @@ async def execute_run(
     return report
 
 
+async def _pre_post_refusal(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    scheduled: bool,
+    expires_at: datetime | None,
+    now: Callable[[], datetime],
+) -> str | None:
+    pause = None
+    if scheduled:
+        # Opening the transport can take time after the durable claim. Observe
+        # a pause already persisted when admission is checked, then release
+        # all database locks before starting the external request.
+        try:
+            async with session_maker.begin() as session:
+                await schedule_cooldown.lock_admission(session)
+                pause = await schedule_cooldown.active_until(session, now())
+        except (SQLAlchemyError, OSError):
+            return "followup_provider_pause_unavailable_before_post"
+        if not scheduling_enabled():
+            return ids.SEND_DISABLED
+    if expires_at is not None and now() >= expires_at:
+        return "followup_expired_before_post"
+    if pause is not None and pause > now():
+        return "followup_provider_pause_before_post"
+    return None
+
+
 async def deliver_claimed(
     session_maker: async_sessionmaker[AsyncSession],
     *,
@@ -873,16 +901,18 @@ async def deliver_claimed(
     sender_id = await _active_sender_id(session_maker, company_id=company_id, expected_digest=contract.sender_digest)
     status, reason, requests = FOLLOWUP_SEND_UNKNOWN, SENDER_UNPROVEN, 0
     message_id = http_status = None
+    retry_after_seconds = None
     if sender_id is not None:
         reason = ids.META_UNKNOWN
         answer = None
         try:
             async with carrier.sender() as sender:
-                if contract.scheduled and not scheduling_enabled():
-                    reason = ids.SEND_DISABLED
-                elif expires_at is not None and now() >= expires_at:
+                refusal = await _pre_post_refusal(
+                    session_maker, scheduled=contract.scheduled, expires_at=expires_at, now=now
+                )
+                if refusal:
                     # No POST began, but the durable claim is irrevocable.
-                    reason = "followup_expired_before_post"
+                    reason = refusal
                 else:
                     requests = 1
                     answer = await sender.send_voucher_template(
@@ -897,6 +927,10 @@ async def deliver_claimed(
         if answer is not None:
             http_status = answer.http_status
             message_id = answer.provider_message_id
+            if contract.scheduled:
+                retry_after_seconds = answer.retry_after_seconds
+                if http_status == 429 and retry_after_seconds is None:
+                    retry_after_seconds = schedule_cooldown.RECHECK_INTERVAL.total_seconds()
             if answer.outcome == DELIVERY_ACCEPTED and message_id:
                 status, reason = FOLLOWUP_SEND_ACCEPTED, None
             elif answer.outcome == DELIVERY_REJECTED:
@@ -909,6 +943,7 @@ async def deliver_claimed(
         reason_code=reason,
         provider_message_id=message_id,
         http_status=http_status,
+        scheduled_retry_after=retry_after_seconds,
         now=now(),
     )
     return status, reason, requests

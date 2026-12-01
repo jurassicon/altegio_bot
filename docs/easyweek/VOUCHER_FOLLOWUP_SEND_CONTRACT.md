@@ -603,7 +603,10 @@ The operator selects a filter and two offsets in days and confirms the displayed
 maximum. The primary approval, source positions, operator, sender, template digest
 and policy version bind this permission. Confirmation creates the schedule and its
 positions in the same transaction as the primary operation. A different DELIVER
-sending the same slot cannot spend the first operation's permission.
+sending the same slot cannot spend the first operation's permission. If that
+operation ended before its primary attempt, a fresh explicit approval may
+cover the still-unattempted slot. The earlier permission retains its outcome.
+A terminal stop or a spent attempt continues to veto sending.
 
 | Filter | Evidence at the final check |
 | --- | --- |
@@ -630,7 +633,8 @@ Once claimed, a later callback cannot retract a POST already in progress.
 
 For both filters the send checks the current sender and UUID, original voucher,
 approved German template and complete booking evidence across the configured
-workspace. A booking made after the source attempt, even if cancelled later,
+workspace. The complete lookup by the original number must identify exactly
+the approved UUID and the live card must still carry that same number. A booking made after the source attempt, even if cancelled later,
 or an active future booking excludes the customer. The original earned visit
 alone is allowed. For a previous send, a proven permanent Meta failure on the
 same customer, sender and recipient is a veto; conflicting or unclassified
@@ -640,7 +644,11 @@ statistics remain historical facts.
 The executor derives each window from that position's original attempt, in elapsed
 24-hour days. Start is inclusive, end exclusive. Pending positions survive restarts
 within their windows. Safe reads can be repeated before spending an attempt.
-The executor persists a provider's Retry-After for the shared Karlsruhe integration.
+The executor persists a provider's Retry-After for the shared Karlsruhe integration,
+including a delay returned by the outgoing message POST. Each new claim checks
+the persisted pause in the transaction that spends the attempt. A final check
+before calling the transport can also observe a pause that arose while opening
+the sender. In that case the executor records the reason and keeps the claim spent.
 It observes the pause across positions, schedules and restarts, including when
 the operator stops the schedule that received the response. Each window still
 expires at its original closing time.

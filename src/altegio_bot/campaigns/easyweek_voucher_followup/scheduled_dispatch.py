@@ -7,9 +7,9 @@ import contextlib
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from altegio_bot.campaigns.easyweek_voucher_followup import followup_template_contract as template
@@ -48,16 +48,16 @@ from altegio_bot.models.models import EasyWeekVoucherProductionStopRequest as Pr
 from altegio_bot.utils import utcnow
 from altegio_bot.whatsapp_consent import recheck_consent_boundary
 
-from .schedule import SCHEDULE_POLICY_VERSION
-from .schedule_authorisation import authorizes_item, enabled
+from . import schedule_cooldown
+from .schedule import SCHEDULE_POLICY_VERSION, source_schedule_stopped
+from .schedule_authorisation import PRIMARY_NOT_SENT, authorizes_item, enabled
 
 # A token fences stale readers. Their only retryable work is a GET before a claim.
 CHECK_LEASE = timedelta(minutes=3)
 MAX_PROOF_AGE = timedelta(minutes=2)
-RECHECK_INTERVAL = timedelta(minutes=5)
+RECHECK_INTERVAL = schedule_cooldown.RECHECK_INTERVAL
 EXPIRED = "followup_window_expired"
 AUTH_CHANGED = "followup_schedule_authorization_unproven"
-PRIMARY_NOT_SENT = "followup_primary_not_attempted"
 CHECK_TIMEOUT = "followup_check_timed_out"
 PROVIDER_PAUSE = "followup_provider_retry_after"
 
@@ -151,6 +151,9 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
     if gate.terminal_stop:
         _finish(position, "stopped", send_ids.SOURCE_TERMINAL_STOP, moment)
         return True, None
+    if await source_schedule_stopped(session, source_item_id=source.id):
+        _finish(position, "stopped", send_ids.TERMINALLY_STOPPED, moment)
+        return True, None
     anchor = source.send_attempted_at
     if not anchor:
         _finish(position, "excluded", PRIMARY_NOT_SENT, moment)
@@ -194,14 +197,11 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
     # admission to the GET phase across workers so another position cannot start
     # a new proof while a throttling response is still being recorded. A crashed
     # reader releases its place at lease expiry. No transaction spans the GET.
-    if not await session.scalar(select(func.pg_try_advisory_xact_lock(func.hashtext("ew_scheduled_karlsruhe_reads")))):
+    if not await session.scalar(
+        select(func.pg_try_advisory_xact_lock(func.hashtext(schedule_cooldown.ADMISSION_LOCK)))
+    ):
         return False, None
-    cooldown = await session.scalar(
-        select(Schedule.cooldown_until)
-        .where(Schedule.cooldown_until > moment)
-        .order_by(Schedule.cooldown_until.desc())
-        .limit(1)
-    )
+    cooldown = await schedule_cooldown.active_until(session, moment)
     if cooldown is not None:
         _finish(position, "waiting", PROVIDER_PAUSE, moment, min(until, cooldown))
         return True, None
@@ -230,14 +230,7 @@ async def _resolve(
         # for the whole provider. Store it before checking ownership of the slot,
         # and never shorten an instruction received by another reader.
         if cooldown_until is not None and cooldown_until > moment:
-            await session.execute(
-                update(Schedule)
-                .where(
-                    Schedule.id == work.schedule,
-                    or_(Schedule.cooldown_until.is_(None), Schedule.cooldown_until < cooldown_until),
-                )
-                .values(cooldown_until=cooldown_until)
-            )
+            await schedule_cooldown.extend(session, work.schedule, cooldown_until)
         position = await session.get(Position, work.position, with_for_update=True)
         if position.lease_token != work.token or position.status != "checking":
             return
@@ -258,6 +251,10 @@ async def _claim(
     clock: Callable[[], datetime],
 ) -> send_ledger.ClaimOutcome:
     async with session_maker.begin() as session:
+        # Lock order for both readers and writers of the provider pause:
+        # admission first, then row locks. The claim and a concurrent 429
+        # therefore have a single durable order across different schedules.
+        await schedule_cooldown.lock_admission(session)
         header = await session.get(Batch, work.batch, with_for_update=True)
         if not header or await primary.terminal_stop_active_in_session(session, batch_id=work.batch):
             return send_ledger.ClaimOutcome(False, send_ids.SOURCE_TERMINAL_STOP, stopped=True)
@@ -278,6 +275,8 @@ async def _claim(
         position = await session.get(Position, work.position, with_for_update=True)
         if rule.stopped_at is not None or position.status == "stopped":
             return send_ledger.ClaimOutcome(False, send_ids.RUN_STOPPED, stopped=True)
+        if await source_schedule_stopped(session, source_item_id=work.source):
+            return send_ledger.ClaimOutcome(False, send_ids.TERMINALLY_STOPPED, stopped=True)
         if position.status != "checking" or position.lease_token != work.token:
             return send_ledger.ClaimOutcome(False, send_ids.CLAIM_LEASE_LOST)
         source = await session.get(Source, work.source, with_for_update=True)
@@ -330,6 +329,10 @@ async def _claim(
             return send_ledger.ClaimOutcome(False, EXPIRED)
         if moment - started > MAX_PROOF_AGE:
             return send_ledger.ClaimOutcome(False, CHECK_TIMEOUT)
+        pause = await schedule_cooldown.active_until(session, moment)
+        if pause is not None:
+            _finish(position, "waiting", PROVIDER_PAUSE, moment, min(work.until, pause))
+            return send_ledger.ClaimOutcome(False, PROVIDER_PAUSE)
         outcome = await send_ledger.spend_attempt(
             session,
             row,
@@ -362,14 +365,8 @@ async def run_due_once(
 
     def remember_retry(delay: float) -> None:
         nonlocal cooldown
-        moment = now().astimezone(UTC)
-        try:
-            deadline = moment + timedelta(seconds=delay)
-        except OverflowError:
-            # A large valid delta can exceed Python's timestamp range. Leave
-            # room for serialization in time zones east of UTC.
-            deadline = datetime(9999, 12, 30, tzinfo=UTC)
-        cooldown = max(cooldown or moment, deadline)
+        deadline = schedule_cooldown.until(now(), delay)
+        cooldown = max(cooldown, deadline) if cooldown else deadline
 
     try:
         duration = min(MAX_PROOF_AGE, work.until - started).total_seconds()
@@ -413,6 +410,9 @@ async def run_due_once(
 
     claim = await _claim(session_maker, work, verdict, started, now)
     if not claim.granted:
+        if claim.reason == PROVIDER_PAUSE:
+            # The claim transaction already released the lease and recorded the next check.
+            return True
         reason = claim.reason or ids.EVIDENCE_UNPROVEN
         state = "stopped" if claim.stopped else "excluded"
         if claim.unknown or reason in {ids.CONSENT_PENDING_INBOUND, CHECK_TIMEOUT, send_ids.SEND_DISABLED}:

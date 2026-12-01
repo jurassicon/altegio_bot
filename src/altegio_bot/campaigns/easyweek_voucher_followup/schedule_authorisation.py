@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import and_, select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_voucher_followup import failure_policy
@@ -20,12 +20,14 @@ from altegio_bot.campaigns.easyweek_voucher_followup import followup_template_co
 from altegio_bot.campaigns.easyweek_voucher_followup import schedule as scheduling
 from altegio_bot.campaigns.easyweek_voucher_production.identity import KARLSRUHE_COMPANY_ID
 from altegio_bot.models.models import (
+    VOUCHER_PRODUCTION_OPERATION_TERMINAL,
     EasyWeekVoucherFollowupSchedule,
     EasyWeekVoucherFollowupScheduleItem,
     EasyWeekVoucherProductionApproval,
 )
 from altegio_bot.models.models import EasyWeekVoucherProductionBatchAttempt as PrimaryAttempt
 from altegio_bot.models.models import EasyWeekVoucherProductionBatchItem as Source
+from altegio_bot.models.models import EasyWeekVoucherProductionOperation as Operation
 from altegio_bot.settings import settings
 
 
@@ -48,6 +50,7 @@ DISABLED = "followup_schedule_disabled"
 UNCONFIRMED = "followup_schedule_rule_unconfirmed"
 INVALID_SOURCE = "followup_schedule_source_unproven"
 ALREADY_SCHEDULED = "followup_schedule_slot_already_authorized"
+PRIMARY_NOT_SENT = "followup_primary_not_attempted"
 
 
 def enabled() -> bool:
@@ -79,7 +82,7 @@ def confirmation_digest(row: EasyWeekVoucherProductionApproval, rule: dict[str, 
 async def prepare_rule(
     session: AsyncSession, row: EasyWeekVoucherProductionApproval, selection: ScheduleSelection
 ) -> dict[str, Any]:
-    from altegio_bot.campaigns.easyweek_voucher_followup import preview
+    from altegio_bot.campaigns.easyweek_voucher_followup import preview, send_ledger
 
     if not enabled():
         raise ScheduleRefused(DISABLED)
@@ -103,6 +106,8 @@ async def prepare_rule(
                 Source.slot.in_(row.target_slots),
                 Source.send_attempt_count == 0,
                 Source.send_attempted_at.is_(None),
+                Source.outbound_intent_uuid.is_(None),
+                ~select(PrimaryAttempt.id).where(PrimaryAttempt.item_id == Source.id).exists(),
             )
             .order_by(Source.slot)
         )
@@ -110,12 +115,35 @@ async def prepare_rule(
     if [slot for slot, _ in items] != sorted(row.target_slots) or len(items) != row.stage_target_count:
         raise ScheduleRefused(INVALID_SOURCE)
     item_ids = [item_id for _, item_id in items]
-    existing = await session.scalar(
-        select(EasyWeekVoucherFollowupScheduleItem.id)
-        .where(EasyWeekVoucherFollowupScheduleItem.source_item_id.in_(item_ids))
-        .limit(1)
+    blocked = await send_ledger.unsendable_source_items(session, source_batch_id=row.batch_id)
+    for item_id in item_ids:
+        if item_id in blocked:
+            raise ScheduleRefused(blocked[item_id])
+    position, schedule = EasyWeekVoucherFollowupScheduleItem, EasyWeekVoucherFollowupSchedule
+    terminal_primary = (
+        select(Operation.id)
+        .where(
+            Operation.approval_id == schedule.production_approval_id,
+            Operation.batch_id == row.batch_id,
+            Operation.company_id == row.company_id,
+            Operation.stage == "deliver",
+            Operation.status.in_(VOUCHER_PRODUCTION_OPERATION_TERMINAL),
+        )
+        .exists()
     )
-    if existing is not None:
+    unused_position = or_(
+        position.status == "waiting",
+        and_(position.status == "excluded", position.reason_code.is_not_distinct_from(PRIMARY_NOT_SENT)),
+    )
+    if await session.scalar(
+        select(position.id)
+        .join(schedule, schedule.id == position.schedule_id)
+        .where(
+            position.source_item_id.in_(item_ids),
+            or_(~terminal_primary, ~unused_position, schedule.source_batch_id != row.batch_id),
+        )
+        .limit(1)
+    ):
         raise ScheduleRefused(ALREADY_SCHEDULED)
     rule = {
         **selection.model_dump(),
@@ -145,6 +173,17 @@ async def authorize_schedule(session: AsyncSession, row: EasyWeekVoucherProducti
     selection = ScheduleSelection.model_validate({key: offered[key] for key in ScheduleSelection.model_fields})
     if await prepare_rule(session, row, selection) != offered:
         raise ScheduleRefused(UNCONFIRMED)
+    # All previous permissions on these slots have just been proved unused.
+    # Close them under the primary header lock before reserving the slots for
+    # this approval. An earlier scheduler tick may already have closed them.
+    await session.execute(
+        update(EasyWeekVoucherFollowupScheduleItem)
+        .where(
+            EasyWeekVoucherFollowupScheduleItem.source_item_id.in_(offered["source_item_ids"]),
+            EasyWeekVoucherFollowupScheduleItem.status == "waiting",
+        )
+        .values(status="excluded", reason_code=PRIMARY_NOT_SENT, checked_at=now, next_check_at=None, lease_token=None)
+    )
     schedule = EasyWeekVoucherFollowupSchedule(
         source_batch_id=row.batch_id,
         production_approval_id=row.id,

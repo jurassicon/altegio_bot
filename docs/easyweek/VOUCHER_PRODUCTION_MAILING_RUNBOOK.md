@@ -2057,8 +2057,9 @@ what to do next; nothing retries.
 
 ### 18.7 Limits and rollback
 
-Not in this version: repeating chains, an automatic scheduler, several follow-up
-waves per original recipient, an automatic resend after an error, more branches,
+Section 19 covers the one optional scheduled follow-up. The remaining limits
+apply to repeating chains, several follow-up waves per original recipient,
+automatic resends after an error, more branches,
 any financial operation, any change to Altegio campaigns, a new redemption
 engine, and follow-up attribution in the booking report.
 
@@ -2177,23 +2178,39 @@ recipient count and window before confirming DELIVER. To send only the original
 vouchers, leave the option unchecked. An eligible slot can receive its repeat
 automatically after its own opening time. There is no second confirmation.
 
+If a primary DELIVER operation ends before attempting some of its positions,
+prepare and explicitly confirm a new DELIVER for those still eligible. Its offer
+shows a new follow-up maximum. The prior permission stays in the audit history.
+A spent attempt or a terminal stop still prevents another send.
+
 Open the batch's follow-up page to see the schedule. Slot windows appear once the
-source attempt has a time. Times include the Karlsruhe offset. Read the status,
-reason, spent attempts and provider outcome separately. A customer saying
-“Danke” may still get a follow-up; STOP, a new booking or an active future
-booking blocks it. A closed window stays closed across downtime. Use the schedule
+source attempt has a time. Times include the Karlsruhe offset. The page updates
+the schedule while positions await checks or a claimed POST awaits its outcome. A failed status read preserves the last displayed counters.
+Reopen the page to see receipts that arrive after execution finishes.
+
+Read the status, reason, spent attempts and provider outcome separately. The
+executor looks up the original number across the full EasyWeek workspace and
+checks the current card for the approved UUID. If that card now has another
+number, the position is excluded. An incomplete lookup holds the position.
+A customer saying “Danke” may still get a follow-up. STOP, a new booking or an
+active future booking blocks it. A closed window stays closed across downtime. Use the schedule
 stop control to cancel the remaining positions, including before a first run.
 The stop control remains available when sending is disabled. A terminal stop also
 closes the covered source positions to manual follow-up. Read the stored
-attempt outcome after any interruption. When a provider requests a pause,
-checks on other Karlsruhe schedules also wait. The closing time of each
-position stays fixed.
+attempt outcome after any interruption. A provider's Retry-After, including one
+received on a message POST, pauses subsequent Karlsruhe claims. This applies
+even to positions already being checked. Each window closes at its original
+time. If the executor observes a pause after spending an attempt and before
+calling Meta, it records that outcome and keeps the attempt spent.
 
 A pending read receipt or failure for a relevant WhatsApp message can also put a
 position on hold. The executor checks again after the inbox worker has processed
 the event, while the position's window is open. In the narrow audience, a
 confirmed read then excludes the position. In the broader audience, the other
-eligibility checks still apply.
+eligibility checks still apply. One webhook can carry several statuses and
+inbound messages. A failure processing any part keeps the event pending for
+this check, even when the inbox worker has already saved this customer's signed
+receipt. The position may expire while the inbox event awaits resolution.
 
 An authenticated GET to `/ops/voucher-mailings/{batch_id}/followup/status`
 returns the same schedule information. For database diagnostics, run the following
