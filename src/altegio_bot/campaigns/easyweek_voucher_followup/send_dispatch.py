@@ -888,6 +888,12 @@ async def _pre_post_refusal(
             row.evidence = {**row.evidence, ids.SCHEDULED_POST_ADMITTED: True}
     except (SQLAlchemyError, OSError):
         return "followup_provider_pause_unavailable_before_post"
+    # Committing the handoff and returning its connection can take time. These
+    # process-local gates run again with no intervening await before the POST.
+    if not scheduling_enabled():
+        return ids.SEND_DISABLED
+    if expires_at is not None and now() >= expires_at:
+        return "followup_expired_before_post"
     return None
 
 
@@ -953,7 +959,7 @@ async def deliver_claimed(
         http_status=http_status,
         scheduled_retry_after=retry_after_seconds,
         scheduled_post_started=contract.scheduled and requests == 1,
-        now=now(),
+        now=now,
     )
     return status, reason, requests
 

@@ -1695,7 +1695,7 @@ async def record_send_outcome(
     http_status: int | None = None,
     scheduled_retry_after: float | None = None,
     scheduled_post_started: bool = False,
-    now: datetime | None = None,
+    now: datetime | Callable[[], datetime] | None = None,
 ) -> str:
     """Write down what the one external request turned out to be.
 
@@ -1714,8 +1714,9 @@ async def record_send_outcome(
     receipt, and §46.3's precedence is that a success is not rolled back.
     """
     from altegio_bot.campaigns.easyweek_voucher_followup import callbacks as callbacks_module
+    from altegio_bot.campaigns.easyweek_voucher_followup import late_receipts
 
-    moment = now or utcnow()
+    moment = now() if callable(now) else now or utcnow()
     async with session_maker() as session:
         async with session.begin():
             if scheduled_retry_after is not None:
@@ -1758,6 +1759,15 @@ async def record_send_outcome(
             )
             if row.status != FOLLOWUP_SEND_CLAIMED and not recovered_in_flight:
                 return "superseded"
+            check_journal = (
+                provider_message_id is not None
+                and scheduled_post_started
+                and row.schedule_item_id is not None
+                and row.claimed_at is not None
+                and (now() if callable(now) else moment) >= row.claimed_at + ids.SCHEDULED_RECEIPT_GRACE
+            )
+            if check_journal:
+                row.evidence = {**row.evidence, ids.SCHEDULED_RECEIPT_RECHECK: True}
             row.status = status
             row.reason_code = reason_code
             row.provider_message_id = provider_message_id
@@ -1775,7 +1785,9 @@ async def record_send_outcome(
                     provider_message_id=str(provider_message_id),
                     now=moment,
                 )
-            return "recorded"
+    if check_journal:
+        await late_receipts.reconcile(session_maker, now=moment, send_id=send_id)
+    return "recorded"
 
 
 async def run_counters(

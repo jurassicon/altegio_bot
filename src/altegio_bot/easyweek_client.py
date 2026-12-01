@@ -55,7 +55,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from altegio_bot.easyweek_migration.customers import normalized_international_phone
-from altegio_bot.provider_read_admission import admit_provider_get
+from altegio_bot.provider_read_admission import admit_provider_get, publish_provider_retry_after
 from altegio_bot.settings import settings
 
 logger = logging.getLogger("easyweek_client")
@@ -753,6 +753,7 @@ class EasyWeekClient:
                         # Told to whoever shares this key, before this request
                         # decides anything for itself.
                         watcher(retry_after)
+                    await publish_provider_retry_after(retry_after)
                 if retry_after is not None and retry_after > _RETRY_AFTER_MAX_SEC:
                     # The server named a delay longer than this client waits.
                     # Retrying before it elapses is the request it just refused,

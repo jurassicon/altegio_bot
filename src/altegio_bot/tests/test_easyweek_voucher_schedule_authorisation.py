@@ -181,6 +181,22 @@ async def record_delivery(session_maker, primary, transports):
         return (await db.scalars(select(EasyWeekVoucherProductionBatchItem))).one()
 
 
+async def record_primary_status(session_maker, item, kind, *, signed=True):
+    status = status_payload(
+        provider_message_id=item.provider_message_id,
+        kind=kind,
+        phone_number_id=SENDER_PHONE_NUMBER_ID,
+        recipient_phone=PHONES[0],
+        event_at=item.send_attempted_at + timedelta(seconds=5),
+    )
+    async with session_maker.begin() as db:
+        assert (
+            await ledger.apply_webhook_transition(db, provider_message_id=item.provider_message_id, status=kind)
+        ).applied
+        receipt = await delivery_evidence.record_status_receipt(db, status=status, kind=kind, signature_verified=signed)
+        assert receipt.stored == signed
+
+
 @pytest.mark.parametrize(
     ("mode", "change", "expected", "reason"),
     [
@@ -214,21 +230,7 @@ async def test_ops_deliver_and_due_worker_recheck_after_danke(
     item = await record_delivery(session_maker, FakeSender(), transports)
     kind = "read" if mode == "delivered_unread_or_read" else "delivered"
     anchor = item.send_attempted_at
-    status = status_payload(
-        provider_message_id=item.provider_message_id,
-        kind=kind,
-        phone_number_id=SENDER_PHONE_NUMBER_ID,
-        recipient_phone=PHONES[0],
-        event_at=anchor + timedelta(seconds=5),
-    )
-    async with session_maker.begin() as db:
-        assert (
-            await ledger.apply_webhook_transition(db, provider_message_id=item.provider_message_id, status=kind)
-        ).applied
-        receipt = await delivery_evidence.record_status_receipt(
-            db, status=status, kind=kind, signature_verified=change != "unsigned"
-        )
-        assert receipt.stored == (change != "unsigned")
+    await record_primary_status(session_maker, item, kind, signed=change != "unsigned")
     await seed_customer_reply(
         session_maker,
         phone=PHONES[0],
@@ -404,7 +406,7 @@ async def test_expired_unsent_primary_requires_fresh_permission_and_competing_co
         page = await ui_client.get(base)
         assert page.status_code == 200
         assert "Остановлено: 1" in page.text and "Ожидает: 1" not in page.text
-    assert await scheduled_dispatch.run_due_once(
+    assert not await scheduled_dispatch.run_due_once(
         session_maker, transports=transports, now=lambda: item.send_attempted_at + timedelta(days=3)
     )
     async with session_maker() as db:
@@ -415,6 +417,62 @@ async def test_expired_unsent_primary_requires_fresh_permission_and_competing_co
             send_identity.TERMINALLY_STOPPED,
         )
         assert current["attempts"] == 0
+
+
+async def test_stopping_overlapping_schedule_preserves_stop_after_history_get(
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
+):
+    payload = await prepare_delivery(session_maker, transports, monkeypatch, count=1)
+    monkeypatch.setattr(settings, "easyweek_location_map", location_map())
+    payload["schedule"] = {"audience_mode": "delivered_unread", "start_days": 2, "end_days": 5}
+    await confirm_delivery(ui_client, payload)
+    await _expire_primary(session_maker, transports)
+    await confirm_delivery(ui_client, payload)
+    item = await record_delivery(session_maker, FakeSender(), transports)
+    await record_primary_status(session_maker, item, "delivered")
+
+    customer = str(item.easyweek_customer_uuid)
+    anchor = item.send_attempted_at
+    future = booking(customer_uuid=customer, index=1, start=anchor + timedelta(days=8), completed=False)
+    history = FakeHistoryReader(bookings={customer: [future]})
+    reading, resume = asyncio.Event(), asyncio.Event()
+
+    async def delayed_history(*args, **kwargs):
+        reading.set()
+        await resume.wait()
+        return await history.list_customer_bookings(*args, **kwargs)
+
+    monkeypatch.setattr(transports.reader_obj, "list_customer_bookings", delayed_history)
+    monkeypatch.setattr(followup_ops, "SessionLocal", session_maker)
+    sender = CountingSender()
+    followup = StubTransports(reader=transports.reader_obj, sender=sender)
+    base = f"/ops/voucher-mailings/{item.batch_id}/followup"
+
+    async def status():
+        response = await ui_client.get(base + "/status", headers={"X-Ops-Schedule-View": "1"})
+        assert response.status_code == 200
+        return response.json()
+
+    async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+        worker = tasks.create_task(
+            scheduled_dispatch.run_due_once(session_maker, transports=followup, now=lambda: anchor + timedelta(days=3))
+        )
+        await reading.wait()
+        prior, current = (await status())["schedules"]
+        assert current["counters"] == {"checking": 1}
+        assert (await ui_client.post(f"{base}/schedules/{prior['id']}/stop")).status_code == 200
+        stopped = await status()
+        resume.set()
+    assert worker.result()
+    finished = await status()
+    assert finished["schedules"] == stopped["schedules"]
+    assert finished["schedules_html"] == stopped["schedules_html"]
+    prior_after, current_after = finished["schedules"]
+    assert prior_after["rows"] == prior["rows"]
+    assert current_after["counters"] == {"stopped": 1}
+    assert current_after["rows"][0]["reason_code"] == send_identity.TERMINALLY_STOPPED
+    assert "По этому получателю сохранена окончательная остановка" in finished["schedules_html"]
+    assert current_after["attempts"] == sender.count == 0
 
 
 async def test_new_primary_schedule_cannot_reopen_a_terminal_schedule_stop(

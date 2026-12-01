@@ -2199,23 +2199,32 @@ stop control to cancel the remaining positions, including before a first run.
 The stop control remains available when sending is disabled. Stopping an older
 schedule also stops each still-pending position it shares with a later approval.
 The page and the status endpoint show that decision immediately, even when the
-worker is off or the window has yet to open. The other schedule's independent
+worker is off or the window has yet to open. If EasyWeek later returns a
+booking for a check that was in progress, Ops keeps the operator's stop,
+its time and the spent-attempt count. The other schedule's independent
 positions keep their own decisions. A terminal stop also closes the covered
 source positions to manual follow-up.
 
-A provider's Retry-After pauses subsequent Karlsruhe checks and claims. This
-includes a 503 with a valid Retry-After on the Meta template list. A read
-already in flight can finish. The next page, retry or check waits for the pause
-to end, subject to the original closing time of that position. If the executor
-observes a pause after spending an attempt and before calling Meta, it records
-that outcome and keeps the attempt spent.
+A positive Retry-After from EasyWeek or the Meta template list pauses
+subsequent Karlsruhe checks and claims. This includes a Meta 503 with that
+header. The executor also honours a pause returned by a message POST.
+Workers share the deadline reported by the reader, including
+while the first worker is waiting to retry or after its schedule is stopped.
+A read already in flight can finish. The next page, retry or check waits for
+the pause to end, subject to the position's original closing time. After
+committing permission for its one POST, the worker checks the closing time and
+runtime flags again. If the window has closed, a flag is off or the worker
+observes a shared pause before the POST, Ops shows the spent attempt and its
+refusal reason.
 
 After an interruption, check the spent attempt and its provider outcome.
 Recovery closes the attempt to a worker that has yet to start the POST. If the
 POST was admitted before recovery, its late successful response can still
-supply the exact Meta message ID. Signed delivery or read receipts for that
-ID and route can then update the outcome. A lost response leaves the attempt
-spent and the outcome unknown.
+supply the exact Meta message ID. For 20 minutes from the claim, the inbox
+can retain early signed receipts on its route until the ID arrives. For a
+later response, recovery can match retained signed webhook events by that
+exact ID, sender and recipient. If the response is lost, the attempt stays
+spent and its outcome stays unknown.
 
 A pending read receipt or failure for a relevant WhatsApp message can also put a
 position on hold. The executor checks again after the inbox worker has processed
@@ -2264,6 +2273,53 @@ When testing a permitted rollback on an unused installation, the scheduling
 migrations wait for readers of the voucher tables before taking an inbox index
 lock. A rollback ending at `e5b249c8130f` restores the original pending-status
 index used by that release. Webhook inserts may wait while that index is built.
-Continuing directly to `d4a1c6b87e03` removes the scheduling indexes and their
-helper function. If an upgrade stopped after the concurrent index build, use
-the recorded Alembic revision to resume the upgrade or roll back.
+Continuing directly to `d4a1c6b87e03` with the current migrator removes the
+scheduling indexes and their helper function on an installation eligible for
+that downgrade.
+
+### 19.1 Recovering a partial e5 upgrade
+
+If the concurrent index build finishes but a later table lock times out,
+Alembic can still report `e5b249c8130f`. Before selecting a release or
+rollback target, run this catalog query in a read-only transaction on the
+intended database.
+
+```sql
+SELECT v.version_num, l.indisvalid AS legacy_index_valid,
+       pg_get_indexdef(l.indexrelid) AS legacy_index,
+       k.indisvalid AS keys_index_valid, pg_get_indexdef(k.indexrelid) AS keys_index,
+       to_regprocedure('public.wa_status_id_keys_v1(jsonb)') IS NOT NULL AS has_keys_function
+FROM public.alembic_version AS v
+LEFT JOIN pg_catalog.pg_index AS l
+  ON l.indexrelid = to_regclass('public.ix_wa_pending_delivery_status')
+LEFT JOIN pg_catalog.pg_index AS k
+  ON k.indexrelid = to_regclass('public.ix_wa_pending_status_message_keys');
+```
+
+The original e5 release expects a valid `ix_wa_pending_delivery_status`
+partial B-tree on the inbox event ID. Its predicate selects pending events
+containing delivery statuses. Both the GIN index and the helper function are
+absent. An e5 stamp with a missing B-tree, valid GIN and present helper
+identifies the interrupted upgrade described here. A bare `downgrade
+e5b249c8130f` at that stamp succeeds without restoring the B-tree. The old
+release would subsequently fail to drop the missing index on downgrade to d4.
+
+For an approved return to the original e5 release, keep the scheduler
+disabled, allow the blocking transaction to finish and run the following
+with the **current release's migrator** against the same database. Use one
+migration process at a time. The upgrade completes f6, which gives Alembic a
+revision from which it can execute the downgrade that restores the B-tree.
+
+```bash
+uv run alembic upgrade f6b3c19d275a &&
+  uv run alembic downgrade e5b249c8130f
+```
+
+Repeat the catalog query. Switch to the original release only when the
+revision and indexes match the original e5 state described above. For any
+other index definition, invalid index or unexpected revision, inspect the
+migration error before switching. A manual stamp cannot repair an index.
+If continuing the upgrade instead, the current migrator can resume with
+`upgrade head` once the lock clears. If the intended target is d4, the
+current migrator can downgrade directly on an unused installation. Existing
+guards protect recorded authorisations and live offers.

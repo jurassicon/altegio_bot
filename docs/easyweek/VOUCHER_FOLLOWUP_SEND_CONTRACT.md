@@ -646,8 +646,10 @@ The executor derives each window from that position's original attempt, in elaps
 within their windows. Safe reads can be repeated before spending an attempt.
 The executor persists a provider's Retry-After for the shared Karlsruhe integration,
 including a 503 with a valid delay on the Meta template list and a delay returned
-by the outgoing message POST. Each scheduled provider GET checks the shared
-pause before going to the transport, including pages and retries. Each new claim checks
+by the outgoing message POST. A positive delay from an EasyWeek or Meta GET is
+committed at receipt, before the reader can sleep, retry or close. Each scheduled
+provider GET checks the shared pause before going to the transport, including
+pages and retries. Each new claim checks
 the persisted pause in the transaction that spends the attempt. A final check
 before calling the transport can also observe a pause that arose while opening
 the sender. In that case the executor records the reason and keeps the claim spent.
@@ -659,9 +661,21 @@ as a manual send. After a crash or an ambiguous POST, the attempt remains spent.
 Recovery and the decision to start the POST are ordered on the same send row.
 If recovery wins, the old worker cannot start the request. If the POST was
 admitted first, a late successful response can record its exact message ID and
-bind a signed receipt for that ID and route. The operator can stop a schedule
+bind a signed receipt for that ID and route. After the admission commit returns,
+the executor checks the three switches and the exclusive end once more immediately
+before calling the transport. A refusal here leaves one spent attempt and zero POSTs.
+A scheduled handoff can retain signed, unowned receipts on its frozen route for
+20 minutes from the claim. When a later POST response supplies the exact ID, the
+executor saves the ID first, then checks the retained signed Meta journal since
+the claim for that ID and both route digests. The inbox and journal use the
+event's receipt time to check its timestamp, so a replay retains the same identity.
+A restart resumes a pending check;
+it cannot repeat the POST. Without the response ID the outcome remains unknown.
+The operator can stop a schedule
 before any attempt. Ops immediately shows the stop for pending positions that
-share the original voucher across approvals. A stop cannot retract an already
+share the original voucher across approvals. Stopping commits the decision for
+those positions and revokes their checking leases. A late history result keeps
+the recorded stop and its timestamp. A stop cannot retract an already
 started POST.
 
 Existing batches and old DELIVER approvals do not acquire a schedule on upgrade.

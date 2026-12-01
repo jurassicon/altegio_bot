@@ -258,30 +258,24 @@ DELIVERY_CLASS_UNKNOWN = "unknown"
 
 
 def parse_meta_error_code(value: object) -> int | None:
-    """One Meta error code as an integer, or ``None``.
+    """One Meta error code representable in the receipt ledgers' INTEGER column.
 
     ``None`` for anything that is not an integer in disguise — a title, a
     sentence, a dict, a float, a bool. A free-text field must never end up
     where a numeric code is expected, so the narrowing happens once, here, and
     an unparseable value is recorded as absent rather than coerced.
     """
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
     if isinstance(value, str):
         candidate = value.strip()
-        if candidate.startswith("-"):
-            candidate = candidate[1:]
-            sign = -1
-        else:
-            sign = 1
-        if candidate.isdigit():
-            try:
-                return sign * int(candidate)
-            except ValueError:
-                return None
-    return None
+        if not candidate.removeprefix("-").isdigit():
+            return None
+        try:
+            value = int(candidate)
+        except ValueError:
+            return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if -(2**31) <= value < 2**31 else None
 
 
 def classify_delivery_error_code(value: object) -> str:

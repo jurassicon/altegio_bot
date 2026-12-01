@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,7 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from altegio_bot.campaigns.easyweek_voucher_followup import followup_template_contract as template
 from altegio_bot.campaigns.easyweek_voucher_followup import identity as ids
-from altegio_bot.campaigns.easyweek_voucher_followup import preview, send_dispatch, send_eligibility, send_ledger
+from altegio_bot.campaigns.easyweek_voucher_followup import (
+    late_receipts,
+    preview,
+    send_dispatch,
+    send_eligibility,
+    send_ledger,
+)
 from altegio_bot.campaigns.easyweek_voucher_followup import send_identity as send_ids
 from altegio_bot.campaigns.easyweek_voucher_followup.eligibility import source_entitlement_digest
 from altegio_bot.campaigns.easyweek_voucher_followup.failure_policy import CURRENT_FAILURE_POLICY
@@ -373,10 +378,16 @@ async def run_due_once(
     deferred = False
     shared_pause: datetime | None = None
 
-    def remember_retry(delay: float) -> None:
+    def remember_retry(delay: float) -> datetime:
         nonlocal cooldown
         deadline = schedule_cooldown.until(now(), delay)
         cooldown = max(cooldown, deadline) if cooldown else deadline
+        return cooldown
+
+    async def persist_retry(delay: float) -> None:
+        deadline = remember_retry(delay)
+        async with session_maker.begin() as session:
+            await schedule_cooldown.extend(session, work.schedule, deadline)
 
     async def before_get() -> None:
         nonlocal deferred, shared_pause
@@ -392,12 +403,7 @@ async def run_due_once(
     try:
         duration = min(MAX_PROOF_AGE, work.until - started).total_seconds()
         async with asyncio.timeout(duration), carrier.reader() as reader:
-            observation = (
-                reader.observing(on_retry_after=remember_retry)
-                if hasattr(reader, "observing")
-                else contextlib.nullcontext()
-            )
-            with observation, guard_provider_reads(before_get):
+            with guard_provider_reads(before_get, on_retry_after=persist_retry):
                 verdict = await send_eligibility.prepare_row(
                     session_maker,
                     gate=work.gate,
@@ -434,7 +440,8 @@ async def run_due_once(
                 remember_retry(RECHECK_INTERVAL.total_seconds())
             else:
                 state = "waiting"
-                remember_retry(verdict.retry_after_seconds)
+                if cooldown is None:
+                    remember_retry(verdict.retry_after_seconds)
         elif verdict.unknown or cooldown or reason in {ids.CONSENT_PENDING_INBOUND, ids.TEMPLATE_UNPROVEN}:
             state = "waiting"
         else:
@@ -490,3 +497,4 @@ async def recover_stale_claims(session_maker: async_sessionmaker[AsyncSession], 
             row.status = FOLLOWUP_SEND_UNKNOWN
             row.reason_code = send_ids.META_UNKNOWN
             row.updated_at = now
+    await late_receipts.reconcile(session_maker, now=now)

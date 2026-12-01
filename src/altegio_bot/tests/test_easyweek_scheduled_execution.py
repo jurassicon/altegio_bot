@@ -402,25 +402,24 @@ async def test_manual_and_scheduled_claims_compete_for_one_post(session_maker, m
 
 
 async def test_throttled_check_obeys_retry_after_and_window(session_maker):
-    import contextlib
+    import httpx
 
-    from altegio_bot.easyweek_client import EasyWeekThrottledError
+    from altegio_bot.easyweek_client import EasyWeekClient
 
     batch_id, carrier, sender = await authorize(session_maker)
 
-    class Throttled(FakeHistoryReader):
-        @contextlib.contextmanager
-        def observing(self, *, on_retry_after):
-            self.observe = on_retry_after
-            yield
+    calls = []
 
-        async def list_customer_bookings(self, *args, **kwargs):
-            self.observe(3600)
-            raise EasyWeekThrottledError("synthetic", status_code=429, retry_after=3600)
+    def throttled(request):
+        calls.append((request.method, request.url.path.rsplit("/", 1)[-1]))
+        return httpx.Response(429, headers={"Retry-After": "3600"})
 
-    reader = Throttled(batch_id=batch_id)
-    carrier.reader_obj = reader
-    await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    async with EasyWeekClient(
+        api_key="synthetic", workspace_slug="synthetic", transport=httpx.MockTransport(throttled)
+    ) as reader:
+        carrier.reader_obj.list_customer_bookings = reader.list_customer_bookings
+        await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    assert calls == [("GET", "bookings")]
     async with session_maker() as db:
         row = await db.scalar(select(Position))
         assert row.next_check_at == NOW + timedelta(hours=1) and row.status == "waiting"

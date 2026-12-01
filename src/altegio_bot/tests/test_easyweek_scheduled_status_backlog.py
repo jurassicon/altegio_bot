@@ -4,8 +4,10 @@ import asyncio
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import select
 
-from altegio_bot.campaigns.easyweek_voucher_followup import pending_statuses, scheduled_dispatch
+from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, pending_statuses, scheduled_dispatch
+from altegio_bot.models.models import EasyWeekVoucherFollowupCallback as Callback
 from altegio_bot.models.models import WhatsAppEvent
 from altegio_bot.settings import settings
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW, PHONE_NUMBER_ID, person
@@ -24,6 +26,42 @@ def payload(message_id, kind, *, phone=PHONE_NUMBER_ID, recipient=None):
     if kind == "failed":
         status["errors"] = [{"code": 131026, "title": "Recipient unavailable"}]
     return result
+
+
+@pytest.mark.parametrize("early", [True, False], ids=["unmatched-inbox", "late-journal"])
+async def test_oversized_failure_code_preserves_the_following_signed_read(session_maker, monkeypatch, early):
+    _, carrier, sender = await authorize(session_maker)
+    clock = [NOW]
+    monkeypatch.setattr(callbacks, "utcnow", lambda: clock[0])
+    monkeypatch.setattr(settings, "whatsapp_allowed_phone_number_ids", PHONE_NUMBER_ID)
+    simulated_post = sender.send_voucher_template
+
+    async def respond_after_webhook(**kwargs):
+        answer = await simulated_post(**kwargs)
+        if not early:
+            clock[0] += timedelta(hours=1)
+        message = payload(answer.provider_message_id, "failed")
+        statuses = message["entry"][0]["changes"][0]["value"]["statuses"]
+        statuses[0]["errors"][0]["code"] = 2**40
+        statuses.append({**statuses[0], "status": "read", "errors": []})
+        response = await _ingest(session_maker, message, monkeypatch=monkeypatch)
+        assert response.status_code == 200 and not response.json()["ignored"]
+        event_id = response.json()["id"]
+        async with session_maker.begin() as db:
+            (await db.get(WhatsAppEvent, event_id)).received_at = clock[0]
+        if early:
+            await _process(session_maker, CaptureProvider(), event_id)
+        return answer
+
+    monkeypatch.setattr(sender, "send_voucher_template", respond_after_webhook)
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: clock[0])
+    assert sender.count == 1 and await reports(session_maker) == ([("attempted", None)], [("read", 1)])
+    async with session_maker() as db:
+        facts = (await db.scalars(select(Callback).order_by(Callback.id))).all()
+        assert [(f.kind, f.match_state, f.meta_error_code) for f in facts] == [
+            ("failed", "confirmed", None),
+            ("read", "confirmed", None),
+        ]
 
 
 @pytest.mark.parametrize(

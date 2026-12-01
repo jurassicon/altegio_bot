@@ -87,6 +87,8 @@ from altegio_bot.webhooks.common import (
     resolve_chatwoot_tenant_inbox,
     safe_log_value,
 )
+from altegio_bot.webhooks.whatsapp_statuses import HANDLED_STATUSES as _WA_HANDLED_STATUSES
+from altegio_bot.webhooks.whatsapp_statuses import extract_statuses
 from altegio_bot.whatsapp_consent import (
     LedgerState,
     apply_inbound_consent,
@@ -101,7 +103,6 @@ from altegio_bot.whatsapp_inbound_commands import (
     extract_message_text,
     first_command_token,
     normalize_command_text,
-    parse_event_timestamp,
 )
 from altegio_bot.whatsapp_window import is_whatsapp_customer_window_open, normalize_phone
 from altegio_bot.workers.promo_lead_handler import (
@@ -199,7 +200,6 @@ _WA_STATUS_RANK: dict[str, int] = {
 }
 
 # Meta status values we will apply to OutboxMessage.
-_WA_HANDLED_STATUSES = frozenset({"sent", "delivered", "read", "failed"})
 
 
 def utcnow() -> datetime:
@@ -1629,63 +1629,11 @@ def _delivery_retry_delay_seconds(attempt: int) -> int:
     return _DELIVERY_RETRY_DELAYS_SECONDS[attempt - 1]
 
 
-def _extract_statuses(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    statuses: list[dict[str, Any]] = []
-
-    for entry in list_or_empty(payload.get("entry")):
-        if not isinstance(entry, dict):
-            continue
-        for change in list_or_empty(entry.get("changes")):
-            if not isinstance(change, dict):
-                continue
-            value = change.get("value") or {}
-            if not isinstance(value, dict):
-                continue
-            metadata = value.get("metadata") or {}
-            if not isinstance(metadata, dict):
-                metadata = {}
-            # Normalise to str|None at the boundary: the action dict flows into
-            # SQL lookups, logs and stored meta, none of which may see a
-            # dict/list/number here.
-            phone_number_id = nonempty_str(metadata.get("phone_number_id"))
-
-            for st in list_or_empty(value.get("statuses")):
-                if not isinstance(st, dict):
-                    continue
-                wamid = st.get("id")
-                status = str(st.get("status") or "").strip().lower()
-                if not isinstance(wamid, str) or not wamid.strip() or status not in _WA_HANDLED_STATUSES:
-                    continue
-
-                errors = st.get("errors")
-                first_error: dict[str, Any] = {}
-                if isinstance(errors, list) and errors and isinstance(errors[0], dict):
-                    first_error = errors[0]
-                error_data = first_error.get("error_data")
-                if not isinstance(error_data, dict):
-                    error_data = {}
-
-                statuses.append(
-                    {
-                        "provider_message_id": wamid.strip(),
-                        "status": status,
-                        "timestamp": st.get("timestamp"),
-                        # The PROVEN moment the status describes, kept apart
-                        # from the raw value and from when we saw it. ``None``
-                        # whenever it cannot be parsed into a plausible one, so
-                        # durable evidence records an unknown event time rather
-                        # than a number the sender chose.
-                        "event_at": parse_event_timestamp(st.get("timestamp"), observed_at=utcnow()),
-                        "recipient_id": st.get("recipient_id"),
-                        "phone_number_id": phone_number_id,
-                        "error_code": first_error.get("code"),
-                        "error_title": first_error.get("title"),
-                        "error_message": first_error.get("message"),
-                        "error_details": error_data.get("details"),
-                    }
-                )
-
-    return statuses
+def _extract_statuses(payload: dict[str, Any], event: WhatsAppEvent) -> list[dict[str, Any]]:
+    # A timestamp outside the skew tolerance at ingress stays unproven, even
+    # when the ordinary worker or the journal processes it much later.
+    received_at = getattr(event, "received_at", None)
+    return extract_statuses(payload, observed_at=received_at or utcnow())
 
 
 def _classify_delivery_failure(status: dict[str, Any]) -> str:
@@ -5465,7 +5413,7 @@ async def apply_delivery_statuses(
                 return None
             if _is_operator_relay(payload) or _is_chatwoot_origin(event, payload):
                 return None
-            statuses = _extract_statuses(payload)
+            statuses = _extract_statuses(payload, event)
             if not statuses:
                 return None
             logger.info(
@@ -5543,7 +5491,7 @@ async def handle_event(
     # message and header locks, which is what keeps them out of the HTTP calls
     # further down. A direct caller that has not done that gets the historical
     # behaviour: statuses inside this transaction.
-    statuses = [] if (chatwoot_origin or statuses_handled) else _extract_statuses(payload)
+    statuses = [] if (chatwoot_origin or statuses_handled) else _extract_statuses(payload, event)
     if statuses:
         logger.info(
             "status_webhook: received %d status update(s) event_id=%s",

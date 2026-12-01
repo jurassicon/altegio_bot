@@ -59,12 +59,16 @@ async def stop_schedule(
         if schedule.stopped_at is None:
             now = datetime.now(UTC)
             schedule.stopped_at, schedule.stopped_by = now, principal
+            # STOP owns the original vouchers across approvals. Lock and close
+            # all their pending positions in this transaction so a returning
+            # eligibility check cannot replace the operator's decision.
+            sources = select(Item.source_item_id).where(Item.schedule_id == schedule_id)
             await db.execute(
                 update(Item)
-                .where(Item.schedule_id == schedule_id, Item.status.in_(("waiting", "checking")))
+                .where(Item.source_item_id.in_(sources), Item.status.in_(("waiting", "checking")))
                 .values(
                     status="stopped",
-                    reason_code="schedule_stopped",
+                    reason_code=case((Item.schedule_id == schedule_id, "schedule_stopped"), else_=TERMINALLY_STOPPED),
                     next_check_at=None,
                     lease_token=None,
                     checked_at=now,

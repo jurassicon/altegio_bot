@@ -95,6 +95,10 @@ PLAN_MAX_AGE: Final = timedelta(minutes=10)
 # ever reached when the single executor died: a live one renews while it works.
 LEASE: Final = timedelta(minutes=10)
 
+# One claim lease plus one grace lease for status/HTTP ordering after recovery.
+SCHEDULED_RECEIPT_GRACE: Final = 2 * LEASE
+SCHEDULED_RECEIPT_RECHECK: Final = "scheduled_receipt_recheck"
+
 # The exact line past which this original recipient's one extra attempt is
 # spent. Named rather than described, because the whole safety argument of this
 # stage is that everybody means the same line by it.

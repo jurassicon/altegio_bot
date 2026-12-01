@@ -1,6 +1,7 @@
 """The next provider GET has its own admission, even midway through a live proof."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 
@@ -10,6 +11,7 @@ from sqlalchemy import select
 
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import DELIVERY_UNKNOWN, DeliveryOutcome
 from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch as scheduler
+from altegio_bot.campaigns.easyweek_voucher_followup.schedule import stop_schedule
 from altegio_bot.easyweek_client import EasyWeekClient
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
 from altegio_bot.models.models import EasyWeekVoucherFollowupScheduleItem as Position
@@ -147,3 +149,134 @@ async def test_inflight_read_finishes_without_starting_another_during_a_shared_p
             assert sender.count == 0 and (await reports(session_maker))[0][-1][0] == "expired"
         else:
             assert sender.count == 1 and calls[-3:] == ["customers", who["customer_uuid"], "bookings"]
+
+
+@pytest.mark.parametrize("competing_operation", ["claimed_post", "next_get", "window_expires"])
+async def test_easyweek_backoff_is_durable_before_sleep(session_maker, competing_operation):
+    """Another worker can already own a claim, or start checking after the original schedule stops."""
+    first_batch, first, first_sender = await authorize(session_maker)
+    slot = {"state": "delivered", "index": 3}
+    if competing_operation == "window_expires":
+        slot["attempted_at"] = NOW - timedelta(days=29) + timedelta(seconds=3)
+    second_batch, second, second_sender = await authorize(
+        session_maker, slots=[slot], end=29 if competing_operation == "window_expires" else 30
+    )
+    second.reader_obj.people = {1: 3}
+    claimed_post = competing_operation == "claimed_post"
+    reading, reader_batch = (second, second_batch) if claimed_post else (first, first_batch)
+    async with session_maker() as db:
+        schedule_id = await db.scalar(select(Schedule.id).where(Schedule.source_batch_id == reader_batch))
+
+    opening_sender, release_sender = asyncio.Event(), asyncio.Event()
+    sleeping = asyncio.Event()
+    received = []
+
+    @asynccontextmanager
+    async def held_sender():
+        opening_sender.set()
+        await release_sender.wait()
+        yield first_sender
+
+    async def sleep(delay):
+        assert delay == 9
+        sleeping.set()
+        await asyncio.Future()  # The test cancels the worker while it is waiting to retry.
+
+    def throttle(request):
+        received.append(request.method)
+        return httpx.Response(429, headers={"Retry-After": "9"})
+
+    # Count the other worker's physical lookup; its remaining reads use synthetic cards/history.
+    who = person(3)
+    next_gets = []
+
+    def lookup(request):
+        next_gets.append(request.method)
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"uuid": who["customer_uuid"], "phone": who["phone"]}],
+                "meta": {"current_page": 1, "last_page": 1, "total": 1},
+            },
+        )
+
+    now = NOW
+    async with (
+        EasyWeekClient(
+            api_key="test", workspace_slug="test", transport=httpx.MockTransport(throttle), sleep=sleep
+        ) as throttled,
+        EasyWeekClient(api_key="test", workspace_slug="test", transport=httpx.MockTransport(lookup)) as healthy,
+        asyncio.timeout(15),
+        asyncio.TaskGroup() as tasks,
+    ):
+        second.reader_obj.list_customers = healthy.list_customers
+        reading.reader_obj.list_customers = throttled.list_customers
+        reading.reader_obj.observing = throttled.observing
+        if claimed_post:
+            first.sender = held_sender
+            sending = tasks.create_task(scheduler.run_due_once(session_maker, transports=first, now=lambda: now))
+            await opening_sender.wait()
+        waiting = tasks.create_task(scheduler.run_due_once(session_maker, transports=reading, now=lambda: now))
+        await sleeping.wait()
+        deadline = NOW + timedelta(seconds=9)
+        async with session_maker() as db:
+            persisted_before_sleep = (await db.get(Schedule, schedule_id)).cooldown_until
+        if claimed_post:
+            release_sender.set()
+            assert await sending
+            assert first_sender.count == 0
+            assert (await reports(session_maker))[1] == [("unknown", 1)]
+        else:
+            assert await stop_schedule(session_maker, batch_id=reader_batch, schedule_id=schedule_id, principal="ops")
+            # Simulate a restart while the provider's pause is still active.
+            waiting.cancel()
+            now += timedelta(seconds=1)
+            assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: now)
+            assert next_gets == [] and second_sender.count == 0
+            now = deadline
+            assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: now)
+            if competing_operation == "window_expires":
+                assert (await reports(session_maker))[0][-1][0] == "expired"
+                assert next_gets == [] and second_sender.count == 0
+            else:
+                assert next_gets == ["GET"] and second_sender.count == 1
+        assert persisted_before_sleep == deadline
+        assert received == ["GET"]
+        waiting.cancel()
+
+
+@pytest.mark.parametrize("provider", ["easyweek", "meta"])
+async def test_long_delay_is_anchored_to_the_response_before_reader_closes(session_maker, provider):
+    _, carrier, sender = await authorize(session_maker)
+    now = NOW
+    deadlines_at_close = []
+    calls = []
+
+    def unavailable(request):
+        calls.append(request.method)
+        return httpx.Response(503, headers={"Retry-After": "120"})
+
+    @asynccontextmanager
+    async def reader():
+        nonlocal now
+        yield carrier.reader_obj
+        async with session_maker() as session:
+            deadlines_at_close.append(await session.scalar(select(Schedule.cooldown_until)))
+        now += timedelta(seconds=4)
+
+    carrier.reader = reader
+    async with (
+        EasyWeekClient(api_key="test", workspace_slug="test", transport=httpx.MockTransport(unavailable)) as easyweek,
+        template_client(unavailable) as meta,
+    ):
+        if provider == "easyweek":
+            carrier.reader_obj.list_customers = easyweek.list_customers
+            carrier.reader_obj.observing = easyweek.observing
+        else:
+            carrier.templates_obj = meta
+        assert await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: now)
+    expected = NOW + timedelta(seconds=120)
+    async with session_maker() as session:
+        assert await session.scalar(select(Schedule.cooldown_until)) == expected
+        assert await session.scalar(select(Position.next_check_at)) == expected
+    assert deadlines_at_close == [expected] and calls == ["GET"] and sender.count == 0

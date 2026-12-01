@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
+import shutil
 import subprocess
 import uuid as uuid_module
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -3678,6 +3681,20 @@ async def test_pending_status_index_recovers_invalid_build_and_reuses_completed_
         await connection.close()
 
 
+async def _interrupt_c7_after_index_build(database_url, connection):
+    database = await connection.fetchval("SELECT quote_ident(current_database())")
+    await connection.execute(f"ALTER DATABASE {database} SET lock_timeout TO '800ms'")
+    try:
+        async with connection.transaction():
+            # Hold the voucher relation only. A registered snapshot can also
+            # delay CREATE INDEX CONCURRENTLY, before the c7 DDL under test.
+            await connection.execute("LOCK TABLE easyweek_voucher_followup_schedule_items IN ACCESS SHARE MODE")
+            result = await asyncio.to_thread(_alembic, database_url, "upgrade", "c7de1084af92")
+            assert result.returncode != 0 and "lock timeout" in result.stderr and "c7de1084af92" in result.stderr
+    finally:
+        await connection.execute(f"ALTER DATABASE {database} RESET lock_timeout")
+
+
 @pytest.mark.parametrize("recovery", ["upgrade", "downgrade"])
 async def test_recover_from_failed_c7_after_concurrent_inbox_build(disposable_database, recovery):
     import asyncpg
@@ -3687,15 +3704,7 @@ async def test_recover_from_failed_c7_after_concurrent_inbox_build(disposable_da
     dsn = disposable_database.replace("postgresql+asyncpg://", "postgresql://", 1)
     connection = await asyncpg.connect(dsn)
     try:
-        database = await connection.fetchval("SELECT quote_ident(current_database())")
-        await connection.execute(f"ALTER DATABASE {database} SET lock_timeout TO '800ms'")
-        async with connection.transaction():
-            # Hold the voucher relation only. A registered snapshot can also
-            # delay CREATE INDEX CONCURRENTLY, before the c7 DDL under test.
-            await connection.execute("LOCK TABLE easyweek_voucher_followup_schedule_items IN ACCESS SHARE MODE")
-            result = await asyncio.to_thread(_alembic, disposable_database, "upgrade", "head")
-            assert result.returncode != 0 and "lock timeout" in result.stderr and "c7de1084af92" in result.stderr
-        await connection.execute(f"ALTER DATABASE {database} RESET lock_timeout")
+        await _interrupt_c7_after_index_build(disposable_database, connection)
         assert await connection.fetchval("SELECT version_num FROM alembic_version") == "e5b249c8130f"
         valid_index = """SELECT indexrelid::oid FROM pg_index
                          WHERE indexrelid=to_regclass('ix_wa_pending_status_message_keys') AND indisvalid"""
@@ -3713,6 +3722,56 @@ async def test_recover_from_failed_c7_after_concurrent_inbox_build(disposable_da
                    AND to_regclass('ix_wa_pending_delivery_status') IS NULL
                    AND to_regprocedure('wa_status_id_keys_v1(jsonb)') IS NULL
             """)
+    finally:
+        await connection.close()
+
+
+async def test_documented_repair_of_partial_e5_accepts_the_published_migration(disposable_database, tmp_path):
+    import asyncpg
+
+    # Run the published e5 upgrade and downgrade even in a shallow CI checkout.
+    # Only the e5 revision changed the schema exercised by the older binary here.
+    root = Path(_repo_root())
+    shutil.copyfile(root / "alembic.ini", tmp_path / "alembic.ini")
+    shutil.copytree(root / "alembic", tmp_path / "alembic", ignore=shutil.ignore_patterns("__pycache__"))
+    original = Path(__file__).parent / "fixtures" / "c4ab47a" / "e5b249c8130f_scheduled_voucher_followup.py"
+    shutil.copyfile(original, tmp_path / "alembic" / "versions" / original.name)
+    legacy_config = ("-c", str(tmp_path / "alembic.ini"))
+
+    async def migrate(*args):
+        result = await asyncio.to_thread(_alembic, disposable_database, *args)
+        assert result.returncode == 0, result.stderr
+
+    e5, d4 = "e5b249c8130f", "d4a1c6b87e03"
+    await migrate(*legacy_config, "upgrade", e5)
+    connection = await asyncpg.connect(disposable_database.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        original_index = await connection.fetchval("SELECT pg_get_indexdef('ix_wa_pending_delivery_status'::regclass)")
+        await _interrupt_c7_after_index_build(disposable_database, connection)
+        await migrate("downgrade", e5)  # succeeds without running any DDL
+        old_rollback = await asyncio.to_thread(_alembic, disposable_database, *legacy_config, "downgrade", d4)
+        assert old_rollback.returncode != 0
+        assert 'index "ix_wa_pending_delivery_status" does not exist' in old_rollback.stderr, old_rollback.stderr
+
+        section = Path(RUNBOOK).read_text(encoding="utf-8").split("### 19.1 Recovering a partial e5 upgrade", 1)[1]
+        diagnostics = section.split("```sql\n", 1)[1].split("\n```", 1)[0]
+        commands = section.split("```bash\n", 1)[1].split("\n```", 1)[0]
+        async with connection.transaction(readonly=True):
+            partial = await connection.fetchrow(diagnostics)
+        assert partial["version_num"] == e5 and partial["legacy_index"] is None
+        assert partial["keys_index_valid"] and "USING gin" in partial["keys_index"] and partial["has_keys_function"]
+        for command in commands.split("&&"):
+            executable, run, alembic, direction, target = shlex.split(command)
+            assert (executable, run, alembic) == ("uv", "run", "alembic")
+            await migrate(direction, target)
+        async with connection.transaction(readonly=True):
+            repaired = await connection.fetchrow(diagnostics)
+        assert repaired["version_num"] == e5 and repaired["legacy_index_valid"]
+        assert repaired["legacy_index"] == original_index
+        assert repaired["keys_index"] is None and not repaired["has_keys_function"]
+
+        await migrate(*legacy_config, "downgrade", d4)
+        assert await connection.fetchval("SELECT version_num FROM alembic_version") == d4
     finally:
         await connection.close()
 

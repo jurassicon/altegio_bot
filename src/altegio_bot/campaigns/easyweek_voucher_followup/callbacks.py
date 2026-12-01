@@ -53,7 +53,10 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import SCHEDULED_POST_ADMITTED
+from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import (
+    SCHEDULED_POST_ADMITTED,
+    SCHEDULED_RECEIPT_GRACE,
+)
 from altegio_bot.campaigns.easyweek_voucher_production.delivery_evidence import lock_message_identity
 from altegio_bot.models.models import (
     FOLLOWUP_CALLBACK_CONFIRMED,
@@ -373,7 +376,7 @@ async def record_followup_callback(
         },
     )
     if conflict is not None:
-        if after_success:
+        if after_success and inserted is not None:
             row.contradiction_count = int(row.contradiction_count or 0) + 1
             row.updated_at = now
             await session.flush()
@@ -440,11 +443,12 @@ async def record_unmatched_followup_callback(
             .where(
                 send.provider_message_id.is_(None),
                 or_(
-                    send.status == FOLLOWUP_SEND_CLAIMED,
+                    and_(send.run_id.is_not(None), send.status == FOLLOWUP_SEND_CLAIMED),
                     and_(
-                        send.status == FOLLOWUP_SEND_UNKNOWN,
                         send.schedule_item_id.is_not(None),
+                        send.status.in_([FOLLOWUP_SEND_CLAIMED, FOLLOWUP_SEND_UNKNOWN]),
                         send.answered_at.is_(None),
+                        send.claimed_at > now - SCHEDULED_RECEIPT_GRACE,
                         send.evidence.contains({SCHEDULED_POST_ADMITTED: True}),
                         send.sender_digest == observed_sender,
                         send.recipient_digest == observed_recipient,
