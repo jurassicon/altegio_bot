@@ -2185,7 +2185,8 @@ A spent attempt or a terminal stop still prevents another send.
 
 Open the batch's follow-up page to see the schedule. Slot windows appear once the
 source attempt has a time. Times include the Karlsruhe offset. The page updates
-the schedule while positions await checks or a claimed POST awaits its outcome. A failed status read preserves the last displayed counters.
+the schedule while positions await checks or a claimed POST awaits its outcome.
+A failed status read preserves the last displayed counters.
 Reopen the page to see receipts that arrive after execution finishes.
 
 Read the status, reason, spent attempts and provider outcome separately. The
@@ -2195,13 +2196,26 @@ number, the position is excluded. An incomplete lookup holds the position.
 A customer saying “Danke” may still get a follow-up. STOP, a new booking or an
 active future booking blocks it. A closed window stays closed across downtime. Use the schedule
 stop control to cancel the remaining positions, including before a first run.
-The stop control remains available when sending is disabled. A terminal stop also
-closes the covered source positions to manual follow-up. Read the stored
-attempt outcome after any interruption. A provider's Retry-After, including one
-received on a message POST, pauses subsequent Karlsruhe claims. This applies
-even to positions already being checked. Each window closes at its original
-time. If the executor observes a pause after spending an attempt and before
-calling Meta, it records that outcome and keeps the attempt spent.
+The stop control remains available when sending is disabled. Stopping an older
+schedule also stops each still-pending position it shares with a later approval.
+The page and the status endpoint show that decision immediately, even when the
+worker is off or the window has yet to open. The other schedule's independent
+positions keep their own decisions. A terminal stop also closes the covered
+source positions to manual follow-up.
+
+A provider's Retry-After pauses subsequent Karlsruhe checks and claims. This
+includes a 503 with a valid Retry-After on the Meta template list. A read
+already in flight can finish. The next page, retry or check waits for the pause
+to end, subject to the original closing time of that position. If the executor
+observes a pause after spending an attempt and before calling Meta, it records
+that outcome and keeps the attempt spent.
+
+After an interruption, check the spent attempt and its provider outcome.
+Recovery closes the attempt to a worker that has yet to start the POST. If the
+POST was admitted before recovery, its late successful response can still
+supply the exact Meta message ID. Signed delivery or read receipts for that
+ID and route can then update the outcome. A lost response leaves the attempt
+spent and the outcome unknown.
 
 A pending read receipt or failure for a relevant WhatsApp message can also put a
 position on hold. The executor checks again after the inbox worker has processed
@@ -2220,14 +2234,23 @@ phones, client or provider message IDs, message contents or credentials.
 ```sql
 BEGIN READ ONLY;
 SET LOCAL statement_timeout = '5s';
+WITH positions AS (
+    SELECT i.schedule_id, coalesce(f.attempt_count, 0) AS attempts,
+           CASE WHEN i.status IN ('waiting', 'checking')
+                  AND coalesce(f.attempt_count, 0) = 0
+                  AND bool_or(s.stopped_at IS NOT NULL) OVER (PARTITION BY i.source_item_id)
+                THEN 'stopped' ELSE i.status END AS status
+    FROM easyweek_voucher_followup_schedule_items i
+    JOIN easyweek_voucher_followup_schedules s ON s.id = i.schedule_id
+    LEFT JOIN easyweek_voucher_followup_sends f ON f.schedule_item_id = i.id
+)
 SELECT s.id, s.source_batch_id, s.audience_mode, s.start_days, s.end_days,
-       s.authorized_count, s.stopped_at, i.status, count(*) AS positions,
-       coalesce(sum(f.attempt_count), 0) AS spent_attempts
-FROM easyweek_voucher_followup_schedules s
-JOIN easyweek_voucher_followup_schedule_items i ON i.schedule_id = s.id
-LEFT JOIN easyweek_voucher_followup_sends f ON f.schedule_item_id = i.id
-GROUP BY s.id, i.status
-ORDER BY s.id DESC, i.status;
+       s.authorized_count, s.stopped_at, p.status, count(*) AS positions,
+       sum(p.attempts) AS spent_attempts
+FROM positions p
+JOIN easyweek_voucher_followup_schedules s ON s.id = p.schedule_id
+GROUP BY s.id, p.status
+ORDER BY s.id DESC, p.status;
 ROLLBACK;
 ```
 
@@ -2236,3 +2259,11 @@ specific authorisation permanently, use its stop control. A spent attempt is
 never reset for a retry. The schema downgrade refuses to erase schedules or
 a live primary offer carrying an automatic rule; keep the additive schema
 when disabling the feature after real use.
+
+When testing a permitted rollback on an unused installation, the scheduling
+migrations wait for readers of the voucher tables before taking an inbox index
+lock. A rollback ending at `e5b249c8130f` restores the original pending-status
+index used by that release. Webhook inserts may wait while that index is built.
+Continuing directly to `d4a1c6b87e03` removes the scheduling indexes and their
+helper function. If an upgrade stopped after the concurrent index build, use
+the recorded Alembic revision to resume the upgrade or roll back.

@@ -64,6 +64,7 @@ from altegio_bot.meta_templates import (
     UNIVERSAL_JOB_TYPES,
     resolve_meta_template,
 )
+from altegio_bot.provider_read_admission import admit_provider_get
 
 DEFAULT_GRAPH_URL = "https://graph.facebook.com"
 DEFAULT_API_VERSION = "v25.0"
@@ -132,13 +133,20 @@ class ScriptError(RuntimeError):
 
 
 class MetaTemplateRateLimited(ScriptError):
-    """HTTP 429. Only the provider's parsed waiting time can leave the client."""
+    """HTTP 429 or a service-unavailable response with an explicit waiting time."""
 
     def __init__(self, message: str, *, retry_after: str | None) -> None:
         from altegio_bot.easyweek_client import _parse_retry_after
 
         super().__init__(message)
         self.retry_after_seconds = _parse_retry_after(retry_after)
+
+    @classmethod
+    def from_response(cls, response: httpx.Response, message: str) -> MetaTemplateRateLimited | None:
+        if response.status_code not in (429, 503):
+            return None
+        error = cls(message, retry_after=response.headers.get("Retry-After"))
+        return error if response.status_code == 429 or error.retry_after_seconds is not None else None
 
 
 class TemplateStatus(StrEnum):
@@ -795,6 +803,7 @@ class MetaTemplateClient:
             params: dict[str, Any] = {"limit": _PAGE_LIMIT}
             if after is not None:
                 params["after"] = after
+            await admit_provider_get()
             response = await self._client.get(self._url, params=params)
             self._raise_for_meta_error(response, operation="read templates")
             payload = self._json_object(response, operation="read templates")
@@ -851,11 +860,11 @@ class MetaTemplateClient:
                 message = "; ".join(details)
         except ValueError:
             pass
-        if response.status_code == 429:
-            raise MetaTemplateRateLimited(
-                f"cannot {operation}: {message}", retry_after=response.headers.get("Retry-After")
-            )
-        raise ScriptError(f"cannot {operation}: {message}")
+        detail = f"cannot {operation}: {message}"
+        backoff = MetaTemplateRateLimited.from_response(response, detail)
+        if backoff is not None:
+            raise backoff
+        raise ScriptError(detail)
 
 
 def build_parser() -> argparse.ArgumentParser:

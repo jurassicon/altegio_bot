@@ -23,9 +23,10 @@ from altegio_bot.models.models import (
     EasyWeekVoucherProductionOperation,
     MessageTemplate,
 )
+from altegio_bot.ops import voucher_followup as followup_ops
 from altegio_bot.settings import settings
 from altegio_bot.tests.easyweek_voucher_10eur_fixtures import CONFIRM_URL, PLAN_URL, ui_execute
-from altegio_bot.tests.easyweek_voucher_followup_fixtures import location_map
+from altegio_bot.tests.easyweek_voucher_followup_fixtures import TemplateReader, location_map
 from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import (
     CountingSender,
     StubTransports,
@@ -282,6 +283,15 @@ async def test_ops_deliver_and_due_worker_recheck_after_danke(
     assert sender.count == expected_posts
     if expected_posts:
         assert sender.calls[0]["template_name"] == message.FOLLOWUP_META_TEMPLATE_NAME
+        async with session_maker() as db:
+            (sent,) = await schedule_policy.schedule_reports(db, batch_id=item.batch_id)
+        assert await schedule_policy.stop_schedule(
+            session_maker, batch_id=item.batch_id, schedule_id=sent["id"], principal="ops"
+        )
+        async with session_maker() as db:
+            (stopped,) = await schedule_policy.schedule_reports(db, batch_id=item.batch_id)
+        assert stopped["rows"] == sent["rows"]
+        assert stopped["attempts"] == 1
     assert not await scheduled_dispatch.run_due_once(
         session_maker, transports=followup, now=lambda: anchor + timedelta(days=3)
     )
@@ -371,9 +381,29 @@ async def test_expired_unsent_primary_requires_fresh_permission_and_competing_co
         assert prior["attempts"] == current["attempts"] == 0
     # Even after a new explicit opt-in, stopping a schedule covering this
     # original voucher protects that slot before its follow-up window opens.
-    assert await schedule_policy.stop_schedule(
-        session_maker, batch_id=payload["batch_id"], schedule_id=old.id, principal="ops"
-    )
+    monkeypatch.setattr(followup_ops, "SessionLocal", session_maker)
+    prove_template = followup_ops.preview_module.prove_meta_followup_template
+
+    async def template_proof():
+        return await prove_template(TemplateReader())
+
+    monkeypatch.setattr(followup_ops.preview_module, "prove_meta_followup_template", template_proof)
+    base = f"/ops/voucher-mailings/{item.batch_id}/followup"
+    with monkeypatch.context() as disabled:
+        for flag in ("scheduler", "executor", "send"):
+            disabled.setattr(settings, f"easyweek_voucher_followup_{flag}_enabled", False)
+        assert (await ui_client.post(f"{base}/schedules/{old.id}/stop")).status_code == 200
+        status = await ui_client.get(base + "/status")
+        assert status.status_code == 200
+        prior, current = status.json()["schedules"]
+        assert prior["rows"][0]["reason_code"] == scheduled_dispatch.PRIMARY_NOT_SENT
+        assert current["stopped_at"] is None
+        assert current["counters"] == {"stopped": 1}
+        assert current["rows"][0]["reason_code"] == send_identity.TERMINALLY_STOPPED
+        assert current["attempts"] == 0
+        page = await ui_client.get(base)
+        assert page.status_code == 200
+        assert "Остановлено: 1" in page.text and "Ожидает: 1" not in page.text
     assert await scheduled_dispatch.run_due_once(
         session_maker, transports=transports, now=lambda: item.send_attempted_at + timedelta(days=3)
     )
@@ -444,3 +474,11 @@ async def test_new_primary_after_partial_delivery_can_authorize_only_the_unattem
         assert [row["slot"] for row in second["rows"]] == [2]
         assert first["rows"][0]["opens_at"] and first["rows"][1]["opens_at"] is None
         assert second["rows"][0]["opens_at"]
+    assert await schedule_policy.stop_schedule(
+        session_maker, batch_id=payload["batch_id"], schedule_id=second["id"], principal="ops"
+    )
+    async with session_maker() as db:
+        first_after, second_after = await schedule_policy.schedule_reports(db, batch_id=payload["batch_id"])
+    assert first_after == first
+    assert first_after["rows"][0]["status"] == "waiting"
+    assert second_after["counters"] == {"stopped": 1}

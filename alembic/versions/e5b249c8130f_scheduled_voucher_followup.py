@@ -9,6 +9,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
 from alembic import op
+from altegio_bot.models import whatsapp_status_keys_v1 as keys
 
 revision = "e5b249c8130f"
 down_revision = "d4a1c6b87e03"
@@ -22,9 +23,9 @@ APPROVALS = "easyweek_voucher_production_approvals"
 
 
 def upgrade() -> None:
-    # The successor builds the queue index concurrently after this transaction.
-    # Acquiring a write-blocking lock on the shared inbox here would hold up
-    # webhook ingress while unrelated voucher DDL waits for a reader.
+    # A request ending at e5 needs the published index. A request continuing
+    # into f6 builds the replacement concurrently and cancels this legacy DDL.
+    op.get_context().opts["pending_whatsapp_index_ddl"] = (keys.CREATE_LEGACY_INDEX,)
     op.add_column(
         "easyweek_voucher_production_batch_attempts",
         sa.Column("production_approval_id", sa.BigInteger(), nullable=True),
@@ -142,6 +143,8 @@ def downgrade() -> None:
     op.drop_column(SENDS, "schedule_item_id")
     op.drop_table(ITEMS)
     op.drop_table(SCHEDULES)
-    op.drop_index("ix_wa_pending_delivery_status", table_name="whatsapp_events", if_exists=True)
     op.drop_column(APPROVALS, "followup_rule")
     op.drop_column("easyweek_voucher_production_batch_attempts", "production_approval_id")
+    # A concurrent f6 build can be durable while the database is still
+    # stamped e5. A direct rollback must also clean up its index and function.
+    op.get_context().opts["pending_whatsapp_index_ddl"] = (keys.DROP_LEGACY_INDEX, keys.DROP_INDEX, keys.DROP_FUNCTION)

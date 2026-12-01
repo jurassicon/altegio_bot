@@ -863,26 +863,31 @@ async def _pre_post_refusal(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     scheduled: bool,
+    send_id: int,
     expires_at: datetime | None,
     now: Callable[[], datetime],
 ) -> str | None:
-    pause = None
-    if scheduled:
-        # Opening the transport can take time after the durable claim. Observe
-        # a pause already persisted when admission is checked, then release
-        # all database locks before starting the external request.
-        try:
-            async with session_maker.begin() as session:
-                await schedule_cooldown.lock_admission(session)
-                pause = await schedule_cooldown.active_until(session, now())
-        except (SQLAlchemyError, OSError):
-            return "followup_provider_pause_unavailable_before_post"
-        if not scheduling_enabled():
-            return ids.SEND_DISABLED
-    if expires_at is not None and now() >= expires_at:
-        return "followup_expired_before_post"
-    if pause is not None and pause > now():
-        return "followup_provider_pause_before_post"
+    if not scheduled:
+        return "followup_expired_before_post" if expires_at is not None and now() >= expires_at else None
+    try:
+        async with session_maker.begin() as session:
+            await schedule_cooldown.lock_admission(session)
+            row = await session.get(EasyWeekVoucherFollowupSend, send_id, with_for_update=True)
+            if row is None or row.status != ids.CLAIMED or row.evidence.get(ids.SCHEDULED_POST_ADMITTED):
+                return ids.CLAIM_LEASE_LOST
+            pause = await schedule_cooldown.active_until(session, now())
+            moment = now()
+            if not scheduling_enabled():
+                return ids.SEND_DISABLED
+            if expires_at is not None and moment >= expires_at:
+                return "followup_expired_before_post"
+            if pause is not None and pause > moment:
+                return "followup_provider_pause_before_post"
+            # Recovery locks the same row. Only the winner can hand the call
+            # to the transport, and no database transaction spans that call.
+            row.evidence = {**row.evidence, ids.SCHEDULED_POST_ADMITTED: True}
+    except (SQLAlchemyError, OSError):
+        return "followup_provider_pause_unavailable_before_post"
     return None
 
 
@@ -908,8 +913,11 @@ async def deliver_claimed(
         try:
             async with carrier.sender() as sender:
                 refusal = await _pre_post_refusal(
-                    session_maker, scheduled=contract.scheduled, expires_at=expires_at, now=now
+                    session_maker, scheduled=contract.scheduled, send_id=send_id, expires_at=expires_at, now=now
                 )
+                if refusal == ids.CLAIM_LEASE_LOST:
+                    # The recovery or original caller owns the durable result.
+                    return FOLLOWUP_SEND_UNKNOWN, refusal, 0
                 if refusal:
                     # No POST began, but the durable claim is irrevocable.
                     reason = refusal
@@ -944,6 +952,7 @@ async def deliver_claimed(
         provider_message_id=message_id,
         http_status=http_status,
         scheduled_retry_after=retry_after_seconds,
+        scheduled_post_started=contract.scheduled and requests == 1,
         now=now(),
     )
     return status, reason, requests

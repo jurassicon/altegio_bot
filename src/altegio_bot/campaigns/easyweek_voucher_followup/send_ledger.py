@@ -1694,6 +1694,7 @@ async def record_send_outcome(
     provider_message_id: str | None = None,
     http_status: int | None = None,
     scheduled_retry_after: float | None = None,
+    scheduled_post_started: bool = False,
     now: datetime | None = None,
 ) -> str:
     """Write down what the one external request turned out to be.
@@ -1743,9 +1744,19 @@ async def record_send_outcome(
             ).scalar_one_or_none()
             if row is None:
                 return "missing"
-            if row.status != FOLLOWUP_SEND_CLAIMED:
-                # A callback already moved it, or a sweep already called it
-                # unknown. Either is a later or stronger statement than this.
+            # Recovery can run while this very call is awaiting its answer.
+            # Only a handoff this row actually granted can complete that
+            # recovered attempt. Never reinterpret historical unknowns, replace
+            # a previous response, overwrite another ID or demote a receipt.
+            recovered_in_flight = (
+                scheduled_post_started
+                and row.schedule_item_id is not None
+                and row.status == FOLLOWUP_SEND_UNKNOWN
+                and row.answered_at is None
+                and row.provider_message_id is None
+                and row.evidence.get(ids.SCHEDULED_POST_ADMITTED) is True
+            )
+            if row.status != FOLLOWUP_SEND_CLAIMED and not recovered_in_flight:
                 return "superseded"
             row.status = status
             row.reason_code = reason_code

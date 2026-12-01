@@ -572,11 +572,11 @@ async def prove_meta_followup_template(reader: Any | None = None) -> message.Fol
     except MetaTemplateRateLimited as exc:
         return replace(message.prove_meta_templates([]), rate_limited=True, retry_after_seconds=exc.retry_after_seconds)
     except httpx.HTTPStatusError as exc:
-        if exc.response.status_code == 429:
-            from altegio_bot.easyweek_client import _parse_retry_after
-
-            delay = _parse_retry_after(exc.response.headers.get("Retry-After"))
-            return replace(message.prove_meta_templates([]), rate_limited=True, retry_after_seconds=delay)
+        backoff = MetaTemplateRateLimited.from_response(exc.response, "template read deferred")
+        if backoff is not None:
+            return replace(
+                message.prove_meta_templates([]), rate_limited=True, retry_after_seconds=backoff.retry_after_seconds
+            )
         return message.prove_meta_templates([])
     except (ScriptError, httpx.HTTPError):
         return message.prove_meta_templates([])

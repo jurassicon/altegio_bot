@@ -12,6 +12,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.get_context().opts.pop("pending_whatsapp_index_ddl", None)
     op.execute(keys.CREATE_FUNCTION)
     with op.get_context().autocommit_block():
         # A cancelled concurrent build can leave a named INVALID index. IF
@@ -32,9 +33,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Keep the whole downgrade transactional: an older evidence/consent guard
-    # may refuse a later step and must leave the schema and revision intact.
-    # The revised e5 parent has no inbox index. Its reader accepts the original
-    # payloads directly and requires no change to queued events.
-    op.drop_index(keys.INDEX_NAME, table_name="whatsapp_events")
-    op.execute(keys.DROP_FUNCTION)
+    # If the requested boundary is e5, restore its published index. If the
+    # chain continues through e5, that revision requests only cleanup. Neither
+    # path takes a lock on the inbox while voucher DDL can still be waiting.
+    op.get_context().opts["pending_whatsapp_index_ddl"] = (
+        keys.CREATE_LEGACY_INDEX,
+        keys.DROP_INDEX,
+        keys.DROP_FUNCTION,
+    )

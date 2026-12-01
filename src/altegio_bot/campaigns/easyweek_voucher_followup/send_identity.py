@@ -74,6 +74,7 @@ __all__ = [
     "RUN_STOPPED",
     "SEND_CONTRACT_VERSION",
     "SEND_DISABLED",
+    "SCHEDULED_POST_ADMITTED",
     "SOURCE_TERMINAL_STOP",
     "TERMINALLY_STOPPED",
     "attempt_consumed",
@@ -170,6 +171,10 @@ CLAIM_LEASE_LOST: Final = "followup_claim_lease_lost"
 META_ACCEPTED: Final = "followup_meta_accepted"
 META_UNKNOWN: Final = "followup_meta_unknown"
 META_REJECTED: Final = "followup_meta_rejected"
+
+# Durable evidence that the scheduled sender won the final handoff to HTTP.
+# This is permission for its one call, not proof that bytes reached Meta.
+SCHEDULED_POST_ADMITTED: Final = "scheduled_post_admitted"
 
 
 def attempt_consumed(status: str) -> bool:

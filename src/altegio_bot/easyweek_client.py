@@ -55,6 +55,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from altegio_bot.easyweek_migration.customers import normalized_international_phone
+from altegio_bot.provider_read_admission import admit_provider_get
 from altegio_bot.settings import settings
 
 logger = logging.getLogger("easyweek_client")
@@ -692,6 +693,7 @@ class EasyWeekClient:
                 # than once per call, because the barrier belongs to whoever is
                 # awaiting this request.
                 await barrier()
+            await admit_provider_get()
             started = time.monotonic()
             observer = _attempt_observer.get()
             if observer is not None:

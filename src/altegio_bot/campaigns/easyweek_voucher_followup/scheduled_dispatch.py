@@ -45,6 +45,7 @@ from altegio_bot.models.models import (
 )
 from altegio_bot.models.models import EasyWeekVoucherProductionOperation as Operation
 from altegio_bot.models.models import EasyWeekVoucherProductionStopRequest as PrimaryStop
+from altegio_bot.provider_read_admission import guard_provider_reads
 from altegio_bot.utils import utcnow
 from altegio_bot.whatsapp_consent import recheck_consent_boundary
 
@@ -60,6 +61,10 @@ EXPIRED = "followup_window_expired"
 AUTH_CHANGED = "followup_schedule_authorization_unproven"
 CHECK_TIMEOUT = "followup_check_timed_out"
 PROVIDER_PAUSE = "followup_provider_retry_after"
+
+
+class _ReadDeferred(Exception):
+    """Admission refused before a scheduled provider GET reached the transport."""
 
 
 @dataclass(frozen=True)
@@ -224,6 +229,7 @@ async def _resolve(
     moment: datetime,
     *,
     cooldown_until: datetime | None = None,
+    resume_at: datetime | None = None,
 ) -> None:
     async with session_maker.begin() as session:
         # A cancelled or expired slot can still have received a valid instruction
@@ -237,7 +243,9 @@ async def _resolve(
         if moment >= work.until:
             _finish(position, "expired", reason, moment)
         elif state == "waiting":
-            next_check = max(moment + RECHECK_INTERVAL, cooldown_until or moment)
+            next_check = max(resume_at or moment, cooldown_until or moment)
+            if next_check <= moment:
+                next_check = moment + RECHECK_INTERVAL
             _finish(position, state, reason, moment, min(work.until, next_check))
         else:
             _finish(position, state, reason, moment)
@@ -362,11 +370,24 @@ async def run_due_once(
         return progressed
     carrier = transports or send_dispatch.Transports()
     cooldown: datetime | None = None
+    deferred = False
+    shared_pause: datetime | None = None
 
     def remember_retry(delay: float) -> None:
         nonlocal cooldown
         deadline = schedule_cooldown.until(now(), delay)
         cooldown = max(cooldown, deadline) if cooldown else deadline
+
+    async def before_get() -> None:
+        nonlocal deferred, shared_pause
+        if not deferred:
+            async with session_maker.begin() as session:
+                await schedule_cooldown.lock_admission(session)
+                shared_pause = await schedule_cooldown.active_until(session, now())
+            moment = now()
+            deferred = moment >= work.until or (shared_pause is not None and shared_pause > moment)
+        if deferred:
+            raise _ReadDeferred
 
     try:
         duration = min(MAX_PROOF_AGE, work.until - started).total_seconds()
@@ -376,7 +397,7 @@ async def run_due_once(
                 if hasattr(reader, "observing")
                 else contextlib.nullcontext()
             )
-            with observation:
+            with observation, guard_provider_reads(before_get):
                 verdict = await send_eligibility.prepare_row(
                     session_maker,
                     gate=work.gate,
@@ -386,6 +407,22 @@ async def run_due_once(
                     template_reader=carrier.template_reader(),
                     now=started,
                 )
+                # Some proof stages translate a refused read to "unproven".
+                # Preserve the scheduling decision made at the actual GET.
+                if deferred:
+                    raise _ReadDeferred
+    except _ReadDeferred:
+        moment = now()
+        await _resolve(
+            session_maker,
+            work,
+            "waiting",
+            EXPIRED if moment >= work.until else PROVIDER_PAUSE,
+            moment,
+            cooldown_until=cooldown,
+            resume_at=shared_pause,
+        )
+        return True
     except TimeoutError:
         await _resolve(session_maker, work, "waiting", CHECK_TIMEOUT, now(), cooldown_until=cooldown)
         return True

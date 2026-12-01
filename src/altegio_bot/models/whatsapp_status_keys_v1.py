@@ -41,3 +41,12 @@ CREATE_FUNCTION = f"""
     $keys$
 """
 DROP_FUNCTION = "DROP FUNCTION IF EXISTS wa_status_id_keys_v1(jsonb)"
+
+# The original e5 reader and its downgrade both expect this partial btree.
+# These are transactional endpoint changes. The ongoing f6 upgrade still
+# builds its GIN concurrently and repairs interrupted builds.
+CREATE_LEGACY_INDEX = (
+    f"CREATE INDEX IF NOT EXISTS ix_wa_pending_delivery_status ON whatsapp_events (id) WHERE {PENDING}"
+)
+DROP_LEGACY_INDEX = "DROP INDEX IF EXISTS ix_wa_pending_delivery_status"
+DROP_INDEX = f"DROP INDEX IF EXISTS {INDEX_NAME}"

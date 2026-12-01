@@ -645,7 +645,9 @@ The executor derives each window from that position's original attempt, in elaps
 24-hour days. Start is inclusive, end exclusive. Pending positions survive restarts
 within their windows. Safe reads can be repeated before spending an attempt.
 The executor persists a provider's Retry-After for the shared Karlsruhe integration,
-including a delay returned by the outgoing message POST. Each new claim checks
+including a 503 with a valid delay on the Meta template list and a delay returned
+by the outgoing message POST. Each scheduled provider GET checks the shared
+pause before going to the transport, including pages and retries. Each new claim checks
 the persisted pause in the transaction that spends the attempt. A final check
 before calling the transport can also observe a pause that arose while opening
 the sender. In that case the executor records the reason and keeps the claim spent.
@@ -654,8 +656,13 @@ the operator stops the schedule that received the response. Each window still
 expires at its original closing time.
 A committed claim uses the same unique slot, customer and entitlement constraints
 as a manual send. After a crash or an ambiguous POST, the attempt remains spent.
-A signed late callback can still update its delivery outcome. The operator can
-stop a schedule before any attempt. A stop cannot retract an already started POST.
+Recovery and the decision to start the POST are ordered on the same send row.
+If recovery wins, the old worker cannot start the request. If the POST was
+admitted first, a late successful response can record its exact message ID and
+bind a signed receipt for that ID and route. The operator can stop a schedule
+before any attempt. Ops immediately shows the stop for pending positions that
+share the original voucher across approvals. A stop cannot retract an already
+started POST.
 
 Existing batches and old DELIVER approvals do not acquire a schedule on upgrade.
 The operator runbook §19 covers the additional default-off switch and diagnostics.

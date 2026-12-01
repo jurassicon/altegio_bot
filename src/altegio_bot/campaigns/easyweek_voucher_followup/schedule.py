@@ -7,9 +7,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, select, update
+from sqlalchemy import and_, case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import TERMINALLY_STOPPED
 from altegio_bot.models.models import (
     EasyWeekVoucherFollowupSchedule as Schedule,
 )
@@ -83,6 +84,7 @@ async def schedule_reports(session: AsyncSession, *, batch_id: int) -> list[dict
             Send.status,
             Send.attempt_count,
             Send.reason_code,
+            func.min(Schedule.stopped_at).over(partition_by=Item.source_item_id),
         )
         .join(Item, Item.schedule_id == Schedule.id)
         .join(Source, Source.id == Item.source_item_id)
@@ -102,7 +104,7 @@ async def schedule_reports(session: AsyncSession, *, batch_id: int) -> list[dict
         .order_by(Schedule.id, Source.slot)
     )
     reports: dict[int, dict[str, Any]] = {}
-    for schedule, item, slot, sent_at, outcome, attempts, send_reason in records:
+    for schedule, item, slot, sent_at, outcome, attempts, send_reason, source_stopped_at in records:
         if schedule.id not in reports:
             reports[schedule.id] = {
                 "id": schedule.id,
@@ -117,14 +119,20 @@ async def schedule_reports(session: AsyncSession, *, batch_id: int) -> list[dict
                 "rows": [],
             }
         report = reports[schedule.id]
-        report["counters"][item.status] += 1
+        status, reason, decided_at = item.status, item.reason_code or send_reason, item.checked_at
+        # STOP covers the original position across DELIVER approvals. Report
+        # its effective decision even before the next worker tick, while
+        # preserving previously completed decisions and the actual send result.
+        if source_stopped_at is not None and status in ("waiting", "checking") and not attempts:
+            status, reason, decided_at = "stopped", TERMINALLY_STOPPED, source_stopped_at
+        report["counters"][status] += 1
         report["attempts"] += attempts or 0
         report["rows"].append(
             {
                 "slot": slot,
-                "status": item.status,
-                "reason_code": item.reason_code or send_reason,
-                "checked_at": item.checked_at.astimezone(KARLSRUHE_ZONE).isoformat() if item.checked_at else None,
+                "status": status,
+                "reason_code": reason,
+                "checked_at": decided_at.astimezone(KARLSRUHE_ZONE).isoformat() if decided_at else None,
                 "opens_at": (sent_at + timedelta(days=schedule.start_days)).astimezone(KARLSRUHE_ZONE).isoformat()
                 if sent_at
                 else None,

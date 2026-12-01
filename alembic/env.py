@@ -18,6 +18,18 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def run_revision_chain() -> None:
+    with context.begin_transaction():
+        context.run_migrations()
+        # The e5/f6 revisions share an inbox index with live webhook ingress.
+        # Finish its transactional DDL only after all requested voucher DDL
+        # and downgrade guards, with the final revision's index definition.
+        # A refused downgrade rolls back before taking inbox locks. Concurrent
+        # index builds in the forward migration keep their own commit boundary.
+        for statement in context.get_context().opts.get("pending_whatsapp_index_ddl", ()):
+            context.execute(statement)
+
+
 def include_object(object_, name, type_, reflected, compare_to):
     if type_ == "index" and name in (
         "ix_whatsapp_events_msg_id",
@@ -39,8 +51,7 @@ def run_migrations_offline() -> None:
         include_object=include_object,
     )
 
-    with context.begin_transaction():
-        context.run_migrations()
+    run_revision_chain()
 
 
 def do_run_migrations(connection) -> None:
@@ -51,8 +62,7 @@ def do_run_migrations(connection) -> None:
         include_object=include_object,
     )
 
-    with context.begin_transaction():
-        context.run_migrations()
+    run_revision_chain()
 
 
 async def run_migrations_online() -> None:

@@ -49,10 +49,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import SCHEDULED_POST_ADMITTED
 from altegio_bot.campaigns.easyweek_voucher_production.delivery_evidence import lock_message_identity
 from altegio_bot.models.models import (
     FOLLOWUP_CALLBACK_CONFIRMED,
@@ -407,10 +408,10 @@ async def record_unmatched_followup_callback(
 
     The early-callback contract, exactly as PR-22.1 wrote it for the original
     mailing. A row is kept only while some follow-up row could still record a
-    NEW message id — one that is ``claimed`` and has no identifier yet — because
-    that is the only window in which a callback can name an identifier this
-    phase is about to own. That gate decides whether to KEEP the callback and
-    never which row it belongs to, so it matches nothing and proves nothing.
+    NEW message id. A scheduled sender admitted before recovery can still
+    receive its answer afterwards. In that case only keep a signed fact on
+    the expected route. This decides whether to KEEP the callback; only the
+    exact ID from the POST response can bind it to a row.
 
     The signature is required even here: it is the one part that cannot be
     established after the fact, and no later binding may promote an unsigned
@@ -425,6 +426,9 @@ async def record_unmatched_followup_callback(
     if not signature_verified:
         return CallbackOutcome(False, reason=CONFLICT_SIGNATURE_UNPROVEN)
 
+    observed_sender = sender_route_digest(status.get("phone_number_id"))
+    observed_recipient = recipient_route_digest(status.get("recipient_id"))
+    send = EasyWeekVoucherFollowupSend
     await lock_followup_message(session, provider_message_id)
     with session.no_autoflush:
         if await _locate_send(session, provider_message_id) is not None:
@@ -432,17 +436,27 @@ async def record_unmatched_followup_callback(
             # function must not write a row that would never be bound.
             return CallbackOutcome(False, reason=CONFLICT_ROUTE_UNVERIFIABLE)
         pending = await session.scalar(
-            select(EasyWeekVoucherFollowupSend.id)
-            .where(EasyWeekVoucherFollowupSend.status == FOLLOWUP_SEND_CLAIMED)
-            .where(EasyWeekVoucherFollowupSend.provider_message_id.is_(None))
+            select(send.id)
+            .where(
+                send.provider_message_id.is_(None),
+                or_(
+                    send.status == FOLLOWUP_SEND_CLAIMED,
+                    and_(
+                        send.status == FOLLOWUP_SEND_UNKNOWN,
+                        send.schedule_item_id.is_not(None),
+                        send.answered_at.is_(None),
+                        send.evidence.contains({SCHEDULED_POST_ADMITTED: True}),
+                        send.sender_digest == observed_sender,
+                        send.recipient_digest == observed_recipient,
+                    ),
+                ),
+            )
             .limit(1)
         )
     if pending is None:
         return CallbackOutcome(False, reason=SKIPPED_NOT_OURS)
 
     event_at = status.get("event_at") if isinstance(status.get("event_at"), datetime) else None
-    observed_sender = sender_route_digest(status.get("phone_number_id"))
-    observed_recipient = recipient_route_digest(status.get("recipient_id"))
     error_code = parse_meta_error_code(status.get("error_code")) if kind == FOLLOWUP_CALLBACK_FAILED else None
     inserted = await _insert_fact(
         session,
