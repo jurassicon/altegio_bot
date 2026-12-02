@@ -2221,12 +2221,17 @@ client, including a successful response without a pause. After a transient
 database error or connection pool timeout the executor retries the local
 write once using the original response time and deadline. Stopping the
 schedule that received the response preserves the shared pause.
-The executor reserves a connection before the provider check so that a busy
-database pool can still publish the pause. A template GET returning 429
+The executor reserves two connections before the provider check so that a busy
+accounting pool can still publish the pause. One protects admission while the
+other writes the deadline and can reconnect after a failed commit. A check
+that times out while the schedule row is locked finishes publishing the
+received pause once the row is released. Subsequent checks observe the
+deadline measured from the original response. A template GET returning 429
 without a waiting time starts a five-minute pause. Releasing a connection
-after reading a complete Meta 200 preserves the returned message ID. Check
-the attempt's recorded outcome for a response with a missing ID or an
-interrupted body.
+after reading a complete Meta 200 preserves the returned message ID. An HTTP
+200 with an incomplete or damaged compressed body appears as unknown, with
+one spent attempt and no recorded ID. Use receipt reconciliation for spent
+attempts.
 Workers share the deadline reported by the reader, including
 while the first worker is waiting to retry or after its schedule is stopped.
 A read already in flight can finish. The next page, retry or check waits for
@@ -2246,11 +2251,16 @@ exact ID. The next voucher for the same customer, sender and recipient waits
 with zero attempts while a primary send, a manual follow-up claim or an
 admitted scheduled POST awaits its result, or while a journal check is pending.
 This includes a concurrent primary claim for the same customer and route.
-A queued signed read or delivery for an earlier follow-up with a recorded
-signed failure also holds the next position until the inbox settles the facts.
+A queued signed read or delivery that could change a previous primary or
+follow-up failure holds the next position until the inbox settles the facts.
+The same rule covers failures recovered from signed duplicates in the journal.
 Revision `23dc1f9e7a64` indexes processed signed status events for this
 release's historical failure checks. The upgrade builds the index concurrently.
-Existing delivery facts and stop decisions are read in place.
+Existing delivery facts and stop decisions are read in place. This includes
+previous manual follow-ups where the old ledger retained the unverified first
+copy of a failed, delivered or read status. If an otherwise matching signed
+primary failure has an indeterminate timestamp, the next position waits with
+zero attempts.
 Complete the upgrade of the primary voucher and follow-up executors before
 enabling automatic follow-up. Both participate in the same route-level
 ordering. For an older failure with a subsequent signed success, compare

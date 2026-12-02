@@ -16,8 +16,15 @@ from sqlalchemy import and_, case, false, literal, null, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from altegio_bot.campaigns.easyweek_voucher_followup.callbacks import CONFLICT_AFTER_SUCCESS
-from altegio_bot.campaigns.easyweek_voucher_followup.historical_primary_failures import verified_primary_failures
+from altegio_bot.campaigns.easyweek_voucher_followup.callbacks import (
+    CONFLICT_AFTER_SUCCESS,
+    CONFLICT_SIGNATURE_UNPROVEN,
+)
+from altegio_bot.campaigns.easyweek_voucher_followup.historical_primary_failures import (
+    historical_callback_ids,
+    receipt_columns,
+    verified_primary_failures,
+)
 from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import SCHEDULED_RECEIPT_RECHECK
 from altegio_bot.models.models import (
     DELIVERY_FAILURE_MATCH_CONFIRMED,
@@ -28,6 +35,8 @@ from altegio_bot.models.models import (
     FOLLOWUP_CALLBACK_DELIVERED,
     FOLLOWUP_CALLBACK_FAILED,
     FOLLOWUP_CALLBACK_READ,
+    FOLLOWUP_SEND_DELIVERED,
+    FOLLOWUP_SEND_READ,
     FOLLOWUP_SEND_REJECTED,
     INBOUND_AUTHENTICITY_SIGNED,
     INBOUND_AUTHENTICITY_UNVERIFIED,
@@ -101,11 +110,7 @@ async def scheduled_failure_blocker(
         )
     )
     unsigned_primary = primary.with_only_columns(
-        failure.provider_message_id,
-        failure.event_at,
-        failure.meta_error_code,
-        failure.observed_sender_digest,
-        failure.observed_recipient_digest,
+        *receipt_columns(failure),
         failure.route_proven,
         or_(item.delivered_at.is_not(None), item.read_at.is_not(None)),
     ).where(failure.source == DELIVERY_FAILURE_SOURCE_CALLBACK, failure.authenticity == INBOUND_AUTHENTICITY_UNVERIFIED)
@@ -122,6 +127,42 @@ async def scheduled_failure_blocker(
         item.provider == PROVIDER_EASYWEEK,
         item.easyweek_customer_uuid == customer_uuid,
     )
+    # Only sends with an attributable failure need a historical success lookup.
+    same_send_failure = aliased(callback)
+    has_failure = (
+        select(1)
+        .where(
+            same_send_failure.send_id == callback.send_id,
+            same_send_failure.provider_message_id == callback.provider_message_id,
+            same_send_failure.kind == FOLLOWUP_CALLBACK_FAILED,
+            or_(
+                same_send_failure.observed_sender_digest.is_(None),
+                same_send_failure.observed_sender_digest == sender_digest,
+            ),
+            or_(
+                same_send_failure.observed_recipient_digest.is_(None),
+                same_send_failure.observed_recipient_digest == recipient_digest,
+            ),
+        )
+        .exists()
+    )
+    callback_rows = (
+        select(callback.id)
+        .select_from(send)
+        .join(item, send.source_item_id == item.id)
+        .join(callback, and_(callback.send_id == send.id, callback.provider_message_id == send.provider_message_id))
+        .where(
+            *same_recipient,
+            or_(callback.observed_sender_digest.is_(None), callback.observed_sender_digest == sender_digest),
+            or_(callback.observed_recipient_digest.is_(None), callback.observed_recipient_digest == recipient_digest),
+        )
+    )
+    unsigned = callback_rows.with_only_columns(*receipt_columns(callback), callback.id).where(
+        callback.authenticity == INBOUND_AUTHENTICITY_UNVERIFIED,
+        or_(callback.kind == FOLLOWUP_CALLBACK_FAILED, has_failure),
+    )
+    recovered = await historical_callback_ids(session, unsigned)
+    recovered_ids, ambiguous_ids = recovered or (set(), set())
     # Older workers could confirm a failure before processing an earlier
     # success for the same send. Consult the original signed facts on read.
     success = aliased(callback)
@@ -131,16 +172,26 @@ async def scheduled_failure_blocker(
             success.send_id == callback.send_id,
             success.provider_message_id == callback.provider_message_id,
             success.kind.in_((FOLLOWUP_CALLBACK_DELIVERED, FOLLOWUP_CALLBACK_READ)),
-            success.match_state == DELIVERY_FAILURE_MATCH_CONFIRMED,
-            success.authenticity == INBOUND_AUTHENTICITY_SIGNED,
-            success.route_proven.is_(True),
+            or_(
+                and_(
+                    success.match_state == DELIVERY_FAILURE_MATCH_CONFIRMED,
+                    success.authenticity == INBOUND_AUTHENTICITY_SIGNED,
+                    success.route_proven.is_(True),
+                ),
+                success.id.in_(recovered_ids | ambiguous_ids),
+            ),
             success.observed_sender_digest == sender_digest,
             success.observed_recipient_digest == recipient_digest,
         )
         .correlate(callback)
     )
     contradicts_failure = signed_success.where(
-        or_(success.event_at <= callback.event_at, success.event_at.is_(None), callback.event_at.is_(None))
+        or_(
+            success.event_at <= callback.event_at,
+            success.event_at.is_(None),
+            callback.event_at.is_(None),
+            success.id.in_(ambiguous_ids),
+        )
     ).exists()
     # Older workers set route_proven=false on every conflicting row, even
     # when both frozen digests matched. Only reverse this specific conflict
@@ -154,26 +205,40 @@ async def scheduled_failure_blocker(
         signed_success.exists(),
         ~contradicts_failure,
     )
+    # A signature lost to old deduplication can replace only signature uncertainty.
+    # A partial route, an ambiguous historical timestamp, or an unordered positive
+    # receipt remains insufficient. A stored conflict after success requires the
+    # actual positive evidence before its order can be resolved.
+    recovered_failure = and_(
+        callback.id.in_(recovered_ids),
+        or_(send.status.not_in((FOLLOWUP_SEND_DELIVERED, FOLLOWUP_SEND_READ)), signed_success.exists()),
+        callback.observed_sender_digest == sender_digest,
+        callback.observed_recipient_digest == recipient_digest,
+        ~contradicts_failure,
+        or_(
+            callback.reason_code == CONFLICT_SIGNATURE_UNPROVEN,
+            and_(callback.reason_code == CONFLICT_AFTER_SUCCESS, signed_success.exists()),
+        ),
+    )
     effective_match = case(
         (
             and_(callback.match_state == DELIVERY_FAILURE_MATCH_CONFIRMED, contradicts_failure),
             DELIVERY_FAILURE_MATCH_UNPROVEN,
         ),
-        (historical_earlier_failure, DELIVERY_FAILURE_MATCH_CONFIRMED),
+        (callback.id.in_(ambiguous_ids), DELIVERY_FAILURE_MATCH_UNPROVEN),
+        (or_(historical_earlier_failure, recovered_failure), DELIVERY_FAILURE_MATCH_CONFIRMED),
         else_=callback.match_state,
     )
-    prior_followups = (
-        select(effective_match, or_(callback.route_proven, historical_earlier_failure), callback.meta_error_code)
-        .select_from(send)
-        .join(item, send.source_item_id == item.id)
-        .join(callback, and_(callback.send_id == send.id, callback.provider_message_id == send.provider_message_id))
-        .where(
-            *same_recipient,
-            callback.kind == FOLLOWUP_CALLBACK_FAILED,
+    prior_followups = callback_rows.with_only_columns(
+        effective_match,
+        or_(callback.route_proven, historical_earlier_failure, recovered_failure),
+        callback.meta_error_code,
+    ).where(
+        callback.kind == FOLLOWUP_CALLBACK_FAILED,
+        or_(
             callback.authenticity == INBOUND_AUTHENTICITY_SIGNED,
-            or_(callback.observed_sender_digest.is_(None), callback.observed_sender_digest == sender_digest),
-            or_(callback.observed_recipient_digest.is_(None), callback.observed_recipient_digest == recipient_digest),
-        )
+            callback.id.in_(recovered_ids | ambiguous_ids),
+        ),
     )
     # An exact POST result can be committed before the callback journal is
     # available. Read the marker and the classified facts in one snapshot:
@@ -200,7 +265,7 @@ async def scheduled_failure_blocker(
             ),
         )
     )
-    uncertain = False
+    uncertain = recovered is None
     historical = await verified_primary_failures(session, unsigned_primary)
     current = await session.execute(primary.union(prior_followups, unresolved))
     for state, route_proven, code in chain(historical, current):

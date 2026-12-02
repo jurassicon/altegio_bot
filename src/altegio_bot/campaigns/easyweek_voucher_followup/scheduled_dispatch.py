@@ -219,9 +219,7 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
     # admission to the GET phase across workers so another position cannot start
     # a new proof while a throttling response is still being recorded. A crashed
     # reader releases its place at lease expiry. No transaction spans the GET.
-    if not await session.scalar(
-        select(func.pg_try_advisory_xact_lock(func.hashtext(schedule_cooldown.ADMISSION_LOCK)))
-    ):
+    if not await schedule_cooldown.try_lock_admission(session):
         return False, None
     cooldown = await schedule_cooldown.active_until(session, moment)
     if cooldown is not None:

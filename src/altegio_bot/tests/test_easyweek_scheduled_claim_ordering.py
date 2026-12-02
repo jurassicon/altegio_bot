@@ -3,14 +3,28 @@
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 
 from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, pending_statuses, scheduled_dispatch
-from altegio_bot.campaigns.easyweek_voucher_production import ledger
-from altegio_bot.models.models import VOUCHER_PRODUCTION_ITEM_SEND_CLAIMED, VOUCHER_PRODUCTION_ITEM_SEND_UNKNOWN
+from altegio_bot.campaigns.easyweek_voucher_production import delivery_evidence, ledger
+from altegio_bot.models.models import (
+    VOUCHER_PRODUCTION_ITEM_SEND_CLAIMED,
+    VOUCHER_PRODUCTION_ITEM_SEND_UNKNOWN,
+)
+from altegio_bot.models.models import (
+    EasyWeekVoucherProductionDeliveryFailure as PrimaryFailure,
+)
 from altegio_bot.settings import settings
-from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW, PHONE_NUMBER_ID, person
+from altegio_bot.tests.easyweek_voucher_followup_fixtures import (
+    NOW,
+    PERIOD_END,
+    PERIOD_START,
+    PHONE_NUMBER_ID,
+    person,
+    seed_source_batch,
+)
 from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import accepted
 from altegio_bot.tests.test_easyweek_scheduled_evidence_order import enqueue
 from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, authorize_next_voucher, reports
@@ -148,3 +162,91 @@ async def test_previous_signed_success_reaches_the_same_decision_across_inbox_or
         assert next_sender.count == 0
     else:
         assert next_sender.count == 1
+
+
+@pytest.mark.parametrize("kind", ["delivered", "read"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "queued",
+        "processed",
+        "legacy_queued",
+        "legacy_processed",
+        "unsigned_failure",
+        "unsigned_success",
+        "foreign_recipient",
+        "unrelated_id",
+        "no_failure",
+    ],
+)
+async def test_previous_primary_success_reaches_the_same_decision_across_inbox_order(
+    session_maker, monkeypatch, kind, case
+):
+    batch, carrier, sender = await authorize(session_maker)
+    previous, _ = await seed_source_batch(
+        session_maker,
+        slots=[{"state": "accepted", "reuse_card": True, "booking_uuid": person(25)["booking_uuid"]}],
+        period_start=PERIOD_START - timedelta(days=31),
+        period_end=PERIOD_END - timedelta(days=31),
+    )
+    message_id = f"wamid.b{previous}s1"
+    if case != "no_failure":
+        first_signed = not case.startswith("legacy") and case != "unsigned_failure"
+        failure = await enqueue(
+            session_maker, monkeypatch, message_id, "failed", signed=first_signed, error_code=131000, title="first"
+        )
+        await _process(session_maker, CaptureProvider(), failure)
+        if case.startswith("legacy"):
+            # Older deployments kept the first projection when the signed copy arrived.
+            async def keep_first(db, values, *, table=PrimaryFailure):
+                statement = insert(table).values(**values).on_conflict_do_nothing(index_elements=["fact_key"])
+                return await db.scalar(statement.returning(table.id))
+
+            with monkeypatch.context() as patch:
+                patch.setattr(delivery_evidence, "_insert_fact", keep_first)
+                repeated = await enqueue(session_maker, patch, message_id, "failed", error_code=131000, title="repeat")
+                await _process(session_maker, CaptureProvider(), repeated)
+            async with session_maker() as db:
+                fact = await db.scalar(select(PrimaryFailure).where(PrimaryFailure.whatsapp_event_id == failure))
+                assert fact.authenticity == "unverified"
+
+    success = None
+    if case in {"queued", "legacy_queued"}:
+        lock_status_ids = pending_statuses.lock_status_ids
+
+        async def enqueue_at_final_check(db, ids):
+            nonlocal success
+            # Ingress commits after live preflight and immediately before
+            # the final claim fences these IDs. Its own fence contains only
+            # the previous primary's ID.
+            if f"wamid.b{batch}s1" in ids and success is None:
+                success = await enqueue(session_maker, monkeypatch, message_id, kind)
+            await lock_status_ids(db, ids)
+
+        monkeypatch.setattr(pending_statuses, "lock_status_ids", enqueue_at_final_check)
+    else:
+        success = await enqueue(
+            session_maker,
+            monkeypatch,
+            "wamid.unrelated" if case == "unrelated_id" else message_id,
+            kind,
+            signed=case != "unsigned_success",
+            recipient=person(2)["phone"] if case == "foreign_recipient" else None,
+        )
+        if case in {"processed", "legacy_processed"}:
+            await _process(session_maker, CaptureProvider(), success)
+
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    assert success is not None
+    if case in {"queued", "legacy_queued"}:
+        assert sender.count == 0
+        assert await reports(session_maker) == ([("waiting", pending_statuses.PENDING_STATUS)], [])
+        await _process(session_maker, CaptureProvider(), success)
+        assert await scheduled_dispatch.run_due_once(
+            session_maker, transports=carrier, now=lambda: NOW + timedelta(minutes=6)
+        )
+    if case in {"queued", "legacy_queued", "processed", "legacy_processed"}:
+        assert sender.count == 0
+        assert await reports(session_maker) == ([("waiting", "followup_delivery_failure_uncertain")], [])
+    else:
+        assert sender.count == 1

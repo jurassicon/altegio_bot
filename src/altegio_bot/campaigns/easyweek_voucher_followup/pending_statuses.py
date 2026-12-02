@@ -14,13 +14,16 @@ from typing import Any
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_voucher_followup.historical_primary_failures import retained_failure_ids
 from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import SCHEDULED_POST_ADMITTED
 from altegio_bot.campaigns.easyweek_voucher_production.delivery_evidence import lock_primary_attempt_route
 from altegio_bot.models import whatsapp_status_keys_v1 as status_keys
 from altegio_bot.models.models import (
+    DELIVERY_FAILURE_SOURCE_CALLBACK,
     FOLLOWUP_SEND_CLAIMED,
     FOLLOWUP_SEND_UNKNOWN,
     INBOUND_AUTHENTICITY_SIGNED,
+    INBOUND_AUTHENTICITY_UNVERIFIED,
     PROVIDER_EASYWEEK,
     VOUCHER_PRODUCTION_ITEM_SEND_CLAIMED,
 )
@@ -93,18 +96,24 @@ _QUEUED = text(f"""
                LATERAL jsonb_path_query(v, '$.statuses[*]') s
          WHERE jsonb_typeof(s->'id') = 'string'
     )
-    SELECT DISTINCT sender, recipient, (kind = 'failed' OR (kind = 'read' AND message_id = :source_id)) AS allow_partial
-      FROM statuses
-     WHERE (kind = 'read' AND message_id = :source_id)
-        OR (kind = 'failed' AND message_id = ANY(CAST(:related AS text[])))
-        OR (kind IN ('delivered', 'read') AND inbound_authenticity = '{INBOUND_AUTHENTICITY_SIGNED}'
-            AND message_id = ANY(CAST(:followups AS text[]))
-            AND EXISTS (
-                SELECT 1 FROM easyweek_voucher_followup_callbacks f
-                 WHERE f.provider_message_id = statuses.message_id AND f.send_id IS NOT NULL
-                   AND f.kind = 'failed' AND f.authenticity = '{INBOUND_AUTHENTICITY_SIGNED}'
-                   AND f.observed_sender_digest = :sender_digest AND f.observed_recipient_digest = :recipient_digest
-            ))
+    SELECT DISTINCT s.sender, s.recipient,
+           (s.kind = 'failed' OR (s.kind = 'read' AND s.message_id = :source_id)) AS allow_partial,
+           CASE WHEN f.authenticity = '{INBOUND_AUTHENTICITY_UNVERIFIED}' THEN s.message_id END AS historical_id
+      FROM statuses s
+      LEFT JOIN LATERAL (
+          SELECT p.authenticity FROM easyweek_voucher_production_delivery_failures p
+           WHERE s.message_id = ANY(CAST(:primary_ids AS text[])) AND p.provider_message_id = s.message_id
+             AND p.source = '{DELIVERY_FAILURE_SOURCE_CALLBACK}' AND p.attempt_id IS NOT NULL AND p.item_id IS NOT NULL
+             AND p.observed_sender_digest = :sender_digest AND p.observed_recipient_digest = :recipient_digest
+          UNION
+          SELECT c.authenticity FROM easyweek_voucher_followup_callbacks c
+           WHERE s.message_id = ANY(CAST(:followups AS text[])) AND c.provider_message_id = s.message_id
+             AND c.kind = 'failed' AND c.send_id IS NOT NULL
+             AND c.observed_sender_digest = :sender_digest AND c.observed_recipient_digest = :recipient_digest
+      ) f ON s.kind IN ('delivered', 'read') AND s.inbound_authenticity = '{INBOUND_AUTHENTICITY_SIGNED}'
+     WHERE (s.kind = 'read' AND s.message_id = :source_id)
+        OR (s.kind = 'failed' AND s.message_id = ANY(CAST(:related AS text[])))
+        OR f.authenticity IS NOT NULL
      LIMIT :limit
 """)
 
@@ -199,6 +208,7 @@ async def pending_status_reason(
             {
                 "source_id": item.provider_message_id,
                 "related": sorted(ids),
+                "primary_ids": sorted(primary_ids),
                 "followups": sorted(followup_ids),
                 "sender_digest": sender_digest,
                 "recipient_digest": recipient_digest,
@@ -207,11 +217,30 @@ async def pending_status_reason(
             },
         )
     ).all()
-    for sender, recipient, allow_partial in variants:
+    historical_ids = set()
+    for sender, recipient, allow_partial, historical_id in variants:
         observed_sender = sender_route_digest(sender)
         observed_recipient = recipient_route_digest(recipient)
         if observed_sender not in (None, sender_digest) or observed_recipient not in (None, recipient_digest):
             continue
-        if allow_partial or (observed_sender is not None and observed_recipient is not None):
+        if allow_partial:
+            return PENDING_STATUS
+        if observed_sender is not None and observed_recipient is not None:
+            if historical_id is None:
+                return PENDING_STATUS
+            historical_ids.add(historical_id)
+    if historical_ids:
+        # The positive receipt is still pending, but an older worker may
+        # already have processed a signed repeat of this exact failure.
+        retained = await retained_failure_ids(
+            session,
+            primary_ids=primary_ids & historical_ids,
+            followup_ids=followup_ids & historical_ids,
+            sender_digest=sender_digest,
+            recipient_digest=recipient_digest,
+        )
+        if retained is None:
+            return STATUS_SCAN_LIMIT
+        if retained:
             return PENDING_STATUS
     return STATUS_SCAN_LIMIT if len(variants) > MAX_STATUS_VARIANTS else None

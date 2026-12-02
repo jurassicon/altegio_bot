@@ -640,11 +640,11 @@ check within its per-recipient limits leaves the position waiting.
 Ingress and the final claim use ordered message locks after their consent locks.
 A callback accepted before the claim takes effect before spending the attempt.
 Once claimed, a later callback cannot retract a POST already in progress.
-For an earlier follow-up with a recorded signed failure, a queued signed
-delivery or read on its exact ID and route also holds the next voucher.
-Once the inbox processes it, the timestamps from Meta determine whether the
-facts conflict. A temporary failure strictly before a proven success can
-permit the next voucher. An indeterminate order keeps the position waiting.
+When a signed delivery or read could change a previous primary or follow-up
+failure on the same message and route, the next voucher waits for the inbox
+worker with zero attempts. For previous follow-ups the resulting decision
+uses the provider timestamps. A temporary failure strictly before every proven
+success can permit the next voucher. An indeterminate order keeps it waiting.
 
 For both filters the send checks the current sender and UUID, original voucher,
 approved German template and complete booking evidence across the configured
@@ -663,12 +663,14 @@ if it has already been published. After recovery marks an unanswered
 scheduled POST unknown, the next claim is ordered against any late ID
 publication. A pending journal reconciliation continues to hold the next
 voucher until its evidence is available.
-For an original voucher, a separately accepted, signature-verified failure
-can establish the evidence for a fact previously received without verification.
-This applies when both events were processed by an older release. Admission
-compares the retained signed event with the original failure, including
-the exact ID, time, error code and observed route. Receipt history stays
-unchanged. Primary sends and the final scheduled claim coordinate by company,
+Older inbox workers sometimes kept only the first, unverified copy of a
+repeated status in the delivery ledger. Admission checks the retained signed
+journal for the original voucher and earlier manual or scheduled follow-ups.
+The comparison uses the exact message ID, status, observed route, event time
+and applicable error code. If the old worker and the journal reader cannot
+establish a common time for an otherwise matching primary failure, the
+position waits. Historical rows are read in place.
+Primary sends and the final scheduled claim coordinate by company,
 customer, sender and destination while a primary attempt or its ID is published.
 
 The executor derives each window from that position's original attempt, in elapsed
@@ -687,15 +689,21 @@ database write failure, including a connection pool timeout, gets one retry in
 a fresh transaction with the original response time and pause deadline. If the
 process loses the response before any durable write succeeds, recovery keeps
 the attempt spent.
-Before starting the proof, the executor reserves an idle database connection
-for publishing shared pauses. There is no open transaction during HTTP.
-On receipt of backoff, publication takes the shared admission lock. It
-retains that lock across a rolled-back write and its single retry so that
-a competing worker cannot spend an attempt between the two transactions.
+Before starting the proof, the executor reserves two independent database
+connections for publishing a shared pause. Both are idle during HTTP. On
+receipt of backoff, one holds the admission lock while the other commits the
+deadline. If the writer disconnects, the lock covers its replacement and
+the single retry. The write also takes the inner admission lock. If the
+eligibility check times out during publication, the executor finishes saving
+the received instruction before releasing the connections and handling the
+timeout. The original response time determines when the pause ends.
 A scheduled Meta template GET returning 429 without a usable waiting time
 publishes the five-minute fallback at receipt. A complete message response
-is recorded before releasing its HTTP stream. An interrupted or unattributable
-2xx leaves the attempt spent with an unknown outcome.
+is recorded before releasing its HTTP stream. The scheduled POST accepts
+uncompressed, gzip and deflate responses and verifies both HTTP framing and
+the end of the encoded body before recording its ID. A truncated gzip trailer,
+an invalid checksum or an unattributable 2xx leaves one spent attempt with an
+unknown outcome.
 Each scheduled provider GET checks the shared pause before going to the transport, including
 pages and retries. Each new claim checks
 the persisted pause in the transaction that spends the attempt. A final check

@@ -286,6 +286,7 @@ async def test_old_pending_events_are_searched_by_id_before_unpacking_their_stat
                 "source_id": message_id,
                 "related": [message_id],
                 "followups": [],
+                "primary_ids": [message_id],
                 "sender_digest": "unused",
                 "recipient_digest": "unused",
                 "limit": 257,

@@ -29,7 +29,10 @@ does not re-open the send, because the ledger allows one attempt per lifetime.
 
 from __future__ import annotations
 
+import gzip
+import json
 import logging
+import zlib
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -69,13 +72,48 @@ _DEFAULT_TIMEOUT: Final = httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool
 
 
 class _BodyWithDeferredClose(httpx.AsyncByteStream):
-    """Keep HTTPX framing and content decoding while the ledger owns transport cleanup."""
+    """Keep HTTPX framing while the ledger owns transport cleanup."""
 
     def __init__(self, stream: httpx.AsyncByteStream) -> None:
         self.stream = stream
 
     def __aiter__(self) -> AsyncIterator[bytes]:
         return self.stream.__aiter__()
+
+
+async def _complete_message_body(response: httpx.Response) -> bytes | None:
+    """Require a complete HTTP body and the end marker/checksum of every negotiated coding."""
+    codings = [value.lower() for value in response.headers.get_list("Content-Encoding", split_commas=True)]
+    if response.is_closed:
+        # A pre-buffered transport may already have discarded the encoded bytes.
+        if any(coding != "identity" for coding in codings):
+            return None
+        body = response.content
+    else:
+        body = b"".join([chunk async for chunk in response.aiter_raw()])
+    length = response.headers.get("Content-Length")
+    if length is not None and (length.lstrip("0") or "0") != str(len(body)):
+        return None
+    try:
+        for coding in reversed(codings):
+            if coding == "gzip":
+                body = gzip.decompress(body)
+            elif coding == "deflate":
+                # HTTPX also accepts servers' historical raw-DEFLATE variant.
+                decoder = zlib.decompressobj()
+                try:
+                    decoded = decoder.decompress(body)
+                except zlib.error:
+                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                    decoded = decoder.decompress(body)
+                if not decoder.eof or decoder.unused_data:
+                    return None
+                body = decoded
+            elif coding != "identity":
+                return None
+    except (EOFError, OSError, zlib.error):
+        return None
+    return body
 
 
 @dataclass(frozen=True)
@@ -211,8 +249,10 @@ class VoucherDeliveryClient:
 
         headers = {"Authorization": f"Bearer {self._token}"}
         status = None
+        content = None
         try:
             if self.defer_throttle_body:
+                headers["Accept-Encoding"] = "gzip, deflate"
                 request = self._client.build_request("POST", url, headers=headers, json=payload)
                 response = await self._client.send(request, stream=True)
                 status = response.status_code
@@ -231,19 +271,19 @@ class VoucherDeliveryClient:
                         http_status=status,
                         retry_after_seconds=delay,
                     )
-                streaming = not response.is_closed
-                if streaming:
-                    # aread() releases its stream at EOF. A failure releasing the
+                if not response.is_closed:
+                    # HTTPX releases its stream at EOF. A failure releasing the
                     # connection must not erase a complete, attributable answer.
                     stream = response.stream
                     assert isinstance(stream, httpx.AsyncByteStream)
                     self._response_cleanup.push_async_callback(stream.aclose)
                     response.stream = _BodyWithDeferredClose(stream)
-                await response.aread()
-                length = response.headers.get("Content-Length")
-                if streaming and 200 <= status < 300 and length is not None:
-                    if (length.lstrip("0") or "0") != str(response.num_bytes_downloaded):
+                if 200 <= status < 300:
+                    content = await _complete_message_body(response)
+                    if content is None:
                         return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_UNREADABLE, http_status=status)
+                else:
+                    await response.aread()
             else:
                 response = await self._client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException:
@@ -267,7 +307,7 @@ class VoucherDeliveryClient:
 
         if 200 <= status < 300:
             try:
-                body: Any = response.json()
+                body: Any = json.loads(content) if content is not None else response.json()
             except Exception:
                 body = None
             identifier = _message_id(body)

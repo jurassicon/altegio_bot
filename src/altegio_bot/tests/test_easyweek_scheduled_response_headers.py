@@ -1,11 +1,14 @@
 """Provider backoff belongs to the received headers even when the pool or response body fails."""
 
 import asyncio
+import gzip
+import zlib
 from contextlib import AsyncExitStack
 from datetime import timedelta
 
 import httpx
 import pytest
+import respx
 from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
@@ -34,6 +37,65 @@ def meta_sender(handler):
         api_version="v19.0",
         transport=httpx.MockTransport(handler),
     )
+
+
+@pytest.mark.parametrize(
+    ("encoding", "received", "accepted"),
+    [
+        ("gzip", "complete", True),
+        ("gzip", "http_truncated", False),
+        ("gzip", "missing_trailer", False),
+        ("gzip", "bad_checksum", False),
+        ("gzip", "two_members", True),
+        ("deflate", "complete", True),
+        ("deflate", "missing_trailer", False),
+    ],
+)
+async def test_scheduled_post_checks_the_complete_encoded_response(session_maker, encoding, received, accepted):
+    _, carrier, _ = await authorize(session_maker)
+    message_id = "wamid.encoded"
+    plain = b'{"messages":[{"id":"wamid.encoded"}]}'
+    wire = gzip.compress(plain) if encoding == "gzip" else zlib.compress(plain)
+    if received == "two_members":
+        wire = gzip.compress(plain[:10]) + gzip.compress(plain[10:])
+    if received == "bad_checksum":
+        wire = wire[:-8] + bytes([wire[-8] ^ 1]) + wire[-7:]
+    original_size = len(wire)
+    if received in {"http_truncated", "missing_trailer"}:
+        wire = wire[:-8] if encoding == "gzip" else wire[:-4]
+    declared = original_size if received == "http_truncated" else len(wire)
+    requests = []
+
+    async def respond(reader, writer):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode("ascii").split("\r\n")
+        headers = dict(line.lower().split(": ", 1) for line in head[1:] if line)
+        await reader.readexactly(int(headers["content-length"]))
+        requests.append((head[0].split()[0], headers["accept-encoding"]))
+        writer.write(
+            f"HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\n"
+            f"Content-Length: {declared}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + wire
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
+        endpoint = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        carrier.sender = lambda: VoucherDeliveryClient(access_token="test", graph_url=endpoint, api_version="v19.0")
+        with respx.mock() as router:
+            router.post(url__startswith=endpoint + "/").pass_through()
+            assert await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+            await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW + timedelta(minutes=6))
+
+    assert len(requests) == 1
+    method, negotiated = requests[0]
+    assert method == "POST" and encoding in negotiated
+    async with session_maker() as db:
+        result = (
+            await db.execute(select(Send.status, Send.http_status, Send.provider_message_id, Send.attempt_count))
+        ).one()
+    assert result == ("accepted" if accepted else "unknown", 200, message_id if accepted else None, 1)
 
 
 async def next_recipient(session_maker):
