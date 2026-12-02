@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from altegio_bot.campaigns.easyweek_voucher_followup import callbacks
 from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import SCHEDULED_RECEIPT_RECHECK
 from altegio_bot.models.models import (
+    FOLLOWUP_CALLBACK_FAILED,
     FOLLOWUP_CALLBACK_KINDS,
     INBOUND_AUTHENTICITY_SIGNED,
     WhatsAppEvent,
@@ -62,9 +63,17 @@ async def reconcile(maker: async_sessionmaker[AsyncSession], *, now: datetime, s
                     if (
                         status["provider_message_id"] != send.provider_message_id
                         or status["status"] not in FOLLOWUP_CALLBACK_KINDS
-                        or sender_route_digest(status["phone_number_id"]) != send.sender_digest
-                        or recipient_route_digest(status["recipient_id"]) != send.recipient_digest
                     ):
+                        continue
+                    sender = sender_route_digest(status["phone_number_id"])
+                    recipient = recipient_route_digest(status["recipient_id"])
+                    # An exact signed failure with missing route evidence goes
+                    # through the inbox's conflict verdict. An explicitly
+                    # different route is unrelated even when its other half
+                    # is missing. Success still requires both route halves.
+                    if sender not in (None, send.sender_digest) or recipient not in (None, send.recipient_digest):
+                        continue
+                    if status["status"] != FOLLOWUP_CALLBACK_FAILED and (sender is None or recipient is None):
                         continue
                     async with maker.begin() as writer:
                         await callbacks.record_followup_callback(

@@ -55,7 +55,7 @@ from altegio_bot.utils import utcnow
 from altegio_bot.whatsapp_consent import recheck_consent_boundary
 
 from . import schedule_cooldown
-from .schedule import SCHEDULE_POLICY_VERSION, source_schedule_stopped
+from .schedule import SCHEDULE_POLICY_VERSION, source_schedule_stopped_at
 from .schedule_authorisation import PRIMARY_NOT_SENT, authorizes_item, enabled
 
 # A token fences stale readers. Their only retryable work is a GET before a claim.
@@ -127,6 +127,7 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
     sel = (
         select(Position, Schedule, Source, Attempt)
         .join(Schedule, Schedule.id == Position.schedule_id)
+        .join(Batch, Batch.id == Schedule.source_batch_id)
         .join(Source, Source.id == Position.source_item_id)
         .join(Operation, Operation.approval_id == Schedule.production_approval_id)
         .outerjoin(Attempt, and_(Attempt.item_id == Source.id, Attempt.intent_uuid == Source.outbound_intent_uuid))
@@ -151,18 +152,20 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
         )
         .order_by(Position.next_check_at.asc().nullsfirst(), Position.id)
         .limit(1)
-        .with_for_update(of=Position, skip_locked=True)
+        # Older APIs take the batch lock but update only their own approval's slots.
+        .with_for_update(of=(Batch, Position), skip_locked=True)
     )
     found = (await session.execute(sel)).one_or_none()
     if found is None:
         return False, None
     position, rule, source, attempt = found
+    stopped_at = await source_schedule_stopped_at(session, source_item_id=source.id)
+    if stopped_at is not None:
+        _finish(position, "stopped", send_ids.TERMINALLY_STOPPED, stopped_at)
+        return True, None
     gate = await preview.batch_gate(session, batch_id=rule.source_batch_id)
     if gate.terminal_stop:
         _finish(position, "stopped", send_ids.SOURCE_TERMINAL_STOP, moment)
-        return True, None
-    if await source_schedule_stopped(session, source_item_id=source.id):
-        _finish(position, "stopped", send_ids.TERMINALLY_STOPPED, moment)
         return True, None
     anchor = source.send_attempted_at
     if not anchor:
@@ -236,16 +239,20 @@ async def _resolve(
     cooldown_until: datetime | None = None,
     resume_at: datetime | None = None,
 ) -> None:
-    async with session_maker.begin() as session:
-        # A cancelled or expired slot can still have received a valid instruction
-        # for the whole provider. Store it before checking ownership of the slot,
-        # and never shorten an instruction received by another reader.
-        if cooldown_until is not None and cooldown_until > moment:
+    # A cancelled reader can still establish a provider-wide pause. Commit it
+    # independently, before taking the batch lock shared with operator STOP.
+    if cooldown_until is not None and cooldown_until > moment:
+        async with session_maker.begin() as session:
             await schedule_cooldown.extend(session, work.schedule, cooldown_until)
+    async with session_maker.begin() as session:
+        await session.scalar(select(Batch.id).where(Batch.id == work.batch).with_for_update())
         position = await session.get(Position, work.position, with_for_update=True)
         if position.lease_token != work.token or position.status != "checking":
             return
-        if moment >= work.until:
+        stopped_at = await source_schedule_stopped_at(session, source_item_id=work.source)
+        if stopped_at is not None:
+            _finish(position, "stopped", send_ids.TERMINALLY_STOPPED, stopped_at)
+        elif moment >= work.until:
             _finish(position, "expired", reason, moment)
         elif state == "waiting":
             next_check = max(resume_at or moment, cooldown_until or moment)
@@ -288,7 +295,7 @@ async def _claim(
         position = await session.get(Position, work.position, with_for_update=True)
         if rule.stopped_at is not None or position.status == "stopped":
             return send_ledger.ClaimOutcome(False, send_ids.RUN_STOPPED, stopped=True)
-        if await source_schedule_stopped(session, source_item_id=work.source):
+        if await source_schedule_stopped_at(session, source_item_id=work.source) is not None:
             return send_ledger.ClaimOutcome(False, send_ids.TERMINALLY_STOPPED, stopped=True)
         if position.status != "checking" or position.lease_token != work.token:
             return send_ledger.ClaimOutcome(False, send_ids.CLAIM_LEASE_LOST)
@@ -386,8 +393,12 @@ async def run_due_once(
 
     async def persist_retry(delay: float) -> None:
         deadline = remember_retry(delay)
-        async with session_maker.begin() as session:
-            await schedule_cooldown.extend(session, work.schedule, deadline)
+
+        async def save() -> None:
+            async with session_maker.begin() as session:
+                await schedule_cooldown.extend(session, work.schedule, deadline)
+
+        await schedule_cooldown.persist_response(save)
 
     async def before_get() -> None:
         nonlocal deferred, shared_pause

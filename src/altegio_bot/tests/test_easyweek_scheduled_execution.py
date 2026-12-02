@@ -37,7 +37,15 @@ from altegio_bot.models.models import (
     EasyWeekVoucherProductionOperation as Operation,
 )
 from altegio_bot.settings import settings
-from altegio_bot.tests.easyweek_voucher_followup_fixtures import ATTEMPTED_AT, NOW, location_map, person
+from altegio_bot.tests.easyweek_voucher_followup_fixtures import (
+    ATTEMPTED_AT,
+    NOW,
+    PERIOD_END,
+    PERIOD_START,
+    location_map,
+    person,
+    seed_source_batch,
+)
 from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import (
     CountingSender,
     StubTransports,
@@ -60,9 +68,10 @@ def synthetic(monkeypatch):
         yield
 
 
-async def authorize(session_maker, *, mode="delivered_unread", slots=None, start=1, end=30):
+async def authorize(session_maker, *, mode="delivered_unread", slots=None, start=1, end=30, batch_id=None):
     """Use real primary offer/confirm; replay the synthetic source outcomes afterwards."""
-    batch_id = await seed_ready_batch(session_maker, slots=slots or [{"state": "delivered"}])
+    if batch_id is None:
+        batch_id = await seed_ready_batch(session_maker, slots=slots or [{"state": "delivered"}])
     fields = (
         "status",
         "send_claimed_at",
@@ -158,6 +167,17 @@ async def authorize(session_maker, *, mode="delivered_unread", slots=None, start
             await session.execute(insert(Receipt.__table__), receipts)
     sender = CountingSender()
     return batch_id, StubTransports(reader=FakeHistoryReader(batch_id=batch_id), sender=sender), sender
+
+
+async def authorize_next_voucher(session_maker, *, slots=None):
+    """Authorize a different voucher while retaining the original customer's identity."""
+    batch_id, _ = await seed_source_batch(
+        session_maker,
+        slots=slots or [{"state": "delivered", "reuse_card": True, "booking_uuid": person(25)["booking_uuid"]}],
+        period_start=PERIOD_START - timedelta(days=31),
+        period_end=PERIOD_END - timedelta(days=31),
+    )
+    return await authorize(session_maker, batch_id=batch_id)
 
 
 async def reports(sessions):

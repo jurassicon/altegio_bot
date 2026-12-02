@@ -11,7 +11,8 @@ from altegio_bot.models.models import EasyWeekVoucherFollowupCallback as Callbac
 from altegio_bot.models.models import WhatsAppEvent
 from altegio_bot.settings import settings
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW, PHONE_NUMBER_ID, person
-from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, reports
+from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import accepted
+from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, authorize_next_voucher, reports
 from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as synthetic
 from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _ingest, _process
 from altegio_bot.tests.test_whatsapp_status_webhooks import _status_payload
@@ -26,6 +27,48 @@ def payload(message_id, kind, *, phone=PHONE_NUMBER_ID, recipient=None):
     if kind == "failed":
         status["errors"] = [{"code": 131026, "title": "Recipient unavailable"}]
     return result
+
+
+@pytest.mark.parametrize("signatures", [(False, True, True), (True, False, True), (False,)])
+async def test_a_signed_repeat_proves_a_permanent_failure_for_the_next_voucher(session_maker, monkeypatch, signatures):
+    _, carrier, sender = await authorize(session_maker)
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    assert sender.count == 1
+    monkeypatch.setattr(settings, "whatsapp_allowed_phone_number_ids", PHONE_NUMBER_ID)
+    first_signed = None
+    events = []
+    for index, signed in enumerate(signatures):
+        message = payload("wamid.followup.1", "failed")
+        # Distinct webhook envelopes carrying exactly the same delivery fact.
+        message["entry"][0]["changes"][0]["value"]["statuses"][0]["errors"][0]["title"] = f"Notice {index}"
+        response = await _ingest(session_maker, message, signed=signed, monkeypatch=monkeypatch)
+        assert response.status_code == 200 and not response.json()["ignored"]
+        event_id = response.json()["id"]
+        events.append(event_id)
+        await _process(session_maker, CaptureProvider(), event_id)
+        if signed and first_signed is None:
+            first_signed = event_id
+
+    _, next_carrier, next_sender = await authorize_next_voucher(session_maker)
+    next_sender.answers = [accepted("wamid.second-voucher")]
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=next_carrier, now=lambda: NOW)
+    positions, sends = await reports(session_maker)
+    if first_signed is not None:
+        assert next_sender.count == 0
+        assert positions[-1] == ("excluded", "followup_serious_delivery_failure")
+        assert sends == [("failed", 1)]
+    else:
+        assert next_sender.count == 1 and sends == [("accepted", 1), ("accepted", 1)]
+    async with session_maker() as db:
+        fact = (await db.scalars(select(Callback))).one()
+        assert fact.meta_error_code == 131026
+        if first_signed is not None:
+            assert fact.whatsapp_event_id == first_signed
+            assert fact.authenticity == "signature_verified" and fact.match_state == "confirmed" and fact.route_proven
+            if not signatures[0]:
+                assert fact.evidence["previous_unverified_event_id"] == events[0]
+        else:
+            assert fact.authenticity == "unverified" and not fact.route_proven
 
 
 @pytest.mark.parametrize("early", [True, False], ids=["unmatched-inbox", "late-journal"])

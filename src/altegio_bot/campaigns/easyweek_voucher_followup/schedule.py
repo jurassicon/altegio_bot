@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import TERMINALLY_STOPPED
 from altegio_bot.models.models import (
@@ -34,14 +35,11 @@ SCHEDULE_POLICY_VERSION: Final = "scheduled-v1"
 KARLSRUHE_ZONE: Final = ZoneInfo("Europe/Berlin")
 
 
-async def source_schedule_stopped(session: AsyncSession, *, source_item_id: int) -> bool:
-    return bool(
-        await session.scalar(
-            select(Item.id)
-            .join(Schedule, Schedule.id == Item.schedule_id)
-            .where(Item.source_item_id == source_item_id, Schedule.stopped_at.is_not(None))
-            .limit(1)
-        )
+async def source_schedule_stopped_at(session: AsyncSession, *, source_item_id: int) -> datetime | None:
+    return await session.scalar(
+        select(func.min(Schedule.stopped_at))
+        .join(Item, Item.schedule_id == Schedule.id)
+        .where(Item.source_item_id == source_item_id)
     )
 
 
@@ -63,15 +61,28 @@ async def stop_schedule(
             # all their pending positions in this transaction so a returning
             # eligibility check cannot replace the operator's decision.
             sources = select(Item.source_item_id).where(Item.schedule_id == schedule_id)
+            # An older API may already have stopped the source through a different
+            # approval without updating this physical row. Keep that first decision.
+            other_item = aliased(Item)
+            previous_stop = (
+                select(func.min(Schedule.stopped_at))
+                .join(other_item, other_item.schedule_id == Schedule.id)
+                .where(other_item.source_item_id == Item.source_item_id, Schedule.id != schedule_id)
+                .correlate(Item)
+                .scalar_subquery()
+            )
             await db.execute(
                 update(Item)
                 .where(Item.source_item_id.in_(sources), Item.status.in_(("waiting", "checking")))
                 .values(
                     status="stopped",
-                    reason_code=case((Item.schedule_id == schedule_id, "schedule_stopped"), else_=TERMINALLY_STOPPED),
+                    reason_code=case(
+                        (and_(Item.schedule_id == schedule_id, previous_stop.is_(None)), "schedule_stopped"),
+                        else_=TERMINALLY_STOPPED,
+                    ),
                     next_check_at=None,
                     lease_token=None,
-                    checked_at=now,
+                    checked_at=func.coalesce(previous_stop, now),
                 )
             )
         return True

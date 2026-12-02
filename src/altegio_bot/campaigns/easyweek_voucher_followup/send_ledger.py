@@ -87,7 +87,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from altegio_bot.campaigns.easyweek_voucher_followup import preview as preview_module
 from altegio_bot.campaigns.easyweek_voucher_followup import schedule_cooldown
 from altegio_bot.campaigns.easyweek_voucher_followup import send_identity as ids
-from altegio_bot.campaigns.easyweek_voucher_followup.schedule import source_schedule_stopped
+from altegio_bot.campaigns.easyweek_voucher_followup.schedule import source_schedule_stopped_at
 from altegio_bot.campaigns.easyweek_voucher_followup.send_eligibility import SendContract
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as production_ledger
 from altegio_bot.campaigns.easyweek_voucher_production.operations import (
@@ -1673,7 +1673,7 @@ async def claim_send(
                 if not verdict.eligible:
                     return ClaimOutcome(False, verdict.reason or ids.CONSENT_MOVED)
 
-            if await source_schedule_stopped(session, source_item_id=row.source_item_id):
+            if await source_schedule_stopped_at(session, source_item_id=row.source_item_id) is not None:
                 return ClaimOutcome(False, ids.TERMINALLY_STOPPED)
             return await spend_attempt(
                 session,
@@ -1693,8 +1693,9 @@ async def record_send_outcome(
     reason_code: str | None,
     provider_message_id: str | None = None,
     http_status: int | None = None,
-    scheduled_retry_after: float | None = None,
+    scheduled_cooldown_until: datetime | None = None,
     scheduled_post_started: bool = False,
+    received_at: datetime | None = None,
     now: datetime | Callable[[], datetime] | None = None,
 ) -> str:
     """Write down what the one external request turned out to be.
@@ -1716,10 +1717,10 @@ async def record_send_outcome(
     from altegio_bot.campaigns.easyweek_voucher_followup import callbacks as callbacks_module
     from altegio_bot.campaigns.easyweek_voucher_followup import late_receipts
 
-    moment = now() if callable(now) else now or utcnow()
+    moment = received_at or (now() if callable(now) else now or utcnow())
     async with session_maker() as session:
         async with session.begin():
-            if scheduled_retry_after is not None:
+            if scheduled_cooldown_until is not None:
                 schedule_id = await session.scalar(
                     select(EasyWeekVoucherFollowupScheduleItem.schedule_id)
                     .join(
@@ -1731,9 +1732,7 @@ async def record_send_outcome(
                 if schedule_id is not None:
                     # Persist the instruction even if a callback or a recovery
                     # already superseded the outcome of this individual POST.
-                    await schedule_cooldown.extend(
-                        session, schedule_id, schedule_cooldown.until(moment, scheduled_retry_after)
-                    )
+                    await schedule_cooldown.extend(session, schedule_id, scheduled_cooldown_until)
             if provider_message_id:
                 await callbacks_module.lock_followup_message(session, str(provider_message_id))
             row = (

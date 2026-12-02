@@ -173,8 +173,20 @@ async def test_admission_commit_finishes_before_final_clock_and_fences(session_m
     end = ATTEMPTED_AT + timedelta(days=30)
     clock = [end - timedelta(seconds=1)]
     commits = []
+    admissions = set()
 
-    def after_commit(_session):
+    def before_flush(session, _context, _instances):
+        if any(
+            isinstance(row, Send)
+            and row.status == "claimed"
+            and row.evidence.get(scheduler.send_ids.SCHEDULED_POST_ADMITTED)
+            for row in session.dirty
+        ):
+            admissions.add(session)
+
+    def after_commit(session):
+        if session not in admissions:
+            return
         commits.append(True)
         if boundary == "end":
             clock[0] = end
@@ -183,11 +195,14 @@ async def test_admission_commit_finishes_before_final_clock_and_fences(session_m
 
     @asynccontextmanager
     async def open_sender():
-        # The only transaction while this transport is open is POST admission.
+        # Change the gate exactly when the admission commits. The result may
+        # also commit while the sender is still open.
+        event.listen(Session, "before_flush", before_flush)
         event.listen(Session, "after_commit", after_commit)
         try:
             yield sender
         finally:
+            event.remove(Session, "before_flush", before_flush)
             event.remove(Session, "after_commit", after_commit)
 
     carrier.sender = open_sender

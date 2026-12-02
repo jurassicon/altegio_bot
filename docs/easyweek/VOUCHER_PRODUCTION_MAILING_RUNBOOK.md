@@ -2204,10 +2204,16 @@ booking for a check that was in progress, Ops keeps the operator's stop,
 its time and the spent-attempt count. The other schedule's independent
 positions keep their own decisions. A terminal stop also closes the covered
 source positions to manual follow-up.
+After an upgrade, compare the time shown for a shared position with the first
+operator stop that covered its original voucher. A later worker check or
+another stop on that position preserves the first decision.
 
 A positive Retry-After from EasyWeek or the Meta template list pauses
 subsequent Karlsruhe checks and claims. This includes a Meta 503 with that
-header. The executor also honours a pause returned by a message POST.
+header. A message POST records its answer and pause before closing the HTTP
+client. After a single database write error the executor retries that local
+write in a fresh transaction using the original deadline. Stopping the
+schedule that received the response preserves the shared pause.
 Workers share the deadline reported by the reader, including
 while the first worker is waiting to retry or after its schedule is stopped.
 A read already in flight can finish. The next page, retry or check waits for
@@ -2223,7 +2229,13 @@ POST was admitted before recovery, its late successful response can still
 supply the exact Meta message ID. For 20 minutes from the claim, the inbox
 can retain early signed receipts on its route until the ID arrives. For a
 later response, recovery can match retained signed webhook events by that
-exact ID, sender and recipient. If the response is lost, the attempt stays
+exact ID. While the previous journal check is pending, the next voucher for
+the same customer, sender and recipient waits with zero attempts. After the
+check succeeds, a confirmed permanent failure excludes the next send. A signed
+failure with a missing part of the route keeps it waiting when the known parts
+match. The check ignores an explicitly foreign route. Delivery and
+read require both route digests. A separately accepted signed webhook can
+confirm a previously unverified observation. If the response is lost, the attempt stays
 spent and its outcome stays unknown.
 
 A pending read receipt or failure for a relevant WhatsApp message can also put a

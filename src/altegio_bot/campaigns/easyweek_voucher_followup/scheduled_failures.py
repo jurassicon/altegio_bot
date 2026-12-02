@@ -11,11 +11,13 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, false, literal, null, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import SCHEDULED_RECEIPT_RECHECK
 from altegio_bot.models.models import (
     DELIVERY_FAILURE_MATCH_CONFIRMED,
+    DELIVERY_FAILURE_MATCH_UNPROVEN,
     DELIVERY_FAILURE_SOURCE_CALLBACK,
     DELIVERY_FAILURE_SOURCE_META_API,
     FOLLOWUP_CALLBACK_FAILED,
@@ -114,8 +116,33 @@ async def scheduled_failure_blocker(
             or_(callback.observed_recipient_digest.is_(None), callback.observed_recipient_digest == recipient_digest),
         )
     )
+    # An exact POST result can be committed before the callback journal is
+    # available. Read the marker and the classified facts in one snapshot:
+    # after recovery clears the marker, its callback is already committed.
+    # A direct HTTP rejection also has no classified Meta failure code.
+    unresolved = (
+        select(literal(DELIVERY_FAILURE_MATCH_UNPROVEN), false(), null())
+        .select_from(send)
+        .join(item, send.source_item_id == item.id)
+        .where(
+            *same_recipient,
+            or_(
+                and_(
+                    send.schedule_item_id.is_not(None),
+                    send.provider_message_id.is_not(None),
+                    send.evidence.contains({SCHEDULED_RECEIPT_RECHECK: True}),
+                ),
+                and_(
+                    send.status == FOLLOWUP_SEND_REJECTED,
+                    send.attempt_count == 1,
+                    send.intent_uuid.is_not(None),
+                    send.http_status.is_not(None),
+                ),
+            ),
+        )
+    )
     uncertain = False
-    for state, route_proven, code in await session.execute(primary.union(prior_followups)):
+    for state, route_proven, code in await session.execute(primary.union(prior_followups, unresolved)):
         if state != DELIVERY_FAILURE_MATCH_CONFIRMED or not route_proven:
             uncertain = True
         elif classify_delivery_error_code(code) == DELIVERY_CLASS_PERMANENT:
@@ -123,19 +150,4 @@ async def scheduled_failure_blocker(
         elif not code or code not in DELIVERY_TRANSIENT_ERROR_CODES:
             uncertain = True
 
-    # A follow-up POST rejected directly by Meta has only an HTTP status and
-    # an intent, no classified error code. Never guess what Meta prohibited.
-    if uncertain or await session.scalar(
-        select(send.id)
-        .join(item, send.source_item_id == item.id)
-        .where(
-            *same_recipient,
-            send.status == FOLLOWUP_SEND_REJECTED,
-            send.attempt_count == 1,
-            send.intent_uuid.is_not(None),
-            send.http_status.is_not(None),
-        )
-        .limit(1)
-    ):
-        return FAILURE_EVIDENCE_UNCERTAIN
-    return None
+    return FAILURE_EVIDENCE_UNCERTAIN if uncertain else None

@@ -46,6 +46,7 @@ import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from typing import Any, Callable, Final
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -912,12 +913,14 @@ async def deliver_claimed(
     sender_id = await _active_sender_id(session_maker, company_id=company_id, expected_digest=contract.sender_digest)
     status, reason, requests = FOLLOWUP_SEND_UNKNOWN, SENDER_UNPROVEN, 0
     message_id = http_status = None
-    retry_after_seconds = None
-    if sender_id is not None:
-        reason = ids.META_UNKNOWN
-        answer = None
-        try:
-            async with carrier.sender() as sender:
+    received_at = cooldown_until = None
+    sender_context = contextlib.AsyncExitStack()
+    try:
+        if sender_id is not None:
+            reason = ids.META_UNKNOWN
+            answer = None
+            try:
+                sender = await sender_context.enter_async_context(carrier.sender())
                 refusal = await _pre_post_refusal(
                     session_maker, scheduled=contract.scheduled, send_id=send_id, expires_at=expires_at, now=now
                 )
@@ -936,31 +939,48 @@ async def deliver_claimed(
                         language=contract.template_language,
                         params=verdict.params(),
                     )
-        except Exception:  # noqa: BLE001 - a transport exception may follow transmission
-            logger.warning("followup transport returned no result for send=%s", send_id)
-        if answer is not None:
-            http_status = answer.http_status
-            message_id = answer.provider_message_id
-            if contract.scheduled:
-                retry_after_seconds = answer.retry_after_seconds
-                if http_status == 429 and retry_after_seconds is None:
-                    retry_after_seconds = schedule_cooldown.RECHECK_INTERVAL.total_seconds()
-            if answer.outcome == DELIVERY_ACCEPTED and message_id:
-                status, reason = FOLLOWUP_SEND_ACCEPTED, None
-            elif answer.outcome == DELIVERY_REJECTED:
-                status, reason, message_id = FOLLOWUP_SEND_REJECTED, ids.META_REJECTED, None
+            except Exception:  # noqa: BLE001 - a transport exception may follow transmission
+                logger.warning("followup transport returned no result for send=%s", send_id)
 
-    await ledger.record_send_outcome(
-        session_maker,
-        send_id=send_id,
-        status=status,
-        reason_code=reason,
-        provider_message_id=message_id,
-        http_status=http_status,
-        scheduled_retry_after=retry_after_seconds,
-        scheduled_post_started=contract.scheduled and requests == 1,
-        now=now,
-    )
+            if answer is not None:
+                received_at = now()
+                http_status = answer.http_status
+                message_id = answer.provider_message_id
+                if contract.scheduled:
+                    delay = answer.retry_after_seconds
+                    if http_status == 429 and delay is None:
+                        delay = schedule_cooldown.RECHECK_INTERVAL.total_seconds()
+                    if delay is not None:
+                        cooldown_until = schedule_cooldown.until(received_at, delay)
+                if answer.outcome == DELIVERY_ACCEPTED and message_id:
+                    status, reason = FOLLOWUP_SEND_ACCEPTED, None
+                elif answer.outcome == DELIVERY_REJECTED:
+                    status, reason, message_id = FOLLOWUP_SEND_REJECTED, ids.META_REJECTED, None
+
+        # Commit the observed answer and shared pause before asynchronous HTTP cleanup.
+        # Only this database operation may repeat; the POST is outside it.
+        save = partial(
+            ledger.record_send_outcome,
+            session_maker,
+            send_id=send_id,
+            status=status,
+            reason_code=reason,
+            provider_message_id=message_id,
+            http_status=http_status,
+            scheduled_cooldown_until=cooldown_until,
+            scheduled_post_started=contract.scheduled and requests == 1,
+            received_at=received_at,
+            now=now,
+        )
+        if cooldown_until is not None:
+            await schedule_cooldown.persist_response(save)
+        else:
+            await save()
+    finally:
+        try:
+            await sender_context.aclose()
+        except Exception:  # noqa: BLE001 - closing the transport cannot change an observed response
+            logger.warning("could not close followup transport for send=%s", send_id)
     return status, reason, requests
 
 

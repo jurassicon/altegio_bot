@@ -337,25 +337,26 @@ async def record_followup_callback(
         FOLLOWUP_SEND_DELIVERED,
         FOLLOWUP_SEND_READ,
     }
-    if conflict is None and after_success:
-        conflict = CONFLICT_AFTER_SUCCESS
     if conflict is None and not signature_verified:
         conflict = CONFLICT_SIGNATURE_UNPROVEN
+    if conflict is None and after_success:
+        conflict = CONFLICT_AFTER_SUCCESS
 
     match_state = FOLLOWUP_CALLBACK_CONFIRMED if conflict is None else FOLLOWUP_CALLBACK_CONFLICTING
+    fact_key = _fact_key(
+        (
+            kind,
+            provider_message_id,
+            observed_sender or "none",
+            observed_recipient or "none",
+            _iso(event_at),
+            str(error_code if error_code is not None else "none"),
+        )
+    )
     inserted = await _insert_fact(
         session,
         {
-            "fact_key": _fact_key(
-                (
-                    kind,
-                    provider_message_id,
-                    observed_sender or "none",
-                    observed_recipient or "none",
-                    _iso(event_at),
-                    str(error_code if error_code is not None else "none"),
-                )
-            ),
+            "fact_key": fact_key,
             "kind": kind,
             "authenticity": INBOUND_AUTHENTICITY_SIGNED if signature_verified else INBOUND_AUTHENTICITY_UNVERIFIED,
             "match_state": match_state,
@@ -375,24 +376,48 @@ async def record_followup_callback(
             "evidence": {"source": "status_callback"},
         },
     )
+    stored = inserted is not None
+    new_contradiction = stored and conflict == CONFLICT_AFTER_SUCCESS
+    if not stored and signature_verified:
+        # Ingress verified this delivery. Keep the original fact key, bind the
+        # evidence to the signed event, and leave later duplicates idempotent.
+        # All writers for this message already hold its advisory lock.
+        fact = await session.scalar(
+            select(EasyWeekVoucherFollowupCallback).where(
+                EasyWeekVoucherFollowupCallback.fact_key == fact_key,
+                EasyWeekVoucherFollowupCallback.send_id == row.id,
+                EasyWeekVoucherFollowupCallback.authenticity == INBOUND_AUTHENTICITY_UNVERIFIED,
+            )
+        )
+        if fact is not None:
+            # Older versions counted an unverified failure after success.
+            new_contradiction = conflict == CONFLICT_AFTER_SUCCESS and fact.reason_code != CONFLICT_AFTER_SUCCESS
+            fact.evidence = {**fact.evidence, "previous_unverified_event_id": fact.whatsapp_event_id}
+            fact.whatsapp_event_id = whatsapp_event_id
+            fact.observed_at = fact.updated_at = now
+            fact.authenticity = INBOUND_AUTHENTICITY_SIGNED
+            fact.match_state = match_state
+            fact.route_proven = bool(route_proven and conflict is None)
+            fact.reason_code = conflict
+            stored = True
     if conflict is not None:
-        if after_success and inserted is not None:
+        if new_contradiction:
             row.contradiction_count = int(row.contradiction_count or 0) + 1
             row.updated_at = now
             await session.flush()
         return CallbackOutcome(
             True,
-            stored=inserted is not None,
+            stored=stored,
             match_state=match_state,
             reason=conflict,
-            contradiction=after_success,
+            contradiction=conflict == CONFLICT_AFTER_SUCCESS,
         )
 
     advanced = _advance(row, kind=kind, event_at=event_at, now=now)
     await session.flush()
     return CallbackOutcome(
         True,
-        stored=inserted is not None,
+        stored=stored,
         match_state=match_state,
         advanced=advanced,
     )
@@ -432,6 +457,14 @@ async def record_unmatched_followup_callback(
     observed_sender = sender_route_digest(status.get("phone_number_id"))
     observed_recipient = recipient_route_digest(status.get("recipient_id"))
     send = EasyWeekVoucherFollowupSend
+    # Until the POST supplies an exact ID, keep a signed failure only when
+    # every known half could belong to an admitted handoff. A missing half
+    # can only yield a conflict when bound; positive statuses need both.
+    scheduled_route = []
+    if kind != FOLLOWUP_CALLBACK_FAILED or observed_sender is not None:
+        scheduled_route.append(send.sender_digest == observed_sender)
+    if kind != FOLLOWUP_CALLBACK_FAILED or observed_recipient is not None:
+        scheduled_route.append(send.recipient_digest == observed_recipient)
     await lock_followup_message(session, provider_message_id)
     with session.no_autoflush:
         if await _locate_send(session, provider_message_id) is not None:
@@ -450,8 +483,7 @@ async def record_unmatched_followup_callback(
                         send.answered_at.is_(None),
                         send.claimed_at > now - SCHEDULED_RECEIPT_GRACE,
                         send.evidence.contains({SCHEDULED_POST_ADMITTED: True}),
-                        send.sender_digest == observed_sender,
-                        send.recipient_digest == observed_recipient,
+                        *scheduled_route,
                     ),
                 ),
             )
@@ -555,7 +587,7 @@ async def bind_unmatched_locked(
             fact.match_state = FOLLOWUP_CALLBACK_CONFLICTING
             fact.reason_code = conflict
             fact.route_proven = False
-            if after_success:
+            if conflict == CONFLICT_AFTER_SUCCESS:
                 send_row.contradiction_count = int(send_row.contradiction_count or 0) + 1
             continue
         fact.match_state = FOLLOWUP_CALLBACK_CONFIRMED
