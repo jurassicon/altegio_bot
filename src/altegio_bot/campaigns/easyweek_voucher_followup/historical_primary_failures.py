@@ -6,14 +6,19 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import NamedTuple
 
-from sqlalchemy import Select, literal, select, text
+from sqlalchemy import Select, literal, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_voucher_production.delivery_evidence import (
+    DELIVERED_SOURCE_EVENT,
+    READ_SOURCE_EVENT,
+)
 from altegio_bot.models import whatsapp_status_keys_v1 as keys
 from altegio_bot.models.models import (
     DELIVERY_FAILURE_MATCH_CONFIRMED,
     DELIVERY_FAILURE_MATCH_UNPROVEN,
     DELIVERY_FAILURE_SOURCE_CALLBACK,
+    DELIVERY_RECEIPT_MATCH_CONFIRMED,
     FOLLOWUP_CALLBACK_FAILED,
     INBOUND_AUTHENTICITY_SIGNED,
     INBOUND_AUTHENTICITY_UNVERIFIED,
@@ -24,6 +29,9 @@ from altegio_bot.models.models import (
 )
 from altegio_bot.models.models import (
     EasyWeekVoucherProductionDeliveryFailure as Failure,
+)
+from altegio_bot.models.models import (
+    EasyWeekVoucherProductionDeliveryReceipt as Positive,
 )
 from altegio_bot.services.meta_error_classifier import parse_meta_error_code
 from altegio_bot.webhooks.whatsapp_statuses import extract_statuses
@@ -104,21 +112,102 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt]) -> 
     return result
 
 
+def primary_success_columns(item, attempt):
+    # A later genuine receipt can arrive after an unrelated callback already
+    # stamped the counter. Its proof survives inbox retention.
+    proven = (
+        select(1)
+        .where(
+            Positive.match_state == DELIVERY_RECEIPT_MATCH_CONFIRMED,
+            Positive.authenticity == INBOUND_AUTHENTICITY_SIGNED,
+            Positive.route_proven.is_(True),
+            Positive.item_id == item.id,
+            Positive.batch_id == item.batch_id,
+            Positive.slot == item.slot,
+            or_(Positive.attempt_id.is_(None), Positive.attempt_id == attempt.id),
+            Positive.provider_message_id == item.provider_message_id,
+            Positive.observed_sender_digest == attempt.sender_phone_number_id_digest,
+            Positive.observed_recipient_digest == attempt.recipient_digest,
+        )
+        .correlate(item, attempt)
+        .exists()
+    )
+    return (
+        proven,
+        item.delivered_at,
+        item.evidence[DELIVERED_SOURCE_EVENT],
+        item.read_at,
+        item.evidence[READ_SOURCE_EVENT],
+    )
+
+
+def _unrelated_positive(event: WhatsAppEvent | None, kind: str, fact: Receipt) -> bool:
+    """Only discard a counter when its actual callback explains it completely."""
+    if event is None or is_chatwoot_sourced(event, event.payload):
+        return False
+    found = False
+    for status in extract_statuses(event.payload, observed_at=event.received_at):
+        if status["provider_message_id"] != fact.message_id or status["status"] not in ("delivered", "read"):
+            continue
+        if kind == "read" and status["status"] != "read":
+            continue
+        found = True
+        if event.inbound_authenticity == INBOUND_AUTHENTICITY_UNVERIFIED:
+            continue
+        sender = sender_route_digest(status["phone_number_id"])
+        recipient = recipient_route_digest(status["recipient_id"])
+        if sender in (None, fact.sender) and recipient in (None, fact.recipient):
+            return False
+    return found
+
+
+class PrimaryEvidence(NamedTuple):
+    route_proven: bool
+    has_confirmed_receipt: bool
+    delivered_at: datetime | None
+    delivered_source: object
+    read_at: datetime | None
+    read_source: object
+
+    def marked_sources(self):
+        # An old, malformed or absent source link cannot explain the counter.
+        for kind, stamp, source in (
+            ("delivered", self.delivered_at, self.delivered_source),
+            ("read", self.read_at, self.read_source),
+        ):
+            if stamp is not None:
+                yield kind, source if type(source) is int and 0 < source < 2**63 else None
+
+
 async def verified_primary_failures(session: AsyncSession, unsigned_facts: Select) -> set[tuple[str, bool, int | None]]:
     facts = (await session.execute(unsigned_facts.limit(MAX_HISTORICAL_FACTS + 1))).all()
     if len(facts) > MAX_HISTORICAL_FACTS:
         return {UNKNOWN}
-    states = {}
-    for *identity, route_proven, has_success in facts:
-        receipt = Receipt(*identity)
-        state = (
-            DELIVERY_FAILURE_MATCH_CONFIRMED if route_proven and not has_success else DELIVERY_FAILURE_MATCH_UNPROVEN
-        )
-        states[receipt] = (state, route_proven, receipt.code)
-    repeats = await _signed_repeats(session, states.keys())
+    rows = {
+        Receipt(*fields): PrimaryEvidence(route, proven, delivered_at, delivery_source, read_at, read_source)
+        for *fields, route, proven, delivered_at, delivery_source, read_at, read_source in facts
+    }
+    repeats = await _signed_repeats(session, rows.keys())
     if repeats is None:
         return {UNKNOWN}
-    verified = {states[r] for r in repeats.exact}
+    source_ids = {
+        source for receipt in repeats.exact for _, source in rows[receipt].marked_sources() if source is not None
+    }
+    events = {}
+    if source_ids:
+        events = {e.id: e for e in await session.scalars(select(WhatsAppEvent).where(WhatsAppEvent.id.in_(source_ids)))}
+    verified = set()
+    for receipt in repeats.exact:
+        evidence = rows[receipt]
+        confirmed = (
+            evidence.route_proven
+            and not evidence.has_confirmed_receipt
+            and all(
+                _unrelated_positive(events.get(source), kind, receipt) for kind, source in evidence.marked_sources()
+            )
+        )
+        state = DELIVERY_FAILURE_MATCH_CONFIRMED if confirmed else DELIVERY_FAILURE_MATCH_UNPROVEN
+        verified.add((state, evidence.route_proven, receipt.code))
     if repeats.uncertain:
         verified.add(UNKNOWN)
     return verified

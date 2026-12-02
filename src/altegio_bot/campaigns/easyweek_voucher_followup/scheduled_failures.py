@@ -18,10 +18,12 @@ from sqlalchemy.orm import aliased
 
 from altegio_bot.campaigns.easyweek_voucher_followup.callbacks import (
     CONFLICT_AFTER_SUCCESS,
+    CONFLICT_ORDER_UNKNOWN,
     CONFLICT_SIGNATURE_UNPROVEN,
 )
 from altegio_bot.campaigns.easyweek_voucher_followup.historical_primary_failures import (
     historical_callback_ids,
+    primary_success_columns,
     receipt_columns,
     verified_primary_failures,
 )
@@ -36,6 +38,7 @@ from altegio_bot.models.models import (
     FOLLOWUP_CALLBACK_FAILED,
     FOLLOWUP_CALLBACK_READ,
     FOLLOWUP_SEND_DELIVERED,
+    FOLLOWUP_SEND_FAILED,
     FOLLOWUP_SEND_READ,
     FOLLOWUP_SEND_REJECTED,
     INBOUND_AUTHENTICITY_SIGNED,
@@ -55,6 +58,17 @@ from altegio_bot.services.meta_error_classifier import (
 
 SERIOUS_DELIVERY_FAILURE = "followup_serious_delivery_failure"
 FAILURE_EVIDENCE_UNCERTAIN = "followup_delivery_failure_uncertain"
+
+
+def _accounts_for_stamp(fact, projected_at):
+    # The projection uses the provider time when present, or the observation
+    # time otherwise. Matching the latter identifies a fact; only the former
+    # may be used for ordering it against another receipt.
+    return or_(
+        projected_at.is_(None),
+        fact.event_at == projected_at,
+        and_(fact.event_at.is_(None), fact.observed_at == projected_at),
+    )
 
 
 async def scheduled_failure_blocker(
@@ -112,7 +126,7 @@ async def scheduled_failure_blocker(
     unsigned_primary = primary.with_only_columns(
         *receipt_columns(failure),
         failure.route_proven,
-        or_(item.delivered_at.is_not(None), item.read_at.is_not(None)),
+        *primary_success_columns(item, attempt),
     ).where(failure.source == DELIVERY_FAILURE_SOURCE_CALLBACK, failure.authenticity == INBOUND_AUTHENTICITY_UNVERIFIED)
     primary = primary.where(
         or_(failure.source == DELIVERY_FAILURE_SOURCE_META_API, failure.authenticity == INBOUND_AUTHENTICITY_SIGNED)
@@ -183,8 +197,39 @@ async def scheduled_failure_blocker(
             success.observed_sender_digest == sender_digest,
             success.observed_recipient_digest == recipient_digest,
         )
-        .correlate(callback)
+        .correlate(callback, send)
     )
+
+    # The old inbox could advance the send on a verified repeat without
+    # upgrading the unsigned callback row. Match each projected success
+    # separately; a later delivery cannot account for a missing earlier read.
+    def missing_success(kind, projected_at, status):
+        return and_(
+            or_(projected_at.is_not(None), send.status == status),
+            ~signed_success.where(success.kind == kind, _accounts_for_stamp(success, projected_at)).exists(),
+        )
+
+    incomplete_order = or_(
+        missing_success(FOLLOWUP_CALLBACK_READ, send.read_at, FOLLOWUP_SEND_READ),
+        missing_success(FOLLOWUP_CALLBACK_DELIVERED, send.delivered_at, FOLLOWUP_SEND_DELIVERED),
+    )
+    if recovered is None:
+        # The bounded read did not resolve the unsigned successes. Only a
+        # failure on their own message can be contradicted by these facts.
+        incomplete_order = or_(
+            incomplete_order,
+            select(1)
+            .where(
+                success.send_id == callback.send_id,
+                success.provider_message_id == callback.provider_message_id,
+                success.kind.in_((FOLLOWUP_CALLBACK_READ, FOLLOWUP_CALLBACK_DELIVERED)),
+                success.observed_sender_digest == sender_digest,
+                success.observed_recipient_digest == recipient_digest,
+                success.authenticity == INBOUND_AUTHENTICITY_UNVERIFIED,
+            )
+            .correlate(callback)
+            .exists(),
+        )
     contradicts_failure = signed_success.where(
         or_(
             success.event_at <= callback.event_at,
@@ -194,11 +239,12 @@ async def scheduled_failure_blocker(
         )
     ).exists()
     # Older workers set route_proven=false on every conflicting row, even
-    # when both frozen digests matched. Only reverse this specific conflict
-    # when every signed success is provably later than the failure.
+    # when both frozen digests matched. The retained receipts can resolve a
+    # timing conflict, including a later worker's unknown order, only when
+    # every proven success came strictly after the failure.
     historical_earlier_failure = and_(
         callback.match_state == DELIVERY_FAILURE_MATCH_CONFLICTING,
-        callback.reason_code == CONFLICT_AFTER_SUCCESS,
+        callback.reason_code.in_((CONFLICT_AFTER_SUCCESS, CONFLICT_ORDER_UNKNOWN)),
         callback.observed_sender_digest == sender_digest,
         callback.observed_recipient_digest == recipient_digest,
         callback.event_at.is_not(None),
@@ -211,16 +257,16 @@ async def scheduled_failure_blocker(
     # actual positive evidence before its order can be resolved.
     recovered_failure = and_(
         callback.id.in_(recovered_ids),
-        or_(send.status.not_in((FOLLOWUP_SEND_DELIVERED, FOLLOWUP_SEND_READ)), signed_success.exists()),
         callback.observed_sender_digest == sender_digest,
         callback.observed_recipient_digest == recipient_digest,
         ~contradicts_failure,
         or_(
             callback.reason_code == CONFLICT_SIGNATURE_UNPROVEN,
-            and_(callback.reason_code == CONFLICT_AFTER_SUCCESS, signed_success.exists()),
+            and_(callback.reason_code.in_((CONFLICT_AFTER_SUCCESS, CONFLICT_ORDER_UNKNOWN)), signed_success.exists()),
         ),
     )
     effective_match = case(
+        (incomplete_order, DELIVERY_FAILURE_MATCH_UNPROVEN),
         (
             and_(callback.match_state == DELIVERY_FAILURE_MATCH_CONFIRMED, contradicts_failure),
             DELIVERY_FAILURE_MATCH_UNPROVEN,
@@ -244,6 +290,23 @@ async def scheduled_failure_blocker(
     # available. Read the marker and the classified facts in one snapshot:
     # after recovery clears the marker, its callback is already committed.
     # A direct HTTP rejection also has no classified Meta failure code.
+    failure_accounts_for_send = (
+        select(1)
+        .where(
+            same_send_failure.send_id == send.id,
+            same_send_failure.provider_message_id == send.provider_message_id,
+            same_send_failure.kind == FOLLOWUP_CALLBACK_FAILED,
+            same_send_failure.observed_sender_digest == sender_digest,
+            same_send_failure.observed_recipient_digest == recipient_digest,
+            or_(
+                same_send_failure.authenticity == INBOUND_AUTHENTICITY_SIGNED,
+                same_send_failure.id.in_(recovered_ids | ambiguous_ids),
+            ),
+            _accounts_for_stamp(same_send_failure, send.failed_at),
+        )
+        .correlate(send)
+        .exists()
+    )
     unresolved = (
         select(literal(DELIVERY_FAILURE_MATCH_UNPROVEN), false(), null())
         .select_from(send)
@@ -251,6 +314,7 @@ async def scheduled_failure_blocker(
         .where(
             *same_recipient,
             or_(
+                and_(or_(send.failed_at.is_not(None), send.status == FOLLOWUP_SEND_FAILED), ~failure_accounts_for_send),
                 and_(
                     send.schedule_item_id.is_not(None),
                     send.provider_message_id.is_not(None),

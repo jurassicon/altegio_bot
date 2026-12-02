@@ -29,7 +29,6 @@ does not re-open the send, because the ledger allows one attempt per lifetime.
 
 from __future__ import annotations
 
-import gzip
 import json
 import logging
 import zlib
@@ -81,6 +80,19 @@ class _BodyWithDeferredClose(httpx.AsyncByteStream):
         return self.stream.__aiter__()
 
 
+def _decode_gzip_members(encoded: bytes) -> bytes | None:
+    members = []
+    while encoded:
+        # The gzip wrapper in zlib validates optional header CRCs, reserved
+        # flags and the trailer. Each concatenated member has its own wrapper.
+        decoder = zlib.decompressobj(zlib.MAX_WBITS + 16)
+        members.append(decoder.decompress(encoded))
+        if not decoder.eof:
+            return None
+        encoded = decoder.unused_data.lstrip(b"\x00")
+    return b"".join(members) if members else None
+
+
 async def _complete_message_body(response: httpx.Response) -> bytes | None:
     """Require a complete HTTP body and the end marker/checksum of every negotiated coding."""
     codings = [value.lower() for value in response.headers.get_list("Content-Encoding", split_commas=True)]
@@ -97,7 +109,10 @@ async def _complete_message_body(response: httpx.Response) -> bytes | None:
     try:
         for coding in reversed(codings):
             if coding == "gzip":
-                body = gzip.decompress(body)
+                decoded = _decode_gzip_members(body)
+                if decoded is None:
+                    return None
+                body = decoded
             elif coding == "deflate":
                 # HTTPX also accepts servers' historical raw-DEFLATE variant.
                 decoder = zlib.decompressobj()
@@ -111,7 +126,7 @@ async def _complete_message_body(response: httpx.Response) -> bytes | None:
                 body = decoded
             elif coding != "identity":
                 return None
-    except (EOFError, OSError, zlib.error):
+    except zlib.error:
         return None
     return body
 

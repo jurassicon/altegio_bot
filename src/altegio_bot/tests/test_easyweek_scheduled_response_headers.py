@@ -39,6 +39,13 @@ def meta_sender(handler):
     )
 
 
+def gzip_with_header_checksum(plain, *, corrupt=False):
+    member = gzip.compress(plain)
+    header = member[:3] + bytes([member[3] | 0x02]) + member[4:10]
+    checksum = (zlib.crc32(header) & 0xFFFF) ^ int(corrupt)
+    return header + checksum.to_bytes(2, "little") + member[10:]
+
+
 @pytest.mark.parametrize(
     ("encoding", "received", "accepted"),
     [
@@ -47,8 +54,16 @@ def meta_sender(handler):
         ("gzip", "missing_trailer", False),
         ("gzip", "bad_checksum", False),
         ("gzip", "two_members", True),
+        ("gzip", "header_checksum", True),
+        ("gzip", "bad_header_checksum", False),
+        ("gzip", "reserved_flag", False),
+        ("gzip", "bad_compressed_body", False),
+        ("gzip", "bad_second_header", False),
+        ("gzip", "bad_second_trailer", False),
         ("deflate", "complete", True),
+        ("deflate", "raw", True),
         ("deflate", "missing_trailer", False),
+        ("identity", "complete", True),
     ],
 )
 async def test_scheduled_post_checks_the_complete_encoded_response(session_maker, encoding, received, accepted):
@@ -56,8 +71,25 @@ async def test_scheduled_post_checks_the_complete_encoded_response(session_maker
     message_id = "wamid.encoded"
     plain = b'{"messages":[{"id":"wamid.encoded"}]}'
     wire = gzip.compress(plain) if encoding == "gzip" else zlib.compress(plain)
+    if encoding == "identity":
+        wire = plain
+    if received == "raw":
+        wire = zlib.compress(plain, wbits=-zlib.MAX_WBITS)
+    if received in {"header_checksum", "bad_header_checksum"}:
+        wire = gzip_with_header_checksum(plain, corrupt=received == "bad_header_checksum")
+    if received == "reserved_flag":
+        wire = wire[:3] + bytes([wire[3] | 0x20]) + wire[4:]
+    if received == "bad_compressed_body":
+        wire = wire[:10] + bytes([wire[10] | 0x07]) + wire[11:]  # reserved DEFLATE block type
     if received == "two_members":
-        wire = gzip.compress(plain[:10]) + gzip.compress(plain[10:])
+        wire = gzip_with_header_checksum(plain[:10]) + gzip_with_header_checksum(plain[10:])
+    if received in {"bad_second_header", "bad_second_trailer"}:
+        # Even when the first member contains the entire ID, both must be intact.
+        wire = gzip_with_header_checksum(plain) + gzip_with_header_checksum(
+            b"\n", corrupt=received == "bad_second_header"
+        )
+        if received == "bad_second_trailer":
+            wire = wire[:-4]
     if received == "bad_checksum":
         wire = wire[:-8] + bytes([wire[-8] ^ 1]) + wire[-7:]
     original_size = len(wire)
@@ -90,7 +122,8 @@ async def test_scheduled_post_checks_the_complete_encoded_response(session_maker
 
     assert len(requests) == 1
     method, negotiated = requests[0]
-    assert method == "POST" and encoding in negotiated
+    assert method == "POST"
+    assert encoding == "identity" or encoding in negotiated
     async with session_maker() as db:
         result = (
             await db.execute(select(Send.status, Send.http_status, Send.provider_message_id, Send.attempt_count))

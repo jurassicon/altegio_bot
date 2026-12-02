@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from altegio_bot.campaigns.easyweek_voucher_followup import schedule_cooldown
 from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch as scheduler
 from altegio_bot.campaigns.easyweek_voucher_followup.schedule import stop_schedule
+from altegio_bot.models.models import EasyWeekVoucherFollowupPause as Pause
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW
@@ -113,7 +114,7 @@ async def test_disconnect_after_pause_update_before_commit(session_maker, engine
     assert sender.count == 1
 
 
-async def test_proof_timeout_while_the_pause_waits_for_a_schedule_lock(session_maker, engine, monkeypatch):
+async def test_proof_timeout_while_the_authoritative_pause_write_is_blocked(session_maker, engine, monkeypatch):
     batch, first, _ = await authorize(session_maker)
     second, sender = await next_recipient(session_maker)
     tag = "synthetic_publication_deadline"
@@ -141,7 +142,7 @@ async def test_proof_timeout_while_the_pause_waits_for_a_schedule_lock(session_m
         received.append(request.method)
         assert await stop_schedule(session_maker, batch_id=batch, schedule_id=rule, principal="ops")
         session = await blocker.enter_async_context(session_maker.begin())
-        await session.scalar(select(Schedule.id).where(Schedule.id == rule).with_for_update())
+        assert await session.scalar(select(Pause.id).where(Pause.source_schedule_id == rule).with_for_update())
         ready.set()
         return httpx.Response(429, headers={"Retry-After": "3600"})
 

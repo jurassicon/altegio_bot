@@ -103,6 +103,11 @@ logger = logging.getLogger("easyweek_voucher_production_delivery_evidence")
 
 _FACT_DOMAIN: Final = "altegio_bot/easyweek_voucher_production/delivery_failure/v1"
 
+# The first callback to enter each historical counter can be unverified or
+# foreign. Record its inbox row separately from the positive receipt ledger.
+DELIVERED_SOURCE_EVENT: Final = "delivered_source_event_id"
+READ_SOURCE_EVENT: Final = "read_source_event_id"
+
 # Why a stored fact is not bound to the slot it names.
 CONFLICT_FOREIGN_ROUTE: Final = "foreign_sender_or_recipient"
 CONFLICT_AFTER_SUCCESS: Final = "failed_after_delivered_or_read"

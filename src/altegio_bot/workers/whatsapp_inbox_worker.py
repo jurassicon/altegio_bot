@@ -2194,6 +2194,7 @@ async def _apply_voucher_production_status(
         session,
         provider_message_id=provider_message_id,
         status=kind,
+        whatsapp_event_id=event.id if event is not None else None,
     )
     # A refused write is either "not ours" — fall through — or "ours, and
     # already at or past this status", which is handled and done.

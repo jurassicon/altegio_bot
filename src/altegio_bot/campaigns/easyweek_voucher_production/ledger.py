@@ -2393,6 +2393,7 @@ def _advance_delivery_status(
     *,
     status: str,
     now: datetime,
+    whatsapp_event_id: int | None = None,
 ) -> bool:
     """Move ONE slot to ``delivered``/``read``, or refuse to walk it backwards.
 
@@ -2416,8 +2417,12 @@ def _advance_delivery_status(
         # Read implies delivered. Recording read without it would leave a row
         # the database itself refuses, so this same callback stamps both.
         row.delivered_at = now
+        if whatsapp_event_id is not None:
+            row.evidence = {**(row.evidence or {}), delivery_evidence.DELIVERED_SOURCE_EVENT: whatsapp_event_id}
     if status == VOUCHER_PRODUCTION_ITEM_READ and row.read_at is None:
         row.read_at = now
+        if whatsapp_event_id is not None:
+            row.evidence = {**(row.evidence or {}), delivery_evidence.READ_SOURCE_EVENT: whatsapp_event_id}
     row.status = status
     row.reconciliation_required = False
     # A delivered or read message means the voucher reached its person: there is
@@ -2435,6 +2440,7 @@ async def _apply_webhook_locked(
     provider_message_id: str,
     status: str,
     now: datetime,
+    whatsapp_event_id: int | None = None,
 ) -> RecordOutcome:
     """Header first, then the one item, then the transition.
 
@@ -2463,7 +2469,7 @@ async def _apply_webhook_locked(
         # The unlocked lookup saw something this transaction does not. Not ours
         # as far as this unit of work is concerned, and nothing is written.
         return RecordOutcome(False, RECORD_MISSING_ROW)
-    if not _advance_delivery_status(row, status=status, now=now):
+    if not _advance_delivery_status(row, status=status, now=now, whatsapp_event_id=whatsapp_event_id):
         # A duplicate, or a callback that arrived out of order. Acceptance is
         # what Meta said and a later webhook cannot unsay it.
         return RecordOutcome(
@@ -2492,6 +2498,7 @@ async def apply_webhook_transition(
     *,
     provider_message_id: str,
     status: str,
+    whatsapp_event_id: int | None = None,
 ) -> RecordOutcome:
     """The webhook transition, inside a transaction the CALLER owns.
 
@@ -2525,6 +2532,7 @@ async def apply_webhook_transition(
         provider_message_id=provider_message_id,
         status=status,
         now=now,
+        whatsapp_event_id=whatsapp_event_id,
     )
 
 

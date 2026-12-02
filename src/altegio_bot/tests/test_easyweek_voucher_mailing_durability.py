@@ -3776,6 +3776,87 @@ async def test_documented_repair_of_partial_e5_accepts_the_published_migration(d
         await connection.close()
 
 
+async def test_pause_migration_preserves_longest_deadline_and_stopped_permissions(
+    disposable_database, binding_key, monkeypatch
+):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from altegio_bot.campaigns.easyweek_voucher_followup.schedule_cooldown import reserve_publication
+    from altegio_bot.settings import settings
+    from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, authorize_next_voucher
+
+    parent, revision = "23dc1f9e7a64", "78602abed419"
+    monkeypatch.setattr(settings, "easyweek_voucher_followup_scheduler_enabled", True)
+    monkeypatch.setattr(settings, "easyweek_voucher_followup_send_enabled", True)
+    monkeypatch.setattr(settings, "easyweek_voucher_followup_executor_enabled", True)
+
+    async def migrate(direction, target):
+        result = await asyncio.to_thread(_alembic, disposable_database, direction, target)
+        assert result.returncode == 0, result.stderr
+
+    await migrate("upgrade", parent)
+    engine = create_async_engine(disposable_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    moment = utcnow()
+    first_deadline, later_deadline = moment + timedelta(minutes=20), moment + timedelta(minutes=40)
+    try:
+        await authorize(sessions)
+        await authorize_next_voucher(sessions)
+        async with sessions.begin() as db:
+            first, second = list(
+                await db.scalars(text("SELECT id FROM easyweek_voucher_followup_schedules ORDER BY id"))
+            )
+            await db.execute(
+                text(
+                    "UPDATE easyweek_voucher_followup_schedules SET stopped_at=:now, stopped_by='operator' WHERE id=:id"
+                ),
+                {"now": moment, "id": first},
+            )
+            await db.execute(
+                text("UPDATE easyweek_voucher_followup_schedules SET cooldown_until=:until WHERE id=:id"),
+                {"until": later_deadline, "id": second},
+            )
+        await migrate("upgrade", revision)
+        async with sessions.begin() as db:
+            await db.execute(
+                text(
+                    "INSERT INTO easyweek_voucher_followup_pauses (id, source_schedule_id, cooldown_until) "
+                    "VALUES (:token, :id, :until)"
+                ),
+                [
+                    {"token": uuid_module.uuid4(), "id": schedule, "until": deadline}
+                    for schedule, deadline in (
+                        (first, None),
+                        (first, moment),
+                        (first, first_deadline),
+                        (second, first_deadline),
+                    )
+                ],
+            )
+        async with reserve_publication(sessions, first, moment):
+            refused = await asyncio.to_thread(_alembic, disposable_database, "downgrade", parent)
+            assert refused.returncode != 0 and "Stop active scheduled follow-up publishers" in refused.stderr
+            async with sessions() as db:
+                assert await db.scalar(text("SELECT version_num FROM alembic_version")) == revision
+        await migrate("downgrade", parent)
+        async with sessions() as db:
+            assert await db.scalar(text("SELECT to_regclass('easyweek_voucher_followup_pauses')")) is None
+            restored = (
+                await db.execute(
+                    text("SELECT id, cooldown_until, stopped_at FROM easyweek_voucher_followup_schedules ORDER BY id")
+                )
+            ).all()
+            assert restored == [(first, first_deadline, moment), (second, later_deadline, None)]
+        await migrate("upgrade", revision)
+        async with sessions() as db:
+            assert await db.scalar(text("SELECT count(*) FROM easyweek_voucher_followup_pauses")) == 0
+            assert list(
+                await db.scalars(text("SELECT cooldown_until FROM easyweek_voucher_followup_schedules ORDER BY id"))
+            ) == [first_deadline, later_deadline]
+    finally:
+        await engine.dispose()
+
+
 async def test_reauthorizing_unused_slot_keeps_old_migration_history_on_upgrade_and_refuses_lossy_downgrade(
     disposable_database, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
 ):

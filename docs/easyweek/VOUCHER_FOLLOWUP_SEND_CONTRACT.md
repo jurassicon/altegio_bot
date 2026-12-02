@@ -670,6 +670,19 @@ The comparison uses the exact message ID, status, observed route, event time
 and applicable error code. If the old worker and the journal reader cannot
 establish a common time for an otherwise matching primary failure, the
 position waits. Historical rows are read in place.
+For a primary voucher, the inbox records which event first set each delivery
+or read timestamp. A retained event that was unverified or explicitly addressed
+elsewhere cannot establish a conflict with a verified failure. An older
+timestamp of unknown origin keeps the decision open. A later signed receipt
+on the exact message and route still counts.
+
+For an earlier follow-up, a recorded failure must be accounted for by a
+classifiable fact. Ordering a temporary failure also requires evidence for
+each recorded read or delivery that could change that decision. This applies
+when different inbox versions processed the events. Missing evidence or a
+bounded journal lookup that leaves a possible contradiction holds the position
+at zero attempts. A separately proven permanent failure on another message
+for the same customer and route still excludes it.
 Primary sends and the final scheduled claim coordinate by company,
 customer, sender and destination while a primary attempt or its ID is published.
 
@@ -689,21 +702,23 @@ database write failure, including a connection pool timeout, gets one retry in
 a fresh transaction with the original response time and pause deadline. If the
 process loses the response before any durable write succeeds, recovery keeps
 the attempt spent.
-Before starting the proof, the executor reserves two independent database
-connections for publishing a shared pause. Both are idle during HTTP. On
-receipt of backoff, one holds the admission lock while the other commits the
-deadline. If the writer disconnects, the lock covers its replacement and
-the single retry. The write also takes the inner admission lock. If the
-eligibility check times out during publication, the executor finishes saving
-the received instruction before releasing the connections and handling the
-timeout. The original response time determines when the pause ends.
+Before the proof, the executor registers two independent PostgreSQL sessions by
+PID and backend start time. Neither holds a transaction during HTTP. If one
+backend is lost, other workers wait while the surviving session can still
+publish the response. A received delay is committed to the shared pause table
+independently of any schedule row. The executor also updates the original
+schedule's deadline if it can lock the row immediately. Admission uses the
+latest deadline from either table, including deadlines on stopped schedules.
+A timeout during publication waits for the received instruction to be saved.
+Another schedule can resume at the original deadline even while the source
+schedule remains locked.
 A scheduled Meta template GET returning 429 without a usable waiting time
 publishes the five-minute fallback at receipt. A complete message response
 is recorded before releasing its HTTP stream. The scheduled POST accepts
-uncompressed, gzip and deflate responses and verifies both HTTP framing and
-the end of the encoded body before recording its ID. A truncated gzip trailer,
-an invalid checksum or an unattributable 2xx leaves one spent attempt with an
-unknown outcome.
+uncompressed, gzip and deflate responses. For gzip the reader validates the
+flags, optional header checksum, compressed body and trailer of each member
+before recording the message ID. An incomplete or damaged response, including
+a damaged second member, leaves one spent attempt with an unknown outcome.
 Each scheduled provider GET checks the shared pause before going to the transport, including
 pages and retries. Each new claim checks
 the persisted pause in the transaction that spends the attempt. A final check

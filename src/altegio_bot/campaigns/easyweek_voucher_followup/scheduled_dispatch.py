@@ -397,7 +397,7 @@ async def run_due_once(
         progressed, work = await _lease(session, started)
     if work is None:
         return progressed
-    async with schedule_cooldown.reserve_publication(session_maker, work.schedule) as publish_pause:
+    async with schedule_cooldown.reserve_publication(session_maker, work.schedule, started) as publish_pause:
         return await _run_work(
             session_maker, work, transports or send_dispatch.Transports(), started, now, publish_pause
         )

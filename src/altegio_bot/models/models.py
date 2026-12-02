@@ -6597,6 +6597,21 @@ class EasyWeekVoucherFollowupRun(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class EasyWeekVoucherFollowupPause(Base):
+    """Independent publication of the shared Karlsruhe provider deadline."""
+
+    __tablename__ = "easyweek_voucher_followup_pauses"
+
+    id: Mapped[uuid.UUID] = mapped_column(PostgresUUID(as_uuid=True), primary_key=True)
+    # No FK check may wait for a stopped schedule locked by an operator.
+    source_schedule_id: Mapped[int] = mapped_column(BigInteger)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    publisher_pid: Mapped[int | None] = mapped_column(Integer)
+    publisher_started: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    witness_pid: Mapped[int | None] = mapped_column(Integer)
+    witness_started: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class EasyWeekVoucherFollowupSchedule(Base):
     """Authority granted with one primary DELIVER for its exact remaining source slots."""
 
