@@ -5,7 +5,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch
+from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, scheduled_dispatch
 from altegio_bot.models.models import EasyWeekVoucherFollowupCallback as Callback
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
 from altegio_bot.models.models import WhatsAppEvent
@@ -16,7 +16,7 @@ from altegio_bot.tests.easyweek_voucher_followup_fixtures import (
     person,
     seed_source_batch,
 )
-from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import accepted
+from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import CountingSender, accepted
 from altegio_bot.tests.test_easyweek_scheduled_execution import authorize
 from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as synthetic
 from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import (
@@ -29,6 +29,7 @@ from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import (
     _pre_upgrade_inbox,
     _previous_followup,
 )
+from altegio_bot.tests.test_easyweek_voucher_followup_send import _ready, _run
 from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _process
 
 
@@ -43,6 +44,59 @@ async def _forget_envelope(db, event_id):
     # inbox. Its envelope is absent in this historical snapshot.
     async with db.begin() as session:
         await session.delete(await session.get(WhatsAppEvent, event_id))
+
+
+@pytest.mark.parametrize(
+    ("manual", "history", "expected"),
+    [
+        (True, "bound", SENT),
+        (False, "bound", SENT),
+        (False, "without_binding_marker", UNCERTAIN),
+        (False, "different_projection", UNCERTAIN),
+        (False, "later_read", UNCERTAIN),
+        (False, "permanent", PERMANENT),
+    ],
+)
+async def test_early_failure_without_meta_time_is_identified_by_its_binding(
+    session_maker, monkeypatch, ui_client, manual, history, expected
+):
+    # Meta can publish the callback before its POST returns the message ID.
+    monkeypatch.setattr(callbacks, "utcnow", lambda: NOW)
+
+    class EarlyFailure(CountingSender):
+        async def send_voucher_template(self, **kwargs):
+            reply = await super().send_voucher_template(**kwargs)
+            code = 131026 if history == "permanent" else 131000
+            await _receipt(session_maker, monkeypatch, "failed", at=None, code=code)
+            return reply
+
+    sender = EarlyFailure(answers=[accepted(MESSAGE)])
+    if manual:
+        batch, reader = await _ready(session_maker, slots=[{"state": "delivered"}])
+        await _run(session_maker, batch_id=batch, reader=reader, sender=sender)
+    else:
+        _, carrier, _ = await authorize(session_maker)
+        carrier.sender_obj = sender
+        assert await scheduled_dispatch.run_due_once(
+            session_maker, transports=carrier, now=lambda: NOW + timedelta(seconds=2)
+        )
+    assert sender.count == 1
+    async with session_maker.begin() as db:
+        send = await db.scalar(select(Send).where(Send.provider_message_id == MESSAGE))
+        fact = await db.scalar(select(Callback).where(Callback.send_id == send.id))
+        assert fact.match_state == "confirmed" and fact.route_proven
+        assert fact.event_at is None and fact.observed_at == NOW
+        assert fact.evidence["awaiting_binding"] is True
+        assert send.failed_at == fact.updated_at == send.answered_at
+        assert send.failed_at != fact.observed_at
+        if history == "without_binding_marker":
+            fact.evidence = {"source": "status_callback"}
+        elif history == "different_projection":
+            send.failed_at += timedelta(microseconds=1)
+    if history == "later_read":
+        # A binding time identifies a fact, but cannot order a failure against a read.
+        await _receipt(session_maker, monkeypatch, "read", at=NOW + timedelta(seconds=4))
+    await _next(session_maker, expected, ui_client, monkeypatch)
 
 
 @pytest.mark.parametrize(

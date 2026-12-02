@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
-from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch
+from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch, scheduled_failures
 from altegio_bot.campaigns.easyweek_voucher_production import delivery_evidence, ledger
 from altegio_bot.models.models import EasyWeekVoucherProductionBatchItem as Item
 from altegio_bot.models.models import EasyWeekVoucherProductionDeliveryFailure as Failure
@@ -27,7 +27,7 @@ from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as syn
 from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _process
 
 
-async def prior_primary(session_maker, monkeypatch, code):
+async def prior_message(session_maker, monkeypatch):
     monkeypatch.setattr(settings, "whatsapp_allowed_phone_number_ids", PHONE_NUMBER_ID)
     previous, _ = await seed_source_batch(
         session_maker,
@@ -35,7 +35,11 @@ async def prior_primary(session_maker, monkeypatch, code):
         period_start=PERIOD_START - timedelta(days=31),
         period_end=PERIOD_END - timedelta(days=31),
     )
-    message_id = f"wamid.b{previous}s1"
+    return f"wamid.b{previous}s1"
+
+
+async def prior_primary(session_maker, monkeypatch, code):
+    message_id = await prior_message(session_maker, monkeypatch)
     unsigned = await enqueue(session_maker, monkeypatch, message_id, "failed", signed=False, error_code=code)
     await _process(session_maker, CaptureProvider(), unsigned)
 
@@ -90,6 +94,10 @@ async def test_recovered_primary_failure_obeys_the_signed_positive_route(
         status, reason = "excluded", "followup_serious_delivery_failure"
     else:
         status, reason = "attempted", None
+    await assert_report(session_maker, monkeypatch, ui_client, batch, sender, status, reason)
+
+
+async def assert_report(session_maker, monkeypatch, ui_client, batch, sender, status, reason):
     assert (await reports(session_maker))[0] == [(status, reason)]
     assert sender.count == int(status == "attempted")
     monkeypatch.setattr(ops, "SessionLocal", session_maker)
@@ -114,6 +122,92 @@ async def test_recovered_primary_failure_obeys_the_signed_positive_route(
         f"<td>{label}</td><td>{detail}</td><td>{row['checked_at']}</td><td>{sender.count}</td>"
         in report["schedules_html"]
     )
+
+
+@pytest.mark.parametrize("code", [131000, 131026])
+@pytest.mark.parametrize("promoted", [False, True], ids=["first-signed", "signed-repeat"])
+@pytest.mark.parametrize("positive_first", [True, False], ids=["positive-first", "failure-first"])
+@pytest.mark.parametrize(
+    "kind,origin", [("delivered", "unsigned"), ("read", "foreign"), ("read", "expired"), ("delivered", "verified")]
+)
+async def test_signed_primary_failure_obeys_positive_provenance_in_either_order(
+    session_maker, monkeypatch, ui_client, code, promoted, positive_first, kind, origin
+):
+    batch, carrier, sender = await authorize(session_maker)
+    message = (
+        await prior_primary(session_maker, monkeypatch, code)
+        if promoted
+        else await prior_message(session_maker, monkeypatch)
+    )
+
+    async def signed_failure():
+        event = await enqueue(
+            session_maker, monkeypatch, message, "failed", error_code=code, title="signed confirmation"
+        )
+        await _process(session_maker, CaptureProvider(), event)
+
+    if not positive_first:
+        await signed_failure()
+    event = await enqueue(
+        session_maker,
+        monkeypatch,
+        message,
+        kind,
+        signed=origin != "unsigned",
+        recipient=person(2)["phone"] if origin in ("foreign", "expired") else None,
+    )
+    await _process(session_maker, CaptureProvider(), event)
+    if origin == "expired":
+        async with session_maker.begin() as db:
+            await db.delete(await db.get(WhatsAppEvent, event))
+    if positive_first:
+        await signed_failure()
+
+    stored = select(Failure.authenticity, Failure.match_state, Failure.evidence).where(
+        Failure.provider_message_id == message
+    )
+    async with session_maker() as db:
+        before = (await db.execute(stored)).one()
+        assert before.authenticity == "signature_verified"
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    if origin in ("verified", "expired"):
+        status, reason = "waiting", "followup_delivery_failure_uncertain"
+    elif code == 131026:
+        status, reason = "excluded", "followup_serious_delivery_failure"
+    else:
+        status, reason = "attempted", None
+    await assert_report(session_maker, monkeypatch, ui_client, batch, sender, status, reason)
+    async with session_maker() as db:
+        assert (await db.execute(stored)).one() == before
+
+
+async def test_signed_permanent_failure_remains_visible_when_its_counter_changes_during_check(
+    session_maker, monkeypatch
+):
+    _, carrier, sender = await authorize(session_maker)
+    message = await prior_message(session_maker, monkeypatch)
+    failure = await enqueue(session_maker, monkeypatch, message, "failed", error_code=131026)
+    await _process(session_maker, CaptureProvider(), failure)
+    event = await enqueue(session_maker, monkeypatch, message, "delivered", signed=False)
+    classify = scheduled_failures.verified_primary_failures
+
+    async def finish_inbox_after_provenance_read(*args):
+        nonlocal event
+        result = await classify(*args)
+        if event is not None:
+            await _process(session_maker, CaptureProvider(), event)
+            event = None
+        return result
+
+    monkeypatch.setattr(scheduled_failures, "verified_primary_failures", finish_inbox_after_provenance_read)
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    assert event is None and sender.count == 0
+    if (await reports(session_maker))[0] == [("waiting", "followup_delivery_failure_uncertain")]:
+        assert await scheduled_dispatch.run_due_once(
+            session_maker, transports=carrier, now=lambda: NOW + timedelta(minutes=6)
+        )
+    assert (await reports(session_maker))[0] == [("excluded", "followup_serious_delivery_failure")]
+    assert sender.count == 0
 
 
 @pytest.mark.parametrize("case", ["legacy-mark-without-event", "later-proven-receipt", "source-event-expired"])

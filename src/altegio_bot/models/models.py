@@ -6610,6 +6610,9 @@ class EasyWeekVoucherFollowupPause(Base):
     publisher_started: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     witness_pid: Mapped[int | None] = mapped_column(Integer)
     witness_started: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recovery_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recovery_server_started: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recover_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class EasyWeekVoucherFollowupSchedule(Base):

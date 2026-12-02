@@ -55,7 +55,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from altegio_bot.easyweek_migration.customers import normalized_international_phone
-from altegio_bot.provider_read_admission import admit_provider_get, provider_get
+from altegio_bot.provider_read_admission import admit_provider_get, provider_get, provider_headers_checked
 from altegio_bot.settings import settings
 
 logger = logging.getLogger("easyweek_client")
@@ -710,7 +710,8 @@ class EasyWeekClient:
                         retry_after = _parse_retry_after(response.headers.get("Retry-After"))
                         if publish_delay is not None and retry_after is not None and retry_after > 0:
                             await publish_delay(retry_after)
-                    else:
+                    await provider_headers_checked()
+                    if not _is_retryable_status(response.status_code):
                         await response.aread()
             except httpx.TimeoutException:
                 last_error = EasyWeekRetryableError("request timed out", operation=operation, attempts=attempt)

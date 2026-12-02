@@ -3781,7 +3781,6 @@ async def test_pause_migration_preserves_longest_deadline_and_stopped_permission
 ):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-    from altegio_bot.campaigns.easyweek_voucher_followup.schedule_cooldown import reserve_publication
     from altegio_bot.settings import settings
     from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, authorize_next_voucher
 
@@ -3833,11 +3832,25 @@ async def test_pause_migration_preserves_longest_deadline_and_stopped_permission
                     )
                 ],
             )
-        async with reserve_publication(sessions, first, moment):
+        # Exercise the publisher format of this specific schema revision.
+        # A real, pinned backend must keep the old downgrade guard closed.
+        token = uuid_module.uuid4()
+        async with engine.connect() as publisher:
+            await publisher.execute(
+                text(
+                    "INSERT INTO easyweek_voucher_followup_pauses "
+                    "(id, source_schedule_id, publisher_pid, publisher_started) "
+                    "SELECT :id, :schedule, pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()"
+                ),
+                {"id": token, "schedule": first},
+            )
+            await publisher.commit()
             refused = await asyncio.to_thread(_alembic, disposable_database, "downgrade", parent)
             assert refused.returncode != 0 and "Stop active scheduled follow-up publishers" in refused.stderr
             async with sessions() as db:
                 assert await db.scalar(text("SELECT version_num FROM alembic_version")) == revision
+            await publisher.execute(text("DELETE FROM easyweek_voucher_followup_pauses WHERE id = :id"), {"id": token})
+            await publisher.commit()
         await migrate("downgrade", parent)
         async with sessions() as db:
             assert await db.scalar(text("SELECT to_regclass('easyweek_voucher_followup_pauses')")) is None
@@ -3855,6 +3868,57 @@ async def test_pause_migration_preserves_longest_deadline_and_stopped_permission
             ) == [first_deadline, later_deadline]
     finally:
         await engine.dispose()
+
+
+async def test_pause_recovery_migration_preserves_old_deadlines_and_blocks_pending_downgrade(disposable_database):
+    import asyncpg
+
+    old, new = "78602abed419", "b39fa5e682d1"
+
+    async def migrate(direction, target):
+        return await asyncio.to_thread(_alembic, disposable_database, direction, target)
+
+    result = await migrate("upgrade", old)
+    assert result.returncode == 0, result.stderr
+    conn = await asyncpg.connect(disposable_database.replace("postgresql+asyncpg://", "postgresql://"))
+    token, until = uuid_module.uuid4(), utcnow() + timedelta(hours=1)
+    try:
+        await conn.execute(
+            "INSERT INTO easyweek_voucher_followup_pauses "
+            "(id, source_schedule_id, cooldown_until, publisher_pid, publisher_started) "
+            "VALUES ($1, 123, $2, 2147483647, now())",
+            token,
+            until,
+        )
+        result = await migrate("upgrade", new)
+        assert result.returncode == 0, result.stderr
+        assert tuple(
+            await conn.fetchrow(
+                "SELECT cooldown_until, recover_after, recovery_seen_at, recovery_server_started "
+                "FROM easyweek_voucher_followup_pauses WHERE id=$1",
+                token,
+            )
+        ) == (until, None, None, None)
+        result = await migrate("downgrade", old)
+        assert result.returncode != 0 and "Resolve pending scheduled follow-up responses" in result.stderr
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == new
+        await conn.execute(
+            "UPDATE easyweek_voucher_followup_pauses SET publisher_pid=NULL, publisher_started=NULL WHERE id=$1",
+            token,
+        )
+        result = await migrate("downgrade", old)
+        assert result.returncode == 0, result.stderr
+        assert not await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema='public' AND table_name='easyweek_voucher_followup_pauses' "
+            "AND column_name IN ('recover_after', 'recovery_seen_at', 'recovery_server_started'))"
+        )
+        assert (
+            await conn.fetchval("SELECT cooldown_until FROM easyweek_voucher_followup_pauses WHERE id=$1", token)
+            == until
+        )
+    finally:
+        await conn.close()
 
 
 async def test_reauthorizing_unused_slot_keeps_old_migration_history_on_upgrade_and_refuses_lossy_downgrade(

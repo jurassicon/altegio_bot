@@ -219,7 +219,7 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
     # admission to the GET phase across workers so another position cannot start
     # a new proof while a throttling response is still being recorded. A crashed
     # reader releases its place at lease expiry. No transaction spans the GET.
-    if not await schedule_cooldown.try_lock_admission(session):
+    if not await schedule_cooldown.try_lock_admission(session, moment):
         return False, None
     cooldown = await schedule_cooldown.active_until(session, moment)
     if cooldown is not None:
@@ -397,10 +397,8 @@ async def run_due_once(
         progressed, work = await _lease(session, started)
     if work is None:
         return progressed
-    async with schedule_cooldown.reserve_publication(session_maker, work.schedule, started) as publish_pause:
-        return await _run_work(
-            session_maker, work, transports or send_dispatch.Transports(), started, now, publish_pause
-        )
+    async with schedule_cooldown.reserve_publication(session_maker, work.schedule, started) as publication:
+        return await _run_work(session_maker, work, transports or send_dispatch.Transports(), started, now, publication)
 
 
 async def _run_work(
@@ -409,7 +407,7 @@ async def _run_work(
     carrier: send_dispatch.Transports,
     started: datetime,
     now: Callable[[], datetime],
-    publish_pause: schedule_cooldown.PublishPause,
+    publication: schedule_cooldown.ResponsePublication,
 ) -> bool:
     cooldown: datetime | None = None
     deferred = False
@@ -424,13 +422,21 @@ async def _run_work(
     async def persist_retry(delay: float | None) -> None:
         deadline = remember_retry(RECHECK_INTERVAL.total_seconds() if delay is None else delay)
 
-        await publish_pause(deadline)
+        await publication.publish(deadline)
 
     async def before_get() -> None:
         nonlocal deferred, shared_pause
         if not deferred:
+            try:
+                await publication.begin_request()
+            except schedule_cooldown.PublicationExpired:
+                deferred = True
+                raise _ReadDeferred from None
             async with session_maker.begin() as session:
                 await schedule_cooldown.lock_admission(session)
+                if not await publication.owns_request(session):
+                    deferred = True
+                    raise _ReadDeferred
                 shared_pause = await schedule_cooldown.active_until(session, now())
             moment = now()
             deferred = moment >= work.until or (shared_pause is not None and shared_pause > moment)
@@ -440,7 +446,7 @@ async def _run_work(
     try:
         duration = min(MAX_PROOF_AGE, work.until - started).total_seconds()
         async with asyncio.timeout(duration), carrier.reader() as reader:
-            with guard_provider_reads(before_get, on_retry_after=persist_retry):
+            with guard_provider_reads(before_get, on_retry_after=persist_retry, on_response=publication.finish_request):
                 verdict = await send_eligibility.prepare_row(
                     session_maker,
                     gate=work.gate,
@@ -513,7 +519,7 @@ async def _run_work(
         send_id=claim.send_id,
         now=now,
         expires_at=work.until,
-        publish_pause=publish_pause,
+        publication=publication,
     )
     return True
 

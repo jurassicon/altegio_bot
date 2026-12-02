@@ -2219,18 +2219,32 @@ header. Received throttling headers establish the pause even when reading the
 response body fails. A message POST records its answer before closing the HTTP
 client, including a successful response without a pause. After a transient
 database error or connection pool timeout the executor retries the local
-write once using the original response time and deadline. Stopping the
+write using the original response time and deadline. If the shared deadline
+still cannot be committed, the live worker retains it and retries that
+database write with a delay. No repeat provider request is needed. Stopping the
 schedule that received the response preserves the shared pause.
-The executor registers two independent database sessions before the provider
-check. If one disconnects, other workers defer new checks and claims while
-the response is being saved. The deadline is stored in
+For each scheduled provider request the executor registers a token and two
+independent database sessions. If one disconnects, other workers defer new
+checks and claims while the response is outstanding. If both disconnect,
+the first observation of their loss starts a three-minute recovery interval.
+A worker that still owns the request can reset the interval with its heartbeat.
+A PostgreSQL restart or a gap of more than 90 seconds between observations
+starts the interval again. Following a crash, keep a healthy scheduler polling
+for the full interval so it can release the orphan. A worker cut off from the
+database for that whole interval can also lose its token.
+A complete response retires its reservation before the transport closes.
+The deadline is stored in
 `easyweek_voucher_followup_pauses`. The source schedule's `cooldown_until`
 is updated when its row is available. To determine when work can resume,
 use the latest deadline in either table, including stopped schedules.
 A lock on the source schedule can remain in place past expiry while other
-eligible schedules resume. Apply revision `78602abed419` and update all
-scheduled executors before enabling scheduled work. An older executor reads
-only the original column and can miss a pause while that row is locked.
+eligible schedules resume. Apply revision `b39fa5e682d1` and update all
+scheduled executors before enabling scheduled work. Its parent introduced
+the shared pause table. The new revision records recovery observations and
+preserves existing cooldowns. Operators rolling back to `78602abed419`
+must let outstanding requests finish or recover before stopping the workers.
+The downgrade refuses to discard any pending publication. Published deadlines
+survive that downgrade.
 For a rollback to revision `23dc1f9e7a64`, stop
 scheduled executors first. The downgrade refuses to proceed while a registered
 publisher or its witness is still connected. It transfers each schedule's
@@ -2282,6 +2296,12 @@ earlier read. If evidence is missing or the journal limit prevents ordering
 the events, Ops shows an uncertain delivery failure and zero attempts. A
 separately proven permanent refusal on another message for that customer
 and route remains an exclusion.
+This includes a small complete message history alongside a message that uses
+up the historical lookup budget. A genuinely ambiguous failure on the second
+message still leaves the position waiting. For an early signed callback
+without a Meta timestamp, the response and binding records can identify which
+callback wrote the stored timestamp. Binding time cannot establish whether a
+read preceded the failure.
 Complete the upgrade of the primary voucher and follow-up executors before
 enabling automatic follow-up. Both participate in the same route-level
 ordering. For an older failure with a subsequent signed success, compare

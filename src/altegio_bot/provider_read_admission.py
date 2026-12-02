@@ -15,6 +15,7 @@ _PublishBackoff = Callable[[float | None], Awaitable[None]]
 class _ReadGuard:
     before_get: Callable[[], Awaitable[None]]
     on_retry_after: _PublishBackoff
+    on_response: Callable[[], Awaitable[None]]
 
 
 _guard: ContextVar[_ReadGuard | None] = ContextVar("provider_read_guard", default=None)
@@ -22,9 +23,12 @@ _guard: ContextVar[_ReadGuard | None] = ContextVar("provider_read_guard", defaul
 
 @contextmanager
 def guard_provider_reads(
-    before_get: Callable[[], Awaitable[None]], *, on_retry_after: _PublishBackoff
+    before_get: Callable[[], Awaitable[None]],
+    *,
+    on_retry_after: _PublishBackoff,
+    on_response: Callable[[], Awaitable[None]],
 ) -> Iterator[None]:
-    token = _guard.set(_ReadGuard(before_get, on_retry_after))
+    token = _guard.set(_ReadGuard(before_get, on_retry_after, on_response))
     try:
         yield
     finally:
@@ -35,6 +39,13 @@ async def admit_provider_get() -> None:
     guard = _guard.get()
     if guard is not None:
         await guard.before_get()
+
+
+async def provider_headers_checked() -> None:
+    """The transport classified the response and saved any required backoff."""
+    guard = _guard.get()
+    if guard is not None:
+        await guard.on_response()
 
 
 @asynccontextmanager

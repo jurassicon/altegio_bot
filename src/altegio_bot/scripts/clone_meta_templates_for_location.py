@@ -64,7 +64,7 @@ from altegio_bot.meta_templates import (
     UNIVERSAL_JOB_TYPES,
     resolve_meta_template,
 )
-from altegio_bot.provider_read_admission import admit_provider_get, provider_get
+from altegio_bot.provider_read_admission import admit_provider_get, provider_get, provider_headers_checked
 
 DEFAULT_GRAPH_URL = "https://graph.facebook.com"
 DEFAULT_API_VERSION = "v25.0"
@@ -814,7 +814,9 @@ class MetaTemplateClient:
                         # fallback as soon as the provider returns the headers.
                         if backoff.retry_after_seconds is None or backoff.retry_after_seconds > 0:
                             await publish_delay(backoff.retry_after_seconds)
+                        await provider_headers_checked()
                         raise backoff
+                await provider_headers_checked()
                 await response.aread()
             self._raise_for_meta_error(response, operation="read templates")
             payload = self._json_object(response, operation="read templates")

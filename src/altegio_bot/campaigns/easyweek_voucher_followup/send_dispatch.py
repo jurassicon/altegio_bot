@@ -867,6 +867,7 @@ async def _pre_post_refusal(
     send_id: int,
     expires_at: datetime | None,
     now: Callable[[], datetime],
+    publication: schedule_cooldown.ResponsePublication | None = None,
 ) -> str | None:
     if not scheduled:
         return "followup_expired_before_post" if expires_at is not None and now() >= expires_at else None
@@ -876,6 +877,8 @@ async def _pre_post_refusal(
             row = await session.get(EasyWeekVoucherFollowupSend, send_id, with_for_update=True)
             if row is None or row.status != ids.CLAIMED or row.evidence.get(ids.SCHEDULED_POST_ADMITTED):
                 return ids.CLAIM_LEASE_LOST
+            if publication is not None and not await publication.owns_request(session):
+                return "followup_provider_pause_before_post"
             pause = await schedule_cooldown.active_until(session, now())
             moment = now()
             if not scheduling_enabled():
@@ -908,7 +911,7 @@ async def deliver_claimed(
     send_id: int,
     now: Callable[[], datetime],
     expires_at: datetime | None = None,
-    publish_pause: schedule_cooldown.PublishPause | None = None,
+    publication: schedule_cooldown.ResponsePublication | None = None,
 ) -> tuple[str, str | None, int]:
     """One non-retrying POST after the durable claim; shared by both authorizations."""
     sender_id = await _active_sender_id(session_maker, company_id=company_id, expected_digest=contract.sender_digest)
@@ -924,8 +927,15 @@ async def deliver_claimed(
                 sender = await sender_context.enter_async_context(carrier.sender())
                 if isinstance(sender, VoucherDeliveryClient):
                     sender.defer_throttle_body = contract.scheduled
+                if publication is not None:
+                    await publication.begin_request()
                 refusal = await _pre_post_refusal(
-                    session_maker, scheduled=contract.scheduled, send_id=send_id, expires_at=expires_at, now=now
+                    session_maker,
+                    scheduled=contract.scheduled,
+                    send_id=send_id,
+                    expires_at=expires_at,
+                    now=now,
+                    publication=publication,
                 )
                 if refusal == ids.CLAIM_LEASE_LOST:
                     # The recovery or original caller owns the durable result.
@@ -957,9 +967,9 @@ async def deliver_claimed(
                         cooldown_until = schedule_cooldown.until(received_at, delay)
                         # The provider-wide deadline must be visible even if this
                         # worker subsequently waits for its accounting pool.
-                        if publish_pause is not None:
+                        if publication is not None:
                             try:
-                                await publish_pause(cooldown_until)
+                                await publication.publish(cooldown_until)
                             except (SQLAlchemyError, OSError):
                                 # The outcome transaction also writes the same deadline.
                                 logger.warning("could not publish shared pause before recording send=%s", send_id)
@@ -983,10 +993,15 @@ async def deliver_claimed(
             received_at=received_at,
             now=now,
         )
-        if contract.scheduled and http_status is not None:
-            await schedule_cooldown.persist_response(save)
+        if publication is not None and http_status is not None:
+            await publication.account_response(save)
         else:
-            await save()
+            if contract.scheduled and http_status is not None:
+                await schedule_cooldown.persist_response(save)
+            else:
+                await save()
+            if publication is not None:
+                await publication.finish_request()
     finally:
         try:
             await sender_context.aclose()

@@ -675,6 +675,10 @@ or read timestamp. A retained event that was unverified or explicitly addressed
 elsewhere cannot establish a conflict with a verified failure. An older
 timestamp of unknown origin keeps the decision open. A later signed receipt
 on the exact message and route still counts.
+These rules also apply when the native failure was recorded after the
+unrelated positive, or the signature of the failure was recovered later.
+The executor checks the provenance of the positive before interpreting the
+conflict flag on the old failure.
 
 For an earlier follow-up, a recorded failure must be accounted for by a
 classifiable fact. Ordering a temporary failure also requires evidence for
@@ -683,6 +687,14 @@ when different inbox versions processed the events. Missing evidence or a
 bounded journal lookup that leaves a possible contradiction holds the position
 at zero attempts. A separately proven permanent failure on another message
 for the same customer and route still excludes it.
+For an early signed follow-up callback with no Meta time, the original
+callback can account for the projection written when the POST answer supplied
+the message ID. This requires the stored pending-binding evidence, the same
+message and proven route, and agreement between the binding update, POST
+answer time and projected timestamp. Ordering two different receipts still
+requires their provider timestamps. On a historical lookup overflow, messages
+whose complete evidence can be read within the shared budget are evaluated
+separately. An incomplete history remains uncertain.
 Primary sends and the final scheduled claim coordinate by company,
 customer, sender and destination while a primary attempt or its ID is published.
 
@@ -698,20 +710,32 @@ a normal acceptance with a message ID. The scheduler honours a provider's
 throttling headers even when the response body is interrupted. An interrupted
 POST response still records its HTTP status. Acceptance requires a complete
 response with a readable message ID. A transient
-database write failure, including a connection pool timeout, gets one retry in
-a fresh transaction with the original response time and pause deadline. If the
+database write failure, including a connection pool timeout, gets an immediate
+retry in a fresh transaction with the original response time and pause deadline.
+If the authoritative deadline still cannot be saved, its live owner continues
+retrying the local write with a delay. If the
 process loses the response before any durable write succeeds, recovery keeps
 the attempt spent.
-Before the proof, the executor registers two independent PostgreSQL sessions by
-PID and backend start time. Neither holds a transaction during HTTP. If one
-backend is lost, other workers wait while the surviving session can still
-publish the response. A received delay is committed to the shared pause table
+The executor reserves a publication before the proof and gives each subsequent
+HTTP request its own token. The reservation records two independent PostgreSQL
+sessions by PID and backend start time. Neither holds a transaction during HTTP.
+While a response is outstanding, loss of one backend holds other admissions.
+Loss of both starts a recovery interval on the first database observation.
+A live executor renews this opportunity while it can reach PostgreSQL.
+Recovery requires continuous observations on the same PostgreSQL instance.
+If the owner disappears, another executor can retire the token after the
+recovery interval.
+An executor that observes its token has been retired cannot initiate a new
+request under it. A received delay is committed to the shared pause table
 independently of any schedule row. The executor also updates the original
 schedule's deadline if it can lock the row immediately. Admission uses the
 latest deadline from either table, including deadlines on stopped schedules.
 A timeout during publication waits for the received instruction to be saved.
 Another schedule can resume at the original deadline even while the source
 schedule remains locked.
+Accounting for a response releases that request's reservation before HTTP
+cleanup. A slow client close therefore cannot extend a saved deadline or
+create a pause after a complete acceptance.
 A scheduled Meta template GET returning 429 without a usable waiting time
 publishes the five-minute fallback at receipt. A complete message response
 is recorded before releasing its HTTP stream. The scheduled POST accepts

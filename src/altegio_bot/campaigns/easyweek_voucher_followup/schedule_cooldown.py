@@ -2,13 +2,15 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, insert, or_, select, text, update
+from asyncpg import PostgresError
+from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -18,17 +20,65 @@ from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedul
 ADMISSION_LOCK = "ew_scheduled_karlsruhe_reads"
 PUBLICATION_LOCK = "ew_scheduled_karlsruhe_publication"
 RECHECK_INTERVAL = timedelta(minutes=5)
-PublishPause = Callable[[datetime], Awaitable[None]]
+RECOVERY_INTERVAL = timedelta(minutes=3)
+OBSERVATION_GAP = timedelta(seconds=90)
+HEARTBEAT_SECONDS = 30
+PERSIST_RETRY_SECONDS = 5
+_DATABASE_ERROR = (DBAPIError, OSError, PoolTimeout, PostgresError)
+
+
+def _reconnectable(exc: BaseException) -> bool:
+    if isinstance(exc, (OSError, PoolTimeout, InterfaceError, OperationalError)):
+        return True
+    driver = exc.orig if isinstance(exc, DBAPIError) else exc
+    state = getattr(driver, "sqlstate", "") or ""
+    return (
+        (isinstance(exc, DBAPIError) and exc.connection_invalidated)
+        or state.startswith("08")
+        or state
+        in {
+            "57P01",
+            "57P02",
+            "57P03",
+            "53300",
+            "40001",
+            "40P01",
+        }
+    )
 
 
 async def persist_response(write: Callable[[], Awaitable[object]]) -> None:
     """Repeat only an idempotent local write, in a fresh transaction, after a database error."""
     try:
         await write()
-    except (DBAPIError, OSError, PoolTimeout):
+    except _DATABASE_ERROR:
         # A lost commit acknowledgement may mean the first write succeeded.
         # Both callers reuse the response time, and extend never shortens an existing pause.
         await write()
+
+
+async def _persist_received(write: Callable[[], Awaitable[object]]) -> None:
+    while True:
+        try:
+            await persist_response(write)
+            return
+        except _DATABASE_ERROR as exc:
+            if not _reconnectable(exc):
+                raise
+            await asyncio.sleep(PERSIST_RETRY_SECONDS)
+
+
+async def _finish_before_cancel(write: Callable[[], Awaitable[None]]) -> None:
+    task = asyncio.create_task(write())
+    interrupted = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+    task.result()
+    if interrupted is not None:
+        raise interrupted
 
 
 def until(moment: datetime, seconds: float) -> datetime:
@@ -53,27 +103,246 @@ async def _reserved_connection(engine: AsyncEngine) -> AsyncIterator[AsyncConnec
         await dedicated.dispose()
 
 
-# Compare backend start as well as PID because PostgreSQL may reuse a PID.
-# Both sessions are registered before HTTP. A single lost session holds admission
-# while its surviving peer can still publish a received reply. A dead process
-# with neither session cannot subsequently produce any response.
+# PID alone is reusable. A timeout is measured from observing both original
+# backends missing, so time spent with PostgreSQL unavailable cannot itself
+# consume the worker's opportunity to reconnect and publish a received reply.
 _REGISTERED_BACKENDS = """
      FROM easyweek_voucher_followup_pauses p
      LEFT JOIN pg_stat_activity a ON a.pid = p.publisher_pid AND a.backend_start = p.publisher_started
      LEFT JOIN pg_stat_activity b ON b.pid = p.witness_pid AND b.backend_start = p.witness_started
 """
+_ORPHANS = (
+    "SELECT p.id " + _REGISTERED_BACKENDS + " WHERE p.publisher_pid IS NOT NULL AND a.pid IS NULL AND b.pid IS NULL"
+)
 
 
-async def _lost_publisher(session: AsyncSession) -> bool:
-    return bool(
-        await session.scalar(
-            text(
-                "SELECT EXISTS(SELECT 1 "
-                + _REGISTERED_BACKENDS
-                + " WHERE p.publisher_pid IS NOT NULL AND (a.pid IS NULL) <> (b.pid IS NULL))"
-            )
-        )
+async def _lost_publisher(session: AsyncSession, moment: datetime) -> bool:
+    # PostgreSQL caches backend activity within a transaction. Only this
+    # observation starts recovery; registration never sweeps a live token.
+    await session.execute(text("SELECT pg_stat_clear_snapshot()"))
+    missing = text(
+        "SELECT EXISTS(SELECT 1 "
+        + _REGISTERED_BACKENDS
+        + " WHERE p.publisher_pid IS NOT NULL AND (a.pid IS NULL OR b.pid IS NULL))"
     )
+    if not await session.scalar(missing):
+        return False
+    # Recovery requires a continuous opportunity for the live publisher to
+    # reconnect to this PostgreSQL instance. An outage or restart between
+    # observations must not consume that interval.
+    await session.execute(
+        text(
+            "UPDATE easyweek_voucher_followup_pauses SET recover_after = CASE "
+            "WHEN recover_after IS NULL OR recovery_seen_at IS NULL OR recovery_seen_at < :oldest "
+            "OR recovery_server_started IS DISTINCT FROM pg_postmaster_start_time() "
+            "THEN :deadline ELSE recover_after END, "
+            "recovery_seen_at = :moment, recovery_server_started = pg_postmaster_start_time() WHERE id IN ("
+            + _ORPHANS
+            + " FOR UPDATE OF p SKIP LOCKED)"
+        ),
+        {"oldest": moment - OBSERVATION_GAP, "moment": moment, "deadline": moment + RECOVERY_INTERVAL},
+    )
+    await session.execute(
+        text(
+            "DELETE FROM easyweek_voucher_followup_pauses WHERE id IN ("
+            + _ORPHANS
+            + " AND p.recover_after <= :moment FOR UPDATE OF p SKIP LOCKED) AND recover_after <= :moment"
+        ),
+        {"moment": moment},
+    )
+    return bool(await session.scalar(missing))
+
+
+class PublicationExpired(RuntimeError):
+    """An executor resumed after recovery closed its outstanding generation."""
+
+
+class ResponsePublication:
+    """Give each provider request a durable identity until its response is accounted for."""
+
+    def __init__(self, engine: AsyncEngine, gate: AsyncConnection, writer: AsyncConnection, schedule_id: int):
+        self.engine = engine
+        self.gate = gate
+        self.writer = writer
+        self.schedule_id = schedule_id
+        self.token: UUID | None = None
+        self.fenced = False
+        self.accounting_pending = False
+
+    async def begin_request(self) -> None:
+        if self.fenced:
+            raise PublicationExpired
+        if self.token is not None:
+            # The first registration was reserved before the proof. A process
+            # resumed from a long outage must not hand a retired token to HTTP.
+            async with self.gate.begin():
+                exists = await self.gate.scalar(select(Pause.id).where(Pause.id == self.token))
+            if exists is None:
+                self.fenced = True
+                raise PublicationExpired
+            return
+        token = uuid4()
+        backend = text("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()")
+
+        async def register() -> None:
+            async with self.writer.begin():
+                writer_pid, writer_start = (await self.writer.execute(backend)).one()
+            async with self.gate.begin():
+                pid, start = (await self.gate.execute(backend)).one()
+                # Only a completed response can be swept here. In particular,
+                # a cached activity snapshot never invalidates another registration.
+                await self.gate.execute(
+                    insert(Pause)
+                    .values(
+                        id=token,
+                        source_schedule_id=self.schedule_id,
+                        publisher_pid=pid,
+                        publisher_started=start,
+                        witness_pid=writer_pid,
+                        witness_started=writer_start,
+                    )
+                    .on_conflict_do_nothing(index_elements=[Pause.id])
+                )
+
+        await persist_response(register)
+        self.token = token
+
+    async def owns_request(self, session: AsyncSession) -> bool:
+        owned = (
+            self.token is not None
+            and await session.scalar(select(Pause.id).where(Pause.id == self.token, Pause.publisher_pid.is_not(None)))
+            is not None
+        )
+        if not owned:
+            self.fenced = True
+        return owned
+
+    async def account_response(self, write: Callable[[], Awaitable[object]]) -> None:
+        self.accounting_pending = True
+
+        async def complete() -> None:
+            await _persist_received(write)
+            self.accounting_pending = False
+            await self.finish_request()
+
+        await _finish_before_cancel(complete)
+
+    async def heartbeat(self) -> None:
+        while True:
+            await asyncio.sleep(HEARTBEAT_SECONDS)
+            token = self.token
+            if token is None:
+                continue
+            try:
+                async with asyncio.timeout(HEARTBEAT_SECONDS), _reserved_connection(self.engine) as conn, conn.begin():
+                    # A live owner renews the recovery opportunity even if
+                    # neither of the original network connections survived.
+                    await conn.execute(
+                        update(Pause)
+                        .where(Pause.id == token, Pause.publisher_pid.is_not(None), Pause.recover_after.is_not(None))
+                        .values(recover_after=None)
+                    )
+            except _DATABASE_ERROR as exc:
+                if not _reconnectable(exc):
+                    raise
+
+    async def finish_request(self) -> None:
+        token = self.token
+        if token is None:
+            return
+
+        async def close() -> None:
+            async with self.writer.begin():
+                closed = await self.writer.scalar(
+                    update(Pause)
+                    .where(Pause.id == token)
+                    .values(
+                        publisher_pid=None,
+                        publisher_started=None,
+                        witness_pid=None,
+                        witness_started=None,
+                        recover_after=func.now() + RECOVERY_INTERVAL,
+                    )
+                    .returning(Pause.id)
+                )
+                if closed is None:
+                    self.fenced = True
+
+        await persist_response(close)
+        self.token = None
+
+        # A lost DELETE acknowledgement is harmless: admission already sees a
+        # completed generation. If cleanup fails, a later reservation sweeps it.
+        async def discard() -> None:
+            async with self.writer.begin():
+                await self.writer.execute(delete(Pause).where(Pause.id == token, Pause.cooldown_until.is_(None)))
+
+        await persist_response(discard)
+
+    async def publish(self, deadline: datetime) -> None:
+        token = self.token
+        if token is None:
+            raise RuntimeError("received a pause without a scheduled request")
+
+        self.accounting_pending = True
+
+        async def publish_deadline() -> None:
+            async with self.writer.begin():
+                saved = await self.writer.scalar(
+                    update(Pause)
+                    .where(Pause.id == token)
+                    .values(
+                        cooldown_until=func.greatest(Pause.cooldown_until, deadline),
+                        publisher_pid=None,
+                        witness_pid=None,
+                        publisher_started=None,
+                        witness_started=None,
+                        recover_after=None,
+                    )
+                    .returning(Pause.id)
+                )
+                if saved is None:
+                    # The old token was reclaimed. Preserve the provider's
+                    # actual deadline, but never let this owner start more HTTP.
+                    self.fenced = True
+                    await self.writer.execute(
+                        insert(Pause).values(id=token, source_schedule_id=self.schedule_id, cooldown_until=deadline)
+                    )
+
+        async def project() -> None:
+            async with self.writer.begin():
+                await extend(self.writer, self.schedule_id, deadline)
+
+        async def ordered_write() -> None:
+            # The outer transaction guards admission across both write attempts.
+            # If it dies, its durable generation is still outstanding. After a
+            # prolonged outage the process keeps the received instruction: only
+            # the local idempotent write may repeat.
+            while self.token is not None:
+                try:
+                    await self.gate.execute(select(func.pg_advisory_xact_lock(func.hashtext(PUBLICATION_LOCK))))
+                    await _persist_received(publish_deadline)
+                    self.token = None
+                    self.accounting_pending = False
+                    await persist_response(project)
+                except _DATABASE_ERROR as exc:
+                    if not _reconnectable(exc):
+                        raise
+                    if self.token is None:
+                        # Projection is optional; subsequent accounting can
+                        # still copy the already committed global deadline.
+                        return
+                    await self.gate.invalidate()
+                finally:
+                    try:
+                        await self.gate.rollback()
+                    except DBAPIError as exc:
+                        if not exc.connection_invalidated:
+                            raise
+                if self.token is not None:
+                    await asyncio.sleep(PERSIST_RETRY_SECONDS)
+
+        await _finish_before_cancel(ordered_write)
 
 
 @asynccontextmanager
@@ -81,100 +350,35 @@ async def reserve_publication(
     session_maker: async_sessionmaker[AsyncSession],
     schedule_id: int,
     moment: datetime,
-) -> AsyncIterator[PublishPause]:
-    """Reserve two independently identifiable backends before the first HTTP call."""
+) -> AsyncIterator[ResponsePublication]:
     async with session_maker() as session:
         bind = session.bind
         engine = bind.engine if isinstance(bind, AsyncConnection) else bind
         if engine is None:
             raise RuntimeError("scheduled response publication requires a database bind")
-    token = uuid4()
-    backend = text("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()")
     async with _reserved_connection(engine) as gate, _reserved_connection(engine) as writer:
-        async with writer.begin():
-            writer_pid, writer_start = (await writer.execute(backend)).one()
         async with gate.begin():
-            pid, start = (await gate.execute(backend)).one()
-            # Keep live reservations and unexpired deadlines. Clean up abandoned
-            # registrations left by a process exit, without touching its schedule.
             await gate.execute(
-                text(
-                    "DELETE FROM easyweek_voucher_followup_pauses WHERE id IN (SELECT p.id "
-                    + _REGISTERED_BACKENDS
-                    + " WHERE a.pid IS NULL AND b.pid IS NULL "
-                    "AND (p.cooldown_until IS NULL OR p.cooldown_until <= :moment))"
-                ),
-                {"moment": moment},
-            )
-            await gate.execute(
-                insert(Pause).values(
-                    id=token,
-                    source_schedule_id=schedule_id,
-                    publisher_pid=pid,
-                    publisher_started=start,
-                    witness_pid=writer_pid,
-                    witness_started=writer_start,
+                delete(Pause).where(
+                    Pause.publisher_pid.is_(None),
+                    Pause.witness_pid.is_(None),
+                    or_(
+                        Pause.cooldown_until <= moment,
+                        and_(Pause.cooldown_until.is_(None), Pause.recover_after <= func.now()),
+                    ),
                 )
             )
-
-        async def ordered_write(deadline: datetime) -> None:
-            async def publish_deadline() -> None:
-                # This commit is independent of the potentially locked schedule.
-                # If its acknowledgement is lost, the only possible retry is a
-                # monotonic update of this same pre-registered publication.
-                async with gate.begin():
-                    await gate.execute(select(func.pg_advisory_xact_lock(func.hashtext(PUBLICATION_LOCK))))
-                    await gate.execute(
-                        update(Pause)
-                        .where(Pause.id == token)
-                        .values(cooldown_until=func.greatest(Pause.cooldown_until, deadline))
-                    )
-
-            await persist_response(publish_deadline)
-
-            async def project() -> None:
-                async with writer.begin():
-                    await extend(writer, schedule_id, deadline)
-
-            # The global deadline is now durable across the connection handoff
-            # and interoperation with the existing schedule projection.
-            try:
-                await gate.execute(select(func.pg_advisory_xact_lock(func.hashtext(PUBLICATION_LOCK))))
-                await persist_response(project)
-            finally:
-                try:
-                    await gate.rollback()
-                except DBAPIError as exc:
-                    if not exc.connection_invalidated:
-                        raise
-
-        async def publish(deadline: datetime) -> None:
-            # Finish publishing a received response even when the proof expires.
-            task = asyncio.create_task(ordered_write(deadline))
-            interrupted = None
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError as exc:
-                    interrupted = exc
-            task.result()
-            if interrupted is not None:
-                raise interrupted
-
+        publication = ResponsePublication(engine, gate, writer, schedule_id)
+        await publication.begin_request()
+        heartbeat = asyncio.create_task(publication.heartbeat())
         try:
-            yield publish
+            yield publication
         finally:
-
-            async def retire() -> None:
-                async with writer.begin():
-                    await writer.execute(delete(Pause).where(Pause.id == token, Pause.cooldown_until.is_(None)))
-                    await writer.execute(
-                        update(Pause)
-                        .where(Pause.id == token)
-                        .values(publisher_pid=None, publisher_started=None, witness_pid=None, witness_started=None)
-                    )
-
-            await persist_response(retire)
+            heartbeat.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat
+            if not publication.accounting_pending:
+                await publication.finish_request()
 
 
 async def lock_admission(session: AsyncSession) -> None:
@@ -182,11 +386,11 @@ async def lock_admission(session: AsyncSession) -> None:
         await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(key))))
 
 
-async def try_lock_admission(session: AsyncSession) -> bool:
+async def try_lock_admission(session: AsyncSession, moment: datetime) -> bool:
     for key in (PUBLICATION_LOCK, ADMISSION_LOCK):
         if not await session.scalar(select(func.pg_try_advisory_xact_lock(func.hashtext(key)))):
             return False
-    return not await _lost_publisher(session)
+    return not await _lost_publisher(session, moment)
 
 
 async def active_until(session: AsyncSession, moment: datetime) -> datetime | None:
@@ -198,7 +402,7 @@ async def active_until(session: AsyncSession, moment: datetime) -> datetime | No
             )
         )
     )
-    if deadline is None and await _lost_publisher(session):
+    if deadline is None and await _lost_publisher(session, moment):
         # A read or a claim which was already in progress checks the same
         # reservation as a fresh lease. Missing evidence cannot admit a POST.
         return moment + RECHECK_INTERVAL

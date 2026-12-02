@@ -1,13 +1,15 @@
 """Resolve callback signatures lost to older workers' first-write-wins fact keys."""
 
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import NamedTuple
 
-from sqlalchemy import Select, literal, or_, select, text
+from sqlalchemy import Select, Text, cast, func, literal, or_, select, text
+from sqlalchemy.dialects.postgresql import ARRAY, array
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from altegio_bot.campaigns.easyweek_voucher_production.delivery_evidence import (
     DELIVERED_SOURCE_EVENT,
@@ -66,12 +68,46 @@ def receipt_columns(table):
 class Repeats:
     exact: set[Receipt] = field(default_factory=set)
     uncertain: set[Receipt] = field(default_factory=set)
+    incomplete_messages: set[str] = field(default_factory=set)
 
 
-async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt]) -> Repeats | None:
+async def _small_histories(
+    session: AsyncSession, message_ids: set[str], matching: Callable[[ColumnElement], Select]
+) -> set[str]:
+    """After a shared overflow, inspect only histories that fit in their share.
+
+    The correlated existence probe skips at most budget // ids rows per ID.
+    Its SQL, result size and total work bound do not scale as budget * ids.
+    """
+    if not 1 < len(message_ids) <= MAX_HISTORICAL_FACTS:
+        return set()
+    candidates = select(func.unnest(cast(sorted(message_ids), ARRAY(Text))).label("message_id")).subquery()
+    message = candidates.c.message_id
+    share = MAX_HISTORICAL_FACTS // len(message_ids)
+    overflow = matching(message).correlate(candidates).offset(share).limit(1).exists()
+    return set(await session.scalars(select(message).where(~overflow)))
+
+
+async def _projection_rows(session: AsyncSession, query: Select, message, sources: Select) -> tuple[list, bool]:
+    """Read at most one bounded batch of facts for each pass; never classify a truncated message."""
+    rows = (await session.execute(query.limit(MAX_HISTORICAL_FACTS + 1))).all()
+    if len(rows) <= MAX_HISTORICAL_FACTS:
+        return list(rows), True
+    probe = query.with_only_columns(literal(1), maintain_column_froms=True)
+    # Enumerate prior sends, not distinct values across all of their ledger
+    # rows. Each incoming message may have arbitrarily many callbacks.
+    candidates = sources.limit(MAX_HISTORICAL_FACTS + 1).subquery()
+    has_facts = probe.where(message == candidates.c.message_id).correlate(candidates).exists()
+    ids = set(await session.scalars(select(candidates.c.message_id).where(has_facts)))
+    complete = await _small_histories(session, ids, lambda candidate: probe.where(message == candidate))
+    if not complete:
+        return [], False
+    rows = (await session.execute(query.where(message.in_(complete)).limit(MAX_HISTORICAL_FACTS + 1))).all()
+    return (list(rows) if len(rows) <= MAX_HISTORICAL_FACTS else []), False
+
+
+async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt]) -> Repeats:
     """A missing time can hold admission, but cannot prove an otherwise different fact."""
-    if len(facts) > MAX_HISTORICAL_FACTS:
-        return None
     result = Repeats()
     if not facts:
         return result
@@ -79,21 +115,39 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt]) -> 
     for fact in facts:
         by_identity[fact[:-1]].add(fact)
     message_ids = {f.message_id for f in facts}
-    events = await session.scalars(
-        select(WhatsAppEvent)
-        .where(
-            text(keys.SIGNED_PROCESSED),
-            text("wa_status_id_keys_v1(payload) && ARRAY(SELECT md5(id) FROM unnest(CAST(:ids AS text[])) AS id)"),
+    signed = select(WhatsAppEvent.id).where(text(keys.SIGNED_PROCESSED))
+    message_keys = func.wa_status_id_keys_v1(WhatsAppEvent.payload)
+    hits = signed.where(
+        text("wa_status_id_keys_v1(payload) && ARRAY(SELECT md5(id) FROM unnest(CAST(:ids AS text[])) AS id)")
+    ).limit(MAX_HISTORICAL_FACTS + 1)
+    ids = list(await session.scalars(hits, {"ids": sorted(message_ids)}))
+    if len(ids) > MAX_HISTORICAL_FACTS:
+        complete = await _small_histories(
+            session, message_ids, lambda message: signed.where(message_keys.op("&&")(array([func.md5(message)])))
         )
-        .limit(MAX_HISTORICAL_FACTS + 1),
-        {"ids": sorted(message_ids)},
+        result.incomplete_messages = message_ids - complete
+        if not complete:
+            return result
+        ids = list(await session.scalars(hits, {"ids": sorted(complete)}))
+        if len(ids) > MAX_HISTORICAL_FACTS:
+            result.incomplete_messages = message_ids
+            return result
+    if not ids:
+        return result
+    # Transfer and parse at most one budget of payloads, even on overflow.
+    # Reapply authenticity and detect retention between the two reads.
+    events = list(
+        await session.scalars(select(WhatsAppEvent).where(WhatsAppEvent.id.in_(ids), text(keys.SIGNED_PROCESSED)))
     )
-    for index, event in enumerate(events):
-        if index == MAX_HISTORICAL_FACTS:
-            return None
+    if len(events) != len(ids):
+        result.incomplete_messages = message_ids
+        return result
+    for event in events:
         if is_chatwoot_sourced(event, event.payload):
             continue
         for status in extract_statuses(event.payload, observed_at=event.received_at):
+            if status["provider_message_id"] in result.incomplete_messages:
+                continue
             receipt = Receipt(
                 status["provider_message_id"],
                 status["status"],
@@ -178,50 +232,69 @@ class PrimaryEvidence(NamedTuple):
             if stamp is not None:
                 yield kind, source if type(source) is int and 0 < source < 2**63 else None
 
+    def failure_is_confirmed(self, receipt: Receipt, events: dict[int, WhatsAppEvent]) -> bool:
+        return (
+            self.route_proven
+            and not self.has_confirmed_receipt
+            and all(
+                source is not None and _unrelated_positive(events.get(source), kind, receipt)
+                for kind, source in self.marked_sources()
+            )
+        )
 
-async def verified_primary_failures(session: AsyncSession, unsigned_facts: Select) -> set[tuple[str, bool, int | None]]:
-    facts = (await session.execute(unsigned_facts.limit(MAX_HISTORICAL_FACTS + 1))).all()
-    if len(facts) > MAX_HISTORICAL_FACTS:
-        return {UNKNOWN}
+
+async def verified_primary_failures(
+    session: AsyncSession, query: Select, sources: Select
+) -> tuple[set[tuple[str, bool, int | None]], set[int]]:
+    facts, complete = await _projection_rows(session, query, Failure.provider_message_id, sources)
     rows = {
-        Receipt(*fields): PrimaryEvidence(route, proven, delivered_at, delivery_source, read_at, read_source)
-        for *fields, route, proven, delivered_at, delivery_source, read_at, read_source in facts
+        Receipt(*fields): (
+            fact_id,
+            signed,
+            PrimaryEvidence(route, proven, delivered_at, delivery_source, read_at, read_source),
+        )
+        for *fields, fact_id, signed, route, proven, delivered_at, delivery_source, read_at, read_source in facts
     }
-    repeats = await _signed_repeats(session, rows.keys())
-    if repeats is None:
-        return {UNKNOWN}
+    repeats = await _signed_repeats(session, [r for r, (_, signed, _) in rows.items() if not signed])
+    signed_ids = set()
+    for receipt, (fact_id, signed, _) in rows.items():
+        if signed:
+            repeats.exact.add(receipt)
+            signed_ids.add(fact_id)
     source_ids = {
-        source for receipt in repeats.exact for _, source in rows[receipt].marked_sources() if source is not None
+        source for receipt in repeats.exact for _, source in rows[receipt][2].marked_sources() if source is not None
     }
     events = {}
     if source_ids:
         events = {e.id: e for e in await session.scalars(select(WhatsAppEvent).where(WhatsAppEvent.id.in_(source_ids)))}
     verified = set()
     for receipt in repeats.exact:
-        evidence = rows[receipt]
-        confirmed = (
-            evidence.route_proven
-            and not evidence.has_confirmed_receipt
-            and all(
-                _unrelated_positive(events.get(source), kind, receipt) for kind, source in evidence.marked_sources()
-            )
-        )
+        evidence = rows[receipt][2]
+        confirmed = evidence.failure_is_confirmed(receipt, events)
         state = DELIVERY_FAILURE_MATCH_CONFIRMED if confirmed else DELIVERY_FAILURE_MATCH_UNPROVEN
         verified.add((state, evidence.route_proven, receipt.code))
-    if repeats.uncertain:
+    if not complete or repeats.incomplete_messages or repeats.uncertain:
         verified.add(UNKNOWN)
-    return verified
+    return verified, signed_ids
 
 
-async def historical_callback_ids(session: AsyncSession, unverified: Select) -> tuple[set[int], set[int]] | None:
-    rows = (await session.execute(unverified.limit(MAX_HISTORICAL_FACTS + 1))).all()
-    if len(rows) > MAX_HISTORICAL_FACTS:
-        return None
+class CallbackHistory(NamedTuple):
+    exact: set[int]
+    ambiguous: set[int]
+    incomplete: bool
+    complete_messages: set[str]
+
+
+async def historical_callback_ids(session: AsyncSession, unverified: Select, sources: Select) -> CallbackHistory:
+    rows, complete = await _projection_rows(session, unverified, Callback.provider_message_id, sources)
     by_receipt = {Receipt(*fields): fact_id for *fields, fact_id in rows}
     repeats = await _signed_repeats(session, by_receipt.keys())
-    if repeats is None:
-        return None
-    return {by_receipt[r] for r in repeats.exact}, {by_receipt[r] for r in repeats.uncertain}
+    return CallbackHistory(
+        {by_receipt[r] for r in repeats.exact},
+        {by_receipt[r] for r in repeats.uncertain},
+        not complete or bool(repeats.incomplete_messages),
+        {r.message_id for r in by_receipt} - repeats.incomplete_messages,
+    )
 
 
 async def retained_failure_ids(
@@ -257,6 +330,6 @@ async def retained_failure_ids(
     verified = {row[0] for row in rows if row[-1] == INBOUND_AUTHENTICITY_SIGNED}
     unverified = [Receipt(*row[:-1]) for row in rows if row[-1] == INBOUND_AUTHENTICITY_UNVERIFIED]
     repeats = await _signed_repeats(session, unverified)
-    if repeats is None:
+    if repeats.incomplete_messages:
         return None
     return verified | {r.message_id for r in repeats.exact | repeats.uncertain}
