@@ -55,7 +55,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from altegio_bot.easyweek_migration.customers import normalized_international_phone
-from altegio_bot.provider_read_admission import admit_provider_get, publish_provider_retry_after
+from altegio_bot.provider_read_admission import admit_provider_get, provider_get
 from altegio_bot.settings import settings
 
 logger = logging.getLogger("easyweek_client")
@@ -702,7 +702,16 @@ class EasyWeekClient:
                 # every call refused before it got here.
                 observer()
             try:
-                response = await self._client.get(url, headers=self._headers(), params=params)
+                async with provider_get(self._client, url, headers=self._headers(), params=params) as (
+                    response,
+                    publish_delay,
+                ):
+                    if _is_retryable_status(response.status_code):
+                        retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                        if publish_delay is not None and retry_after is not None and retry_after > 0:
+                            await publish_delay(retry_after)
+                    else:
+                        await response.aread()
             except httpx.TimeoutException:
                 last_error = EasyWeekRetryableError("request timed out", operation=operation, attempts=attempt)
                 logger.warning(
@@ -746,14 +755,12 @@ class EasyWeekClient:
                     status_code=status,
                     attempts=attempt,
                 )
-                retry_after = _parse_retry_after(response.headers.get("Retry-After"))
                 if retry_after is not None:
                     watcher = _retry_after_observer.get()
                     if watcher is not None:
                         # Told to whoever shares this key, before this request
                         # decides anything for itself.
                         watcher(retry_after)
-                    await publish_provider_retry_after(retry_after)
                 if retry_after is not None and retry_after > _RETRY_AFTER_MAX_SEC:
                     # The server named a delay longer than this client waits.
                     # Retrying before it elapses is the request it just refused,

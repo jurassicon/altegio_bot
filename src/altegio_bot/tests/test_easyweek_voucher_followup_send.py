@@ -1012,7 +1012,13 @@ async def test_a_late_failed_after_a_read_is_kept_as_a_contradiction_and_rolls_n
     )
     failed = await _deliver(
         session_maker,
-        status_payload(provider_message_id="wamid.followup.A", kind="failed", recipient_phone=phone, error_code=131026),
+        status_payload(
+            provider_message_id="wamid.followup.A",
+            kind="failed",
+            recipient_phone=phone,
+            error_code=131026,
+            event_at=NOW + timedelta(minutes=2),
+        ),
         kind="failed",
     )
     assert failed.claimed is True

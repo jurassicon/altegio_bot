@@ -11,12 +11,16 @@ import hashlib
 from collections.abc import Iterable
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import and_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import SCHEDULED_POST_ADMITTED
 from altegio_bot.models import whatsapp_status_keys_v1 as status_keys
 from altegio_bot.models.models import (
+    FOLLOWUP_SEND_CLAIMED,
+    FOLLOWUP_SEND_UNKNOWN,
     PROVIDER_EASYWEEK,
+    VOUCHER_PRODUCTION_ITEM_SEND_CLAIMED,
 )
 from altegio_bot.models.models import (
     EasyWeekVoucherFollowupSend as Send,
@@ -102,7 +106,7 @@ async def pending_status_reason(
         Item.company_id == item.company_id,
         Item.easyweek_customer_uuid == item.easyweek_customer_uuid,
     )
-    primary = (
+    primary_attempts = (
         select(Attempt.provider_message_id)
         .join(Item, Item.id == Attempt.item_id)
         .where(
@@ -111,10 +115,22 @@ async def pending_status_reason(
             Attempt.slot == Item.slot,
             Attempt.sender_phone_number_id_digest == sender_digest,
             Attempt.recipient_digest == recipient_digest,
-            Attempt.provider_message_id == Item.provider_message_id,
         )
     )
-    other = (
+    if locking:
+        # A primary claim commits both route digests before its POST. Until
+        # its outcome commits, a queued failure can precede publication of
+        # that message ID. Publication updates both rows in one transaction.
+        in_flight = primary_attempts.where(
+            Item.status == VOUCHER_PRODUCTION_ITEM_SEND_CLAIMED,
+            Item.outbound_intent_uuid == Attempt.intent_uuid,
+            Item.provider_message_id.is_(None),
+            Attempt.provider_message_id.is_(None),
+        )
+        if await session.scalar(select(in_flight.exists())):
+            return PENDING_STATUS
+    primary = primary_attempts.where(Attempt.provider_message_id == Item.provider_message_id)
+    related_sends = (
         select(Send.provider_message_id)
         .join(Item, Item.id == Send.source_item_id)
         .where(
@@ -122,9 +138,34 @@ async def pending_status_reason(
             Send.easyweek_customer_uuid == item.easyweek_customer_uuid,
             Send.sender_digest == sender_digest,
             Send.recipient_digest == recipient_digest,
-            Send.provider_message_id.is_not(None),
         )
     )
+    if locking:
+        # Outcome publication takes this same send row FOR UPDATE. A claim
+        # either sees the published ID below, or precedes a late publication.
+        # Scheduled admission already serializes the creation of new attempts.
+        pending = related_sends.with_only_columns(Send.status).where(
+            Send.provider_message_id.is_(None),
+            Send.answered_at.is_(None),
+            or_(
+                and_(Send.run_id.is_not(None), Send.status == FOLLOWUP_SEND_CLAIMED),
+                and_(
+                    Send.schedule_item_id.is_not(None),
+                    Send.status.in_((FOLLOWUP_SEND_CLAIMED, FOLLOWUP_SEND_UNKNOWN)),
+                    Send.evidence.contains({SCHEDULED_POST_ADMITTED: True}),
+                ),
+            ),
+        )
+        unpublished = (
+            await session.scalars(pending.order_by(Send.id).limit(MAX_RELATED_IDS + 1).with_for_update(of=Send))
+        ).all()
+        if len(unpublished) > MAX_RELATED_IDS:
+            return STATUS_SCAN_LIMIT
+        if FOLLOWUP_SEND_CLAIMED in unpublished:
+            return PENDING_STATUS
+        # A recovered, unanswered handoff may never return. The lock fixes
+        # its order with this claim without turning it into a permanent veto.
+    other = related_sends.where(Send.provider_message_id.is_not(None))
     ids = set(await session.scalars(primary.union(other).limit(MAX_RELATED_IDS + 1)))
     ids.add(item.provider_message_id)
     if len(ids) > MAX_RELATED_IDS:

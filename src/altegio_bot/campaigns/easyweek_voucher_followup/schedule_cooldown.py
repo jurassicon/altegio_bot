@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
@@ -17,7 +18,7 @@ async def persist_response(write: Callable[[], Awaitable[object]]) -> None:
     """Repeat only an idempotent local write, in a fresh transaction, after a database error."""
     try:
         await write()
-    except (DBAPIError, OSError):
+    except (DBAPIError, OSError, PoolTimeout):
         # A lost commit acknowledgement may mean the first write succeeded.
         # Both callers reuse the response time, and extend never shortens an existing pause.
         await write()

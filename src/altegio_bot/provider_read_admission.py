@@ -1,9 +1,12 @@
 """Per-task admission at the transport boundary for a proof that spans providers."""
 
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Any
+
+import httpx
 
 
 @dataclass(frozen=True)
@@ -32,7 +35,14 @@ async def admit_provider_get() -> None:
         await guard.before_get()
 
 
-async def publish_provider_retry_after(seconds: float | None) -> None:
+@asynccontextmanager
+async def provider_get(
+    client: httpx.AsyncClient, url: str, **kwargs: Any
+) -> AsyncIterator[tuple[httpx.Response, Callable[[float], Awaitable[None]] | None]]:
+    """Let scheduled readers record throttling headers before reading or closing the body."""
     guard = _guard.get()
-    if guard is not None and seconds is not None and seconds > 0:
-        await guard.on_retry_after(seconds)
+    if guard is None:
+        yield await client.get(url, **kwargs), None
+        return
+    async with client.stream("GET", url, **kwargs) as response:
+        yield response, guard.on_retry_after

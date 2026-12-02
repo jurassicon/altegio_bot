@@ -138,8 +138,17 @@ async def schedule_reports(session: AsyncSession, *, batch_id: int) -> list[dict
         # STOP covers the original position across DELIVER approvals. Report
         # its effective decision even before the next worker tick, while
         # preserving previously completed decisions and the actual send result.
-        if source_stopped_at is not None and status in ("waiting", "checking") and not attempts:
-            status, reason, decided_at = "stopped", TERMINALLY_STOPPED, source_stopped_at
+        if source_stopped_at is not None and not attempts:
+            # Two older APIs could each stop their own schedule. The later
+            # header is authentic, but the shared voucher was already stopped.
+            later_direct_stop = (
+                status == "stopped"
+                and reason == "schedule_stopped"
+                and schedule.stopped_at is not None
+                and schedule.stopped_at > source_stopped_at
+            )
+            if status in ("waiting", "checking") or later_direct_stop:
+                status, reason, decided_at = "stopped", TERMINALLY_STOPPED, source_stopped_at
         report["counters"][status] += 1
         report["attempts"] += attempts or 0
         report["rows"].append(

@@ -921,6 +921,8 @@ async def deliver_claimed(
             answer = None
             try:
                 sender = await sender_context.enter_async_context(carrier.sender())
+                if isinstance(sender, VoucherDeliveryClient):
+                    sender.defer_throttle_body = contract.scheduled
                 refusal = await _pre_post_refusal(
                     session_maker, scheduled=contract.scheduled, send_id=send_id, expires_at=expires_at, now=now
                 )
@@ -972,7 +974,7 @@ async def deliver_claimed(
             received_at=received_at,
             now=now,
         )
-        if cooldown_until is not None:
+        if contract.scheduled and http_status is not None:
             await schedule_cooldown.persist_response(save)
         else:
             await save()

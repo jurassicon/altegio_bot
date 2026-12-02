@@ -2206,13 +2206,17 @@ positions keep their own decisions. A terminal stop also closes the covered
 source positions to manual follow-up.
 After an upgrade, compare the time shown for a shared position with the first
 operator stop that covered its original voucher. A later worker check or
-another stop on that position preserves the first decision.
+another stop on that position preserves the first decision. Each schedule
+header still shows its own stop time. The executor can release an interrupted
+check on a stopped position while a different recipient's window is still open.
 
 A positive Retry-After from EasyWeek or the Meta template list pauses
 subsequent Karlsruhe checks and claims. This includes a Meta 503 with that
-header. A message POST records its answer and pause before closing the HTTP
-client. After a single database write error the executor retries that local
-write in a fresh transaction using the original deadline. Stopping the
+header. Received throttling headers establish the pause even when reading the
+response body fails. A message POST records its answer before closing the HTTP
+client, including a successful response without a pause. After a transient
+database error or connection pool timeout the executor retries the local
+write once using the original response time and deadline. Stopping the
 schedule that received the response preserves the shared pause.
 Workers share the deadline reported by the reader, including
 while the first worker is waiting to retry or after its schedule is stopped.
@@ -2229,13 +2233,18 @@ POST was admitted before recovery, its late successful response can still
 supply the exact Meta message ID. For 20 minutes from the claim, the inbox
 can retain early signed receipts on its route until the ID arrives. For a
 later response, recovery can match retained signed webhook events by that
-exact ID. While the previous journal check is pending, the next voucher for
-the same customer, sender and recipient waits with zero attempts. After the
-check succeeds, a confirmed permanent failure excludes the next send. A signed
+exact ID. The next voucher for the same customer, sender and recipient waits
+with zero attempts while a primary send, a manual follow-up claim or an
+admitted scheduled POST awaits its result, or while a journal check is pending.
+After the check succeeds, a confirmed permanent failure excludes the next send. A signed
 failure with a missing part of the route keeps it waiting when the known parts
 match. The check ignores an explicitly foreign route. Delivery and
 read require both route digests. A separately accepted signed webhook can
-confirm a previously unverified observation. If the response is lost, the attempt stays
+confirm a previously unverified failure for either the original voucher or its
+follow-up. A signed failure dated after a signed read remains a contradiction
+when the inbox receives those events in reverse order. For a previous follow-up
+the executor also compares already stored signed facts on the same route, so
+older decisions can be checked without replaying the inbox. If the response is lost, the attempt stays
 spent and its outcome stays unknown.
 
 A pending read receipt or failure for a relevant WhatsApp message can also put a
@@ -2249,29 +2258,42 @@ receipt. The position may expire while the inbox event awaits resolution.
 
 An authenticated GET to `/ops/voucher-mailings/{batch_id}/followup/status`
 returns the same schedule information. For database diagnostics, run the following
-in a read-only transaction on the intended database. It returns counts without
+in a read-only transaction on the intended database. For stopped positions the
+counts are grouped by the effective reason and time, as shown in Ops. The
+query returns counts without
 phones, client or provider message IDs, message contents or credentials.
 
 ```sql
 BEGIN READ ONLY;
 SET LOCAL statement_timeout = '5s';
 WITH positions AS (
-    SELECT i.schedule_id, coalesce(f.attempt_count, 0) AS attempts,
-           CASE WHEN i.status IN ('waiting', 'checking')
-                  AND coalesce(f.attempt_count, 0) = 0
-                  AND bool_or(s.stopped_at IS NOT NULL) OVER (PARTITION BY i.source_item_id)
-                THEN 'stopped' ELSE i.status END AS status
+    SELECT i.schedule_id, i.status, coalesce(i.reason_code, f.reason_code) AS reason,
+           i.checked_at, coalesce(f.attempt_count, 0) AS attempts, s.stopped_at,
+           min(s.stopped_at) OVER (PARTITION BY i.source_item_id) AS first_stop
     FROM easyweek_voucher_followup_schedule_items i
     JOIN easyweek_voucher_followup_schedules s ON s.id = i.schedule_id
     LEFT JOIN easyweek_voucher_followup_sends f ON f.schedule_item_id = i.id
+), decisions AS (
+    SELECT *, first_stop IS NOT NULL AND attempts = 0 AND (
+        status IN ('waiting', 'checking')
+        OR (status = 'stopped' AND reason = 'schedule_stopped' AND stopped_at > first_stop)
+    ) AS inherited_stop
+    FROM positions
+), effective AS (
+    SELECT schedule_id, attempts, CASE WHEN inherited_stop THEN 'stopped' ELSE status END AS status,
+           CASE WHEN inherited_stop THEN 'followup_terminally_stopped'
+                WHEN status = 'stopped' THEN reason END AS stop_reason,
+           CASE WHEN inherited_stop THEN first_stop
+                WHEN status = 'stopped' THEN checked_at END AS position_stopped_at
+    FROM decisions
 )
 SELECT s.id, s.source_batch_id, s.audience_mode, s.start_days, s.end_days,
-       s.authorized_count, s.stopped_at, p.status, count(*) AS positions,
+       s.authorized_count, s.stopped_at, p.status, p.stop_reason, p.position_stopped_at, count(*) AS positions,
        sum(p.attempts) AS spent_attempts
-FROM positions p
+FROM effective p
 JOIN easyweek_voucher_followup_schedules s ON s.id = p.schedule_id
-GROUP BY s.id, p.status
-ORDER BY s.id DESC, p.status;
+GROUP BY s.id, p.status, p.stop_reason, p.position_stopped_at
+ORDER BY s.id DESC, p.status, p.position_stopped_at, p.stop_reason;
 ROLLBACK;
 ```
 

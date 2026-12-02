@@ -124,6 +124,12 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
         .where(PrimaryStop.batch_id == Schedule.source_batch_id, PrimaryStop.cleared_at.is_(None))
         .exists()
     )
+    stopped_sources = (
+        select(Position.source_item_id)
+        .join(Schedule, Schedule.id == Position.schedule_id)
+        .where(Schedule.stopped_at.is_not(None))
+        .correlate(None)
+    )
     sel = (
         select(Position, Schedule, Source, Attempt)
         .join(Schedule, Schedule.id == Position.schedule_id)
@@ -136,6 +142,9 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
             Schedule.stopped_at.is_(None),
             or_(
                 source_stopped,
+                # Older APIs could leave another approval's lease on the same
+                # voucher. Retire it even if its next check is still in the future.
+                and_(Position.status == "checking", Position.source_item_id.in_(stopped_sources)),
                 and_(
                     or_(Position.next_check_at.is_(None), Position.next_check_at <= moment),
                     or_(
@@ -219,7 +228,13 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
         _finish(position, "waiting", PROVIDER_PAUSE, moment, min(until, cooldown))
         return True, None
     if await session.scalar(
-        select(Position.id).where(Position.status == "checking", Position.next_check_at > moment).limit(1)
+        select(Position.id)
+        .where(
+            Position.status == "checking",
+            Position.next_check_at > moment,
+            Position.source_item_id.not_in(stopped_sources),
+        )
+        .limit(1)
     ):
         return False, None
     token = uuid.uuid4()

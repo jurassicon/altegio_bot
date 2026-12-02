@@ -11,8 +11,9 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import and_, false, literal, null, or_, select
+from sqlalchemy import and_, case, false, literal, null, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import SCHEDULED_RECEIPT_RECHECK
 from altegio_bot.models.models import (
@@ -20,7 +21,9 @@ from altegio_bot.models.models import (
     DELIVERY_FAILURE_MATCH_UNPROVEN,
     DELIVERY_FAILURE_SOURCE_CALLBACK,
     DELIVERY_FAILURE_SOURCE_META_API,
+    FOLLOWUP_CALLBACK_DELIVERED,
     FOLLOWUP_CALLBACK_FAILED,
+    FOLLOWUP_CALLBACK_READ,
     FOLLOWUP_SEND_REJECTED,
     INBOUND_AUTHENTICITY_SIGNED,
     PROVIDER_EASYWEEK,
@@ -103,8 +106,34 @@ async def scheduled_failure_blocker(
         item.provider == PROVIDER_EASYWEEK,
         item.easyweek_customer_uuid == customer_uuid,
     )
+    # Older workers could confirm a failure before processing an earlier
+    # success for the same send. Consult the original signed facts on read.
+    success = aliased(callback)
+    contradicts_failure = (
+        select(1)
+        .where(
+            success.send_id == callback.send_id,
+            success.provider_message_id == callback.provider_message_id,
+            success.kind.in_((FOLLOWUP_CALLBACK_DELIVERED, FOLLOWUP_CALLBACK_READ)),
+            success.match_state == DELIVERY_FAILURE_MATCH_CONFIRMED,
+            success.authenticity == INBOUND_AUTHENTICITY_SIGNED,
+            success.route_proven.is_(True),
+            success.observed_sender_digest == sender_digest,
+            success.observed_recipient_digest == recipient_digest,
+            or_(success.event_at <= callback.event_at, success.event_at.is_(None), callback.event_at.is_(None)),
+        )
+        .correlate(callback)
+        .exists()
+    )
+    effective_match = case(
+        (
+            and_(callback.match_state == DELIVERY_FAILURE_MATCH_CONFIRMED, contradicts_failure),
+            DELIVERY_FAILURE_MATCH_UNPROVEN,
+        ),
+        else_=callback.match_state,
+    )
     prior_followups = (
-        select(callback.match_state, callback.route_proven, callback.meta_error_code)
+        select(effective_match, callback.route_proven, callback.meta_error_code)
         .select_from(send)
         .join(item, send.source_item_id == item.id)
         .join(callback, and_(callback.send_id == send.id, callback.provider_message_id == send.provider_message_id))

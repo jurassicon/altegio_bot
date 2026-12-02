@@ -102,9 +102,12 @@ async def test_oversized_failure_code_preserves_the_following_signed_read(sessio
     async with session_maker() as db:
         facts = (await db.scalars(select(Callback).order_by(Callback.id))).all()
         assert [(f.kind, f.match_state, f.meta_error_code) for f in facts] == [
-            ("failed", "confirmed", None),
+            ("failed", "conflicting", None),
             ("read", "confirmed", None),
         ]
+        # Both events name the same second. The success stands and the
+        # oversized error code supplies neither a class nor an ordering.
+        assert facts[0].reason_code == callbacks.CONFLICT_ORDER_UNKNOWN
 
 
 @pytest.mark.parametrize(

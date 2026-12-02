@@ -64,7 +64,7 @@ from altegio_bot.meta_templates import (
     UNIVERSAL_JOB_TYPES,
     resolve_meta_template,
 )
-from altegio_bot.provider_read_admission import admit_provider_get, publish_provider_retry_after
+from altegio_bot.provider_read_admission import admit_provider_get, provider_get
 
 DEFAULT_GRAPH_URL = "https://graph.facebook.com"
 DEFAULT_API_VERSION = "v25.0"
@@ -804,12 +804,17 @@ class MetaTemplateClient:
             if after is not None:
                 params["after"] = after
             await admit_provider_get()
-            response = await self._client.get(self._url, params=params)
-            try:
-                self._raise_for_meta_error(response, operation="read templates")
-            except MetaTemplateRateLimited as exc:
-                await publish_provider_retry_after(exc.retry_after_seconds)
-                raise
+            async with provider_get(self._client, self._url, params=params) as (response, publish_delay):
+                if publish_delay is not None:
+                    backoff = MetaTemplateRateLimited.from_response(
+                        response, f"template read received HTTP {response.status_code}"
+                    )
+                    if backoff is not None:
+                        if backoff.retry_after_seconds is not None and backoff.retry_after_seconds > 0:
+                            await publish_delay(backoff.retry_after_seconds)
+                        raise backoff
+                await response.aread()
+            self._raise_for_meta_error(response, operation="read templates")
             payload = self._json_object(response, operation="read templates")
 
             page = payload.get("data", [])

@@ -7,6 +7,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import event, select
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, send_ledger
@@ -16,12 +17,66 @@ from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
 from altegio_bot.models.models import WhatsAppEvent
 from altegio_bot.settings import settings
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import ATTEMPTED_AT, NOW, PHONE_NUMBER_ID
-from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import CountingSender, person_phone, status_payload
-from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, reports
+from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import (
+    CountingSender,
+    accepted,
+    person_phone,
+    status_payload,
+)
+from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, authorize_next_voucher, reports
 from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as synthetic
 from altegio_bot.tests.test_easyweek_scheduled_status_backlog import payload as webhook
 from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _ingest, _process
 from altegio_bot.workers import whatsapp_inbox_worker as inbox
+
+
+@pytest.mark.parametrize("failure_point", ["before_write", "after_commit"])
+async def test_accepted_post_keeps_exact_id_after_one_database_failure(session_maker, monkeypatch, failure_point):
+    _, carrier, sender = await authorize(session_maker)
+    message_id = "wamid.followup.synthetic-first"
+    sender.answers = [accepted(message_id)]
+    post = sender.send_voucher_template
+    monkeypatch.setattr(callbacks, "utcnow", lambda: NOW)
+
+    async def post_with_early_failure(**kwargs):
+        answer = await post(**kwargs)
+        response = await _ingest(session_maker, webhook(message_id, "failed"), monkeypatch=monkeypatch)
+        assert response.status_code == 200 and not response.json()["ignored"]
+        await _process(session_maker, CaptureProvider(), response.json()["id"])
+        return answer
+
+    monkeypatch.setattr(sender, "send_voucher_template", post_with_early_failure)
+    writes = []
+
+    def watch_outcome(session, _context, _instances):
+        if any(isinstance(row, Send) and row.provider_message_id == message_id for row in session.dirty):
+            writes.append(session)
+            if len(writes) == 1 and failure_point == "before_write":
+                raise OperationalError(None, None, ConnectionResetError())
+
+    def lose_ack(session):
+        if writes and session is writes[0] and failure_point == "after_commit":
+            raise OperationalError(None, None, ConnectionResetError())
+
+    event.listen(Session, "before_flush", watch_outcome)
+    event.listen(Session, "after_commit", lose_ack)
+    try:
+        assert await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    finally:
+        event.remove(Session, "before_flush", watch_outcome)
+        event.remove(Session, "after_commit", lose_ack)
+
+    assert writes and sender.count == 1
+    async with session_maker() as db:
+        row = (await db.scalars(select(Send))).one()
+        assert (row.provider_message_id, row.http_status, row.answered_at) == (message_id, 200, NOW)
+        assert (row.status, row.attempt_count) == ("failed", 1)
+        fact = (await db.scalars(select(Callback))).one()
+        assert fact.send_id == row.id and fact.match_state == "confirmed"
+    _, second, second_sender = await authorize_next_voucher(session_maker)
+    assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: NOW + timedelta(minutes=1))
+    assert second_sender.count == 0
+    assert (await reports(session_maker))[0][-1] == ("excluded", "followup_serious_delivery_failure")
 
 
 async def test_recovery_while_opening_sender_prevents_post(session_maker):

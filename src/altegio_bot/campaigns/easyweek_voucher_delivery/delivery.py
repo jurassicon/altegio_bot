@@ -30,6 +30,7 @@ does not re-open the send, because the ledger allows one attempt per lifetime.
 from __future__ import annotations
 
 import logging
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Final
@@ -137,6 +138,8 @@ class VoucherDeliveryClient:
         self._token = (access_token if access_token is not None else settings.whatsapp_access_token).strip()
         self._graph_url = (graph_url if graph_url is not None else settings.whatsapp_graph_url).strip().rstrip("/")
         self._api_version = (api_version if api_version is not None else settings.whatsapp_api_version).strip()
+        self.defer_throttle_body = False
+        self._throttled_responses = AsyncExitStack()
         self._client = httpx.AsyncClient(
             timeout=timeout or _DEFAULT_TIMEOUT,
             transport=transport,
@@ -155,7 +158,10 @@ class VoucherDeliveryClient:
         await self.aclose()
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        try:
+            await self._throttled_responses.aclose()
+        finally:
+            await self._client.aclose()
 
     def configured(self) -> bool:
         return bool(self._token and self._graph_url and self._api_version)
@@ -192,23 +198,45 @@ class VoucherDeliveryClient:
             },
         }
 
+        headers = {"Authorization": f"Bearer {self._token}"}
+        status = None
         try:
-            response = await self._client.post(
-                url,
-                headers={"Authorization": f"Bearer {self._token}"},
-                json=payload,
-            )
+            if self.defer_throttle_body:
+                request = self._client.build_request("POST", url, headers=headers, json=payload)
+                response = await self._client.send(request, stream=True)
+                status = response.status_code
+                delay = (
+                    _parse_retry_after(response.headers.get("Retry-After"))
+                    if status == 429 or 500 <= status < 600
+                    else None
+                )
+                if status == 429 or (500 <= status < 600 and delay is not None and delay > 0):
+                    # The scheduled ledger commits this answer before client cleanup.
+                    # Waiting for the body or even closing the stream can lose it.
+                    self._throttled_responses.push_async_callback(response.aclose)
+                    return DeliveryOutcome(
+                        outcome=DELIVERY_UNKNOWN,
+                        reason=REASON_RATE_LIMITED if status == 429 else REASON_SERVER_ERROR,
+                        http_status=status,
+                        retry_after_seconds=delay,
+                    )
+                try:
+                    await response.aread()
+                finally:
+                    await response.aclose()
+            else:
+                response = await self._client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException:
             # The request may have been delivered and the answer lost.
             logger.error("easyweek_voucher_delivery: send timed out — outcome UNKNOWN, no retry")
-            return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_TIMEOUT)
+            return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_TIMEOUT, http_status=status)
         except httpx.HTTPError as exc:
             # Only the exception CLASS: an httpx message can embed the full URL.
             logger.error(
                 "easyweek_voucher_delivery: transport failure error_type=%s — outcome UNKNOWN, no retry",
                 type(exc).__name__,
             )
-            return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_TRANSPORT)
+            return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_TRANSPORT, http_status=status)
 
         status = response.status_code
         logger.info("easyweek_voucher_delivery: send status=%s attempts=1", status)

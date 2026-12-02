@@ -364,7 +364,13 @@ three is stored and marked rather than acted on.
   When a separately accepted, signed webhook repeats an unverified observation,
   the callback records the signed event's ID, route verdict and observation time.
   A later unverified copy cannot displace that evidence. A signed failure after
-  proven success counts once as a contradiction.
+  proven success counts once as a contradiction. With signed provider times,
+  an earlier read or delivery and a later failure give the same verdict even
+  when the failure reaches the inbox first. If their timestamps coincide or
+  their order cannot be established, Ops preserves the success and records
+  the uncertainty. The next voucher waits while the evidence conflicts.
+  At admission, signed receipts for the same message and route also protect
+  against an older version having recorded a later failure as confirmed.
 * An early callback — Meta can deliver a status while the commit recording the
   message id is still in flight — is kept as `unmatched` if it is signed, and
   bound by that very commit on the exact identifier, under the identifier's
@@ -645,10 +651,15 @@ same customer, sender and recipient is a veto; conflicting or unclassified
 attributable evidence is insufficient. The primary mailing's delivery and read
 statistics remain historical facts.
 
-While a previous scheduled send on that customer's route still awaits journal
-reconciliation, the next voucher waits with zero attempts. Both eligibility and
-the final claim check this marker together with the recorded failure evidence.
-Once reconciliation finishes, its evidence governs eligibility.
+The next voucher waits with zero attempts while a primary send, a manual
+follow-up claim or an admitted scheduled POST for that customer and route
+is still awaiting its result. The final check includes the exact message ID
+if it has already been published. After recovery marks an unanswered
+scheduled POST unknown, the next claim is ordered against any late ID
+publication. A pending journal reconciliation continues to hold the next
+voucher until its evidence is available.
+For an original voucher, a separately accepted, signature-verified failure
+can establish the evidence for a fact previously received without verification.
 
 The executor derives each window from that position's original attempt, in elapsed
 24-hour days. Start is inclusive, end exclusive. Pending positions survive restarts
@@ -657,10 +668,15 @@ The executor persists a provider's Retry-After for the shared Karlsruhe integrat
 including a 503 with a valid delay on the Meta template list and a delay returned
 by the outgoing message POST. A positive delay from an EasyWeek or Meta GET is
 committed at receipt, before the reader can sleep, retry or close. Each scheduled
-POST also commits its response and absolute pause deadline before closing the
-HTTP client. A recoverable database write failure gets one retry in a fresh
-transaction using that same deadline. If the process loses the response before
-any durable write succeeds, recovery keeps the attempt spent.
+POST commits the observed HTTP result before closing the client. This includes
+a normal acceptance with a message ID. The scheduler honours a provider's
+throttling headers even when the response body is interrupted. An interrupted
+POST response still records its HTTP status. Acceptance requires a complete
+response with a readable message ID. A transient
+database write failure, including a connection pool timeout, gets one retry in
+a fresh transaction with the original response time and pause deadline. If the
+process loses the response before any durable write succeeds, recovery keeps
+the attempt spent.
 Each scheduled provider GET checks the shared pause before going to the transport, including
 pages and retries. Each new claim checks
 the persisted pause in the transaction that spends the attempt. A final check
@@ -691,8 +707,10 @@ The operator can stop a schedule
 before any attempt. Ops immediately shows the stop for pending positions that
 share the original voucher across approvals. Stopping commits the decision for
 those positions and revokes their checking leases. A late history result keeps
-the recorded stop and its timestamp, including when an older API recorded
-the stop on an overlapping approval. A stop cannot retract an already
+the first effective stop and its timestamp, including when older APIs stopped
+two overlapping approvals. A checking lease left on a stopped position can
+be retired before its expiry. Other eligible positions may proceed after any
+shared provider pause ends. A stop cannot retract an already
 started POST.
 
 Existing batches and old DELIVER approvals do not acquire a schedule on upgrade.

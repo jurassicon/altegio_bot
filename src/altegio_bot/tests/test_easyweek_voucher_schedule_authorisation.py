@@ -6,9 +6,14 @@ import asyncio
 from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
-from altegio_bot.campaigns.easyweek_voucher_followup import failure_policy, scheduled_dispatch, send_identity
+from altegio_bot.campaigns.easyweek_voucher_followup import (
+    failure_policy,
+    schedule_cooldown,
+    scheduled_dispatch,
+    send_identity,
+)
 from altegio_bot.campaigns.easyweek_voucher_followup import followup_template_contract as message
 from altegio_bot.campaigns.easyweek_voucher_followup import schedule as schedule_policy
 from altegio_bot.campaigns.easyweek_voucher_followup import schedule_authorisation as scheduling
@@ -187,7 +192,7 @@ async def record_primary_status(session_maker, item, kind, *, signed=True):
         provider_message_id=item.provider_message_id,
         kind=kind,
         phone_number_id=SENDER_PHONE_NUMBER_ID,
-        recipient_phone=PHONES[0],
+        recipient_phone=PHONES[item.slot - 1],
         event_at=item.send_attempted_at + timedelta(seconds=5),
     )
     async with session_maker.begin() as db:
@@ -420,13 +425,28 @@ async def test_expired_unsent_primary_requires_fresh_permission_and_competing_co
         assert current["attempts"] == 0
 
 
-async def _record_legacy_stop_after_terminal_decision(session_maker, batch_id, schedule_id):
-    # The old API locked the batch and changed only its own pending slots.
-    # All slots on this expired approval already have a terminal decision.
+async def _record_legacy_stop(session_maker, batch_id, schedule_id, *, at=None):
+    # Older APIs took the same batch lock but closed only their own pending slots.
+    moment = at or utcnow()
     async with session_maker.begin() as db:
         await db.get(EasyWeekVoucherProductionBatch, batch_id, with_for_update=True)
         old = await db.get(EasyWeekVoucherFollowupSchedule, schedule_id, with_for_update=True)
-        old.stopped_at, old.stopped_by = utcnow(), "ops"
+        assert old.stopped_at is None
+        old.stopped_at, old.stopped_by = moment, "ops"
+        await db.execute(
+            update(EasyWeekVoucherFollowupScheduleItem)
+            .where(
+                EasyWeekVoucherFollowupScheduleItem.schedule_id == schedule_id,
+                EasyWeekVoucherFollowupScheduleItem.status.in_(("waiting", "checking")),
+            )
+            .values(
+                status="stopped",
+                reason_code="schedule_stopped",
+                checked_at=moment,
+                next_check_at=None,
+                lease_token=None,
+            )
+        )
 
 
 @pytest.mark.parametrize("stop_case", ["current_api", "legacy_during_read", "legacy_before_restart"])
@@ -478,7 +498,7 @@ async def test_stopping_overlapping_schedule_preserves_the_original_decision(
         if stop_case == "current_api":
             assert (await ui_client.post(f"{base}/schedules/{prior['id']}/stop")).status_code == 200
             return
-        await _record_legacy_stop_after_terminal_decision(session_maker, item.batch_id, prior["id"])
+        await _record_legacy_stop(session_maker, item.batch_id, prior["id"])
 
     async def tick():
         return await scheduled_dispatch.run_due_once(
@@ -599,8 +619,16 @@ async def test_new_primary_after_partial_delivery_can_authorize_only_the_unattem
     assert second_after["counters"] == {"stopped": 1}
 
 
+@pytest.mark.parametrize("second_api", ["current", "legacy"])
 async def test_repeated_stop_preserves_the_first_decision_for_each_source(
-    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
+    session_maker,
+    production_configuration,
+    binding_key,
+    executor_enabled,
+    ui_client,
+    transports,
+    monkeypatch,
+    second_api,
 ):
     payload, _ = await _authorize_suffix_after_partial_delivery(session_maker, ui_client, transports, monkeypatch)
     # The second and third approvals cover only slot 2. The first still owns slot 1.
@@ -618,13 +646,34 @@ async def test_repeated_stop_preserves_the_first_decision_for_each_source(
     first, expired, replacement = await reports()
     assert [row["slot"] for row in first["rows"]] == [1, 2]
     assert expired["rows"][0]["reason_code"] == scheduled_dispatch.PRIMARY_NOT_SENT
-    await _record_legacy_stop_after_terminal_decision(session_maker, batch_id, expired["id"])
+    await _record_legacy_stop(session_maker, batch_id, expired["id"])
     _, _, effective = await reports()
     assert effective["rows"][0]["reason_code"] == send_identity.TERMINALLY_STOPPED
 
-    assert (await ui_client.post(f"{base}/schedules/{replacement['id']}/stop")).is_success
-    independent, _, repeated = await reports()
+    if second_api == "current":
+        assert (await ui_client.post(f"{base}/schedules/{replacement['id']}/stop")).is_success
+    else:
+        await _record_legacy_stop(session_maker, batch_id, replacement["id"])
+    result = (await ui_client.get(base + "/status", headers={"X-Ops-Schedule-View": "1"})).json()
+    independent, _, repeated = result["schedules"]
     assert repeated["rows"] == effective["rows"]
+    assert datetime.fromisoformat(repeated["stopped_at"]) > datetime.fromisoformat(effective["rows"][0]["checked_at"])
+    section = (
+        result["schedules_html"].split(f"Автоматический follow-up №{replacement['id']}</h2>")[1].split("</section>")[0]
+    )
+    assert effective["rows"][0]["checked_at"] in section
+    assert "По этому получателю сохранена окончательная остановка" in section
+    if second_api == "legacy":
+        async with session_maker() as db:
+            stored = await db.scalar(
+                select(EasyWeekVoucherFollowupScheduleItem).where(
+                    EasyWeekVoucherFollowupScheduleItem.schedule_id == replacement["id"]
+                )
+            )
+            assert (stored.reason_code, stored.checked_at) == (
+                "schedule_stopped",
+                datetime.fromisoformat(repeated["stopped_at"]),
+            )
     assert independent["rows"][0] == first["rows"][0]
     assert (await ui_client.post(f"{base}/schedules/{first['id']}/stop")).is_success
     independent, _, repeated = await reports()
@@ -633,3 +682,93 @@ async def test_repeated_stop_preserves_the_first_decision_for_each_source(
     assert datetime.fromisoformat(slot["checked_at"]) == datetime.fromisoformat(independent["stopped_at"])
     assert independent["rows"][1] == first["rows"][1]
     assert repeated["rows"] == effective["rows"]
+
+
+async def test_legacy_stop_releases_interrupted_check_before_an_independent_window_closes(
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
+):
+    payload, _ = await _authorize_suffix_after_partial_delivery(session_maker, ui_client, transports, monkeypatch)
+    monkeypatch.setattr(settings, "easyweek_location_map", location_map())
+    # The last two approvals cover slot 2 only. Slot 1 has its own valid window.
+    await _expire_primary(session_maker, transports)
+    await confirm_delivery(ui_client, payload)
+    assert (await ui_execute(session_maker)).status == "completed"
+    batch_id = payload["batch_id"]
+
+    async def reports():
+        async with session_maker() as db:
+            return await schedule_policy.schedule_reports(db, batch_id=batch_id)
+
+    async with session_maker() as db:
+        first, second = (
+            await db.scalars(
+                select(EasyWeekVoucherProductionBatchItem).order_by(EasyWeekVoucherProductionBatchItem.slot)
+            )
+        ).all()
+    first_window_end = first.send_attempted_at + timedelta(days=4)
+    clock = first_window_end - timedelta(minutes=6)
+    sender = CountingSender()
+    followup = StubTransports(reader=transports.reader_obj, sender=sender)
+
+    async def tick():
+        return await scheduled_dispatch.run_due_once(session_maker, transports=followup, now=lambda: clock)
+
+    # The independent slot waits for a receipt. Its five-minute recheck falls
+    # during the second slot's lease, one minute before its own window closes.
+    assert await tick()
+    await record_primary_status(session_maker, first, "delivered")
+    await record_primary_status(session_maker, second, "delivered")
+    clock += timedelta(minutes=4)
+    entered = asyncio.Event()
+
+    async def paused_history(*args, **kwargs):
+        entered.set()
+        await asyncio.Future()  # The worker is interrupted in this GET.
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transports.reader_obj, "list_customer_bookings", paused_history)
+        async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+            reader = tasks.create_task(tick())
+            await entered.wait()
+            clock += timedelta(minutes=1)
+            assert not await tick()  # A genuinely active check still owns admission.
+            assert sender.count == 0
+            reader.cancel()
+        assert reader.cancelled()
+
+    independent, expired, interrupted = await reports()
+    assert independent["rows"][0]["status"] == "waiting"
+    assert interrupted["rows"][0]["status"] == "checking"
+    await _record_legacy_stop(session_maker, batch_id, expired["id"], at=clock)
+    _, _, stopped = await reports()
+    assert stopped["rows"][0]["status"] == "stopped"
+    assert stopped["rows"][0]["attempts"] == 0
+    history = FakeHistoryReader(bookings={})
+    monkeypatch.setattr(transports.reader_obj, "list_customer_bookings", history.list_customer_bookings)
+    # The stopped reader's provider pause still applies to other positions.
+    # Both the pause and the independent window end before the crashed lease expires.
+    pause_until = clock + timedelta(seconds=20)
+    async with session_maker.begin() as db:
+        await schedule_cooldown.extend(db, interrupted["id"], pause_until)
+    for _ in range(2):
+        await tick()
+    assert history.history_calls == [] and sender.count == 0
+    async with session_maker() as db:
+        slot = await db.scalar(
+            select(EasyWeekVoucherFollowupScheduleItem).where(
+                EasyWeekVoucherFollowupScheduleItem.schedule_id == interrupted["id"]
+            )
+        )
+        assert (slot.status, slot.reason_code, slot.checked_at) == ("stopped", send_identity.TERMINALLY_STOPPED, clock)
+        assert slot.lease_token is None and slot.next_check_at is None
+    clock = pause_until
+    assert await tick()
+    assert history.history_calls == [(str(first.easyweek_customer_uuid), 1)]
+    independent, _, after = await reports()
+    assert (independent["rows"][0]["status"], sender.count) == ("attempted", 1)
+    assert after["rows"] == stopped["rows"]
+    assert await schedule_policy.stop_schedule(
+        session_maker, batch_id=batch_id, schedule_id=independent["id"], principal="ops"
+    )
+    after_own_stop, _, _ = await reports()
+    assert after_own_stop["rows"][0] == independent["rows"][0]

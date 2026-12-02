@@ -87,6 +87,7 @@ __all__ = [
     "CALLBACK_FAILED_REASON",
     "CONFLICT_AFTER_SUCCESS",
     "CONFLICT_FOREIGN_ROUTE",
+    "CONFLICT_ORDER_UNKNOWN",
     "CONFLICT_ROUTE_UNVERIFIABLE",
     "CONFLICT_SIGNATURE_UNPROVEN",
     "SKIPPED_NOT_OURS",
@@ -105,6 +106,8 @@ CONFLICT_FOREIGN_ROUTE: Final = "foreign_sender_or_recipient"
 CONFLICT_ROUTE_UNVERIFIABLE: Final = "route_not_named_by_the_callback"
 CONFLICT_SIGNATURE_UNPROVEN: Final = "callback_signature_unproven"
 CONFLICT_AFTER_SUCCESS: Final = "failed_after_delivered_or_read"
+CONFLICT_ORDER_UNKNOWN: Final = "failed_and_success_order_unknown"
+_SUCCESS_CONFLICTS = (CONFLICT_AFTER_SUCCESS, CONFLICT_ORDER_UNKNOWN)
 
 # Why nothing was written.
 SKIPPED_NOT_OURS: Final = "not_a_followup_message"
@@ -268,7 +271,7 @@ def _advance(row: EasyWeekVoucherFollowupSend, *, kind: str, event_at: datetime 
         row.delivered_at = stamp
     if kind == FOLLOWUP_CALLBACK_READ and row.read_at is None:
         row.read_at = stamp
-    if kind == FOLLOWUP_CALLBACK_FAILED and row.failed_at is None:
+    if kind == FOLLOWUP_CALLBACK_FAILED and (row.failed_at is None or stamp < row.failed_at):
         row.failed_at = stamp
     current = _RANK.get(str(row.status))
     if current is None or _RANK[target] <= current:
@@ -279,8 +282,70 @@ def _advance(row: EasyWeekVoucherFollowupSend, *, kind: str, event_at: datetime 
     row.status = target
     if target == FOLLOWUP_SEND_FAILED:
         row.reason_code = CALLBACK_FAILED_REASON
+    elif row.reason_code == CALLBACK_FAILED_REASON:
+        row.reason_code = None
     row.updated_at = now
     return True
+
+
+def _failure_order(failed_at: datetime | None, successes: list[datetime | None]) -> str | None:
+    """Use Meta's event times. Processing time cannot establish their order."""
+    if failed_at is not None and any(t is not None and t < failed_at for t in successes):
+        return CONFLICT_AFTER_SUCCESS
+    if not successes or failed_at is None or any(t is None or t == failed_at for t in successes):
+        return CONFLICT_ORDER_UNKNOWN
+    return None  # The failure is earlier than every proven success.
+
+
+async def _failure_after_success(
+    session: AsyncSession, row: EasyWeekVoucherFollowupSend, event_at: datetime | None
+) -> str | None:
+    if row.status not in (FOLLOWUP_SEND_DELIVERED, FOLLOWUP_SEND_READ):
+        return None
+    fact = EasyWeekVoucherFollowupCallback
+    successes = await session.scalars(
+        select(fact.event_at).where(
+            fact.send_id == row.id,
+            fact.kind.in_((FOLLOWUP_CALLBACK_DELIVERED, FOLLOWUP_CALLBACK_READ)),
+            fact.match_state == FOLLOWUP_CALLBACK_CONFIRMED,
+            fact.authenticity == INBOUND_AUTHENTICITY_SIGNED,
+            fact.route_proven.is_(True),
+        )
+    )
+    return _failure_order(event_at, list(successes))
+
+
+async def _apply_signed_status(
+    session: AsyncSession, row: EasyWeekVoucherFollowupSend, *, kind: str, event_at: datetime | None, now: datetime
+) -> bool:
+    if kind != FOLLOWUP_CALLBACK_FAILED and (row.failed_at is not None or row.contradiction_count):
+        fact = EasyWeekVoucherFollowupCallback
+        failures = await session.scalars(
+            select(fact).where(
+                fact.send_id == row.id,
+                fact.kind == FOLLOWUP_CALLBACK_FAILED,
+                fact.authenticity == INBOUND_AUTHENTICITY_SIGNED,
+                or_(fact.match_state == FOLLOWUP_CALLBACK_CONFIRMED, fact.reason_code == CONFLICT_ORDER_UNKNOWN),
+            )
+        )
+        reclassified = False
+        confirmed_times = []
+        for failure in failures:
+            conflict = _failure_order(failure.event_at, [event_at])
+            if conflict is None or failure.reason_code == conflict:
+                if failure.match_state == FOLLOWUP_CALLBACK_CONFIRMED:
+                    confirmed_times.append(failure.event_at or failure.observed_at)
+                continue
+            if failure.match_state == FOLLOWUP_CALLBACK_CONFIRMED:
+                row.contradiction_count += 1
+                reclassified = True
+            failure.match_state = FOLLOWUP_CALLBACK_CONFLICTING
+            failure.route_proven = False
+            failure.reason_code = conflict
+            failure.updated_at = row.updated_at = now
+        if reclassified:
+            row.failed_at = min(confirmed_times, default=None)
+    return _advance(row, kind=kind, event_at=event_at, now=now)
 
 
 async def record_followup_callback(
@@ -333,14 +398,10 @@ async def record_followup_callback(
 
     # A late failure after a proven success is a contradiction in the provider's
     # own account of one message. Kept, and it changes nothing.
-    after_success = kind == FOLLOWUP_CALLBACK_FAILED and str(row.status) in {
-        FOLLOWUP_SEND_DELIVERED,
-        FOLLOWUP_SEND_READ,
-    }
     if conflict is None and not signature_verified:
         conflict = CONFLICT_SIGNATURE_UNPROVEN
-    if conflict is None and after_success:
-        conflict = CONFLICT_AFTER_SUCCESS
+    if conflict is None and kind == FOLLOWUP_CALLBACK_FAILED:
+        conflict = await _failure_after_success(session, row, event_at)
 
     match_state = FOLLOWUP_CALLBACK_CONFIRMED if conflict is None else FOLLOWUP_CALLBACK_CONFLICTING
     fact_key = _fact_key(
@@ -377,7 +438,7 @@ async def record_followup_callback(
         },
     )
     stored = inserted is not None
-    new_contradiction = stored and conflict == CONFLICT_AFTER_SUCCESS
+    new_contradiction = stored and conflict in _SUCCESS_CONFLICTS
     if not stored and signature_verified:
         # Ingress verified this delivery. Keep the original fact key, bind the
         # evidence to the signed event, and leave later duplicates idempotent.
@@ -391,7 +452,7 @@ async def record_followup_callback(
         )
         if fact is not None:
             # Older versions counted an unverified failure after success.
-            new_contradiction = conflict == CONFLICT_AFTER_SUCCESS and fact.reason_code != CONFLICT_AFTER_SUCCESS
+            new_contradiction = conflict in _SUCCESS_CONFLICTS and fact.reason_code not in _SUCCESS_CONFLICTS
             fact.evidence = {**fact.evidence, "previous_unverified_event_id": fact.whatsapp_event_id}
             fact.whatsapp_event_id = whatsapp_event_id
             fact.observed_at = fact.updated_at = now
@@ -410,10 +471,10 @@ async def record_followup_callback(
             stored=stored,
             match_state=match_state,
             reason=conflict,
-            contradiction=conflict == CONFLICT_AFTER_SUCCESS,
+            contradiction=conflict in _SUCCESS_CONFLICTS,
         )
 
-    advanced = _advance(row, kind=kind, event_at=event_at, now=now)
+    advanced = await _apply_signed_status(session, row, kind=kind, event_at=event_at, now=now)
     await session.flush()
     return CallbackOutcome(
         True,
@@ -572,12 +633,8 @@ async def bind_unmatched_locked(
             observed_sender_digest=fact.observed_sender_digest,
             observed_recipient_digest=fact.observed_recipient_digest,
         )
-        after_success = str(fact.kind) == FOLLOWUP_CALLBACK_FAILED and str(send_row.status) in {
-            FOLLOWUP_SEND_DELIVERED,
-            FOLLOWUP_SEND_READ,
-        }
-        if conflict is None and after_success:
-            conflict = CONFLICT_AFTER_SUCCESS
+        if conflict is None and fact.kind == FOLLOWUP_CALLBACK_FAILED:
+            conflict = await _failure_after_success(session, send_row, fact.event_at)
         fact.send_id = int(send_row.id)
         fact.run_id = send_row.run_id
         fact.source_batch_id = int(send_row.source_batch_id)
@@ -587,13 +644,15 @@ async def bind_unmatched_locked(
             fact.match_state = FOLLOWUP_CALLBACK_CONFLICTING
             fact.reason_code = conflict
             fact.route_proven = False
-            if conflict == CONFLICT_AFTER_SUCCESS:
+            if conflict in _SUCCESS_CONFLICTS:
                 send_row.contradiction_count = int(send_row.contradiction_count or 0) + 1
             continue
         fact.match_state = FOLLOWUP_CALLBACK_CONFIRMED
         fact.route_proven = bool(route_proven)
         fact.reason_code = None
-        _advance(send_row, kind=str(fact.kind), event_at=fact.event_at, now=now)
+        await _apply_signed_status(session, send_row, kind=str(fact.kind), event_at=fact.event_at, now=now)
+        # The next fact can depend on the proven event time just bound here.
+        await session.flush()
         bound += 1
     if rows:
         await session.flush()
