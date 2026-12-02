@@ -810,7 +810,9 @@ class MetaTemplateClient:
                         response, f"template read received HTTP {response.status_code}"
                     )
                     if backoff is not None:
-                        if backoff.retry_after_seconds is not None and backoff.retry_after_seconds > 0:
+                        # A scheduled 429 without a delay uses the scheduler's
+                        # fallback as soon as the provider returns the headers.
+                        if backoff.retry_after_seconds is None or backoff.retry_after_seconds > 0:
                             await publish_delay(backoff.retry_after_seconds)
                         raise backoff
                 await response.aread()

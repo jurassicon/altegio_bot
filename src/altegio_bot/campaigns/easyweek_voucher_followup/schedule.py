@@ -147,7 +147,19 @@ async def schedule_reports(session: AsyncSession, *, batch_id: int) -> list[dict
                 and schedule.stopped_at is not None
                 and schedule.stopped_at > source_stopped_at
             )
-            if status in ("waiting", "checking") or later_direct_stop:
+            # A pre-upgrade worker could finish its history check after a
+            # different approval had already stopped this voucher.
+            later_check = (
+                decided_at is not None
+                and decided_at > source_stopped_at
+                and status
+                in (
+                    "excluded",
+                    "expired",
+                    "unknown",
+                )
+            )
+            if status in ("waiting", "checking") or later_direct_stop or later_check:
                 status, reason, decided_at = "stopped", TERMINALLY_STOPPED, source_stopped_at
         report["counters"][status] += 1
         report["attempts"] += attempts or 0

@@ -21,6 +21,13 @@ WHITESPACE = "".join(
 )
 _SQL_WHITESPACE = "".join(f"\\{ord(ch):04x}" for ch in WHITESPACE)
 
+SIGNED_INDEX_NAME = "ix_wa_signed_processed_status_message_keys"
+SIGNED_PROCESSED = (
+    "status = 'processed' AND inbound_authenticity = 'signature_verified' "
+    "AND jsonb_path_exists(payload,'$.entry[*].changes[*].value.statuses[*]')"
+)
+DROP_SIGNED_INDEX = f"DROP INDEX IF EXISTS {SIGNED_INDEX_NAME}"
+
 INDEX_NAME = "ix_wa_pending_status_message_keys"
 PENDING = (
     "status NOT IN ('processed','ignored') AND jsonb_path_exists(payload,'$.entry[*].changes[*].value.statuses[*]')"

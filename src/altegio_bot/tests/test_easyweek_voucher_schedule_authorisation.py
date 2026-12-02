@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 
 from altegio_bot.campaigns.easyweek_voucher_followup import (
     failure_policy,
@@ -772,3 +773,79 @@ async def test_legacy_stop_releases_interrupted_check_before_an_independent_wind
     )
     after_own_stop, _, _ = await reports()
     assert after_own_stop["rows"][0] == independent["rows"][0]
+
+
+@pytest.mark.parametrize("completed_offset", [-1, 1])
+async def test_ops_orders_historical_completed_check_against_first_stop(
+    session_maker,
+    production_configuration,
+    binding_key,
+    executor_enabled,
+    ui_client,
+    transports,
+    monkeypatch,
+    completed_offset,
+):
+    payload = await prepare_delivery(session_maker, transports, monkeypatch, count=1)
+    payload["schedule"] = {"audience_mode": "delivered_unread", "start_days": 2, "end_days": 5}
+    await confirm_delivery(ui_client, payload)
+    await _expire_primary(session_maker, transports)
+    await confirm_delivery(ui_client, payload)
+    batch_id = payload["batch_id"]
+    async with session_maker() as db:
+        first, current = await schedule_policy.schedule_reports(db, batch_id=batch_id)
+
+    moment = utcnow()
+    await _record_legacy_stop(session_maker, batch_id, first["id"], at=moment)
+    checked_at = moment + timedelta(seconds=completed_offset)
+    async with session_maker.begin() as db:
+        # Older workers finished a check on their own approval, even when the
+        # operator had stopped the same source slot through the older approval.
+        await db.execute(
+            update(EasyWeekVoucherFollowupScheduleItem)
+            .where(EasyWeekVoucherFollowupScheduleItem.schedule_id == current["id"])
+            .values(
+                status="excluded",
+                reason_code="followup_future_booking_active",
+                checked_at=checked_at,
+                next_check_at=None,
+                lease_token=None,
+            )
+        )
+
+    monkeypatch.setattr(followup_ops, "SessionLocal", session_maker)
+    base = f"/ops/voucher-mailings/{batch_id}/followup"
+    response = await ui_client.get(base + "/status", headers={"X-Ops-Schedule-View": "1"})
+    assert response.is_success
+    report = response.json()
+    schedule = report["schedules"][1]
+    row = schedule["rows"][0]
+    status = "stopped" if completed_offset > 0 else "excluded"
+    reason = send_identity.TERMINALLY_STOPPED if completed_offset > 0 else "followup_future_booking_active"
+    assert (row["status"], row["reason_code"], row["attempts"]) == (status, reason, 0)
+    assert schedule["counters"] == {status: 1} and schedule["attempts"] == 0
+    assert datetime.fromisoformat(row["checked_at"]) == min(checked_at, moment)
+    section = (
+        report["schedules_html"].split(f"Автоматический follow-up №{current['id']}</h2>")[1].split("</section>")[0]
+    )
+    assert row["checked_at"] in section
+    assert ("По этому получателю сохранена окончательная остановка" in section) == (completed_offset > 0)
+    async with session_maker() as db:
+        runbook = Path(__file__).resolve().parents[3] / "docs/easyweek/VOUCHER_PRODUCTION_MAILING_RUNBOOK.md"
+        sql = next(block for block in runbook.read_text().split("```sql") if "WITH positions AS (" in block)
+        summary_sql = "WITH positions AS (" + sql.split("WITH positions AS (", 1)[1].split(";", 1)[0]
+        counts = (await db.execute(text(summary_sql))).mappings()
+        diagnostic = next(entry for entry in counts if entry["id"] == current["id"])
+        assert (diagnostic["status"], diagnostic["positions"], diagnostic["spent_attempts"]) == (status, 1, 0)
+        assert diagnostic["position_stopped_at"] == (moment if completed_offset > 0 else None)
+        assert diagnostic["stop_reason"] == (reason if completed_offset > 0 else None)
+        stored = await db.scalar(
+            select(EasyWeekVoucherFollowupScheduleItem).where(
+                EasyWeekVoucherFollowupScheduleItem.schedule_id == current["id"]
+            )
+        )
+        assert (stored.status, stored.reason_code, stored.checked_at) == (
+            "excluded",
+            "followup_future_booking_active",
+            checked_at,
+        )

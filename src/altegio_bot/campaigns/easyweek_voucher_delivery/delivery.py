@@ -30,6 +30,7 @@ does not re-open the send, because the ledger allows one attempt per lifetime.
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from types import TracebackType
@@ -65,6 +66,16 @@ _PROVEN_REJECTION_STATUSES: Final = frozenset({400, 401, 403, 404, 422})
 _REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
 
 _DEFAULT_TIMEOUT: Final = httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0)
+
+
+class _BodyWithDeferredClose(httpx.AsyncByteStream):
+    """Keep HTTPX framing and content decoding while the ledger owns transport cleanup."""
+
+    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+        self.stream = stream
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self.stream.__aiter__()
 
 
 @dataclass(frozen=True)
@@ -139,7 +150,7 @@ class VoucherDeliveryClient:
         self._graph_url = (graph_url if graph_url is not None else settings.whatsapp_graph_url).strip().rstrip("/")
         self._api_version = (api_version if api_version is not None else settings.whatsapp_api_version).strip()
         self.defer_throttle_body = False
-        self._throttled_responses = AsyncExitStack()
+        self._response_cleanup = AsyncExitStack()
         self._client = httpx.AsyncClient(
             timeout=timeout or _DEFAULT_TIMEOUT,
             transport=transport,
@@ -159,7 +170,7 @@ class VoucherDeliveryClient:
 
     async def aclose(self) -> None:
         try:
-            await self._throttled_responses.aclose()
+            await self._response_cleanup.aclose()
         finally:
             await self._client.aclose()
 
@@ -213,17 +224,26 @@ class VoucherDeliveryClient:
                 if status == 429 or (500 <= status < 600 and delay is not None and delay > 0):
                     # The scheduled ledger commits this answer before client cleanup.
                     # Waiting for the body or even closing the stream can lose it.
-                    self._throttled_responses.push_async_callback(response.aclose)
+                    self._response_cleanup.push_async_callback(response.aclose)
                     return DeliveryOutcome(
                         outcome=DELIVERY_UNKNOWN,
                         reason=REASON_RATE_LIMITED if status == 429 else REASON_SERVER_ERROR,
                         http_status=status,
                         retry_after_seconds=delay,
                     )
-                try:
-                    await response.aread()
-                finally:
-                    await response.aclose()
+                streaming = not response.is_closed
+                if streaming:
+                    # aread() releases its stream at EOF. A failure releasing the
+                    # connection must not erase a complete, attributable answer.
+                    stream = response.stream
+                    assert isinstance(stream, httpx.AsyncByteStream)
+                    self._response_cleanup.push_async_callback(stream.aclose)
+                    response.stream = _BodyWithDeferredClose(stream)
+                await response.aread()
+                length = response.headers.get("Content-Length")
+                if streaming and 200 <= status < 300 and length is not None:
+                    if (length.lstrip("0") or "0") != str(response.num_bytes_downloaded):
+                        return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_UNREADABLE, http_status=status)
             else:
                 response = await self._client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException:

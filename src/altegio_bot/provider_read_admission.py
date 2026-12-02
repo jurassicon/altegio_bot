@@ -1,18 +1,20 @@
 """Per-task admission at the transport boundary for a proof that spans providers."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
+_PublishBackoff = Callable[[float | None], Awaitable[None]]
+
 
 @dataclass(frozen=True)
 class _ReadGuard:
     before_get: Callable[[], Awaitable[None]]
-    on_retry_after: Callable[[float], Awaitable[None]]
+    on_retry_after: _PublishBackoff
 
 
 _guard: ContextVar[_ReadGuard | None] = ContextVar("provider_read_guard", default=None)
@@ -20,7 +22,7 @@ _guard: ContextVar[_ReadGuard | None] = ContextVar("provider_read_guard", defaul
 
 @contextmanager
 def guard_provider_reads(
-    before_get: Callable[[], Awaitable[None]], *, on_retry_after: Callable[[float], Awaitable[None]]
+    before_get: Callable[[], Awaitable[None]], *, on_retry_after: _PublishBackoff
 ) -> Iterator[None]:
     token = _guard.set(_ReadGuard(before_get, on_retry_after))
     try:
@@ -38,11 +40,19 @@ async def admit_provider_get() -> None:
 @asynccontextmanager
 async def provider_get(
     client: httpx.AsyncClient, url: str, **kwargs: Any
-) -> AsyncIterator[tuple[httpx.Response, Callable[[float], Awaitable[None]] | None]]:
+) -> AsyncIterator[tuple[httpx.Response, _PublishBackoff | None]]:
     """Let scheduled readers record throttling headers before reading or closing the body."""
     guard = _guard.get()
     if guard is None:
         yield await client.get(url, **kwargs), None
         return
-    async with client.stream("GET", url, **kwargs) as response:
+    response = await client.send(client.build_request("GET", url, **kwargs), stream=True)
+    try:
         yield response, guard.on_retry_after
+    except BaseException:
+        # Preserve a classified response or cancellation through connection cleanup.
+        with suppress(httpx.HTTPError, OSError):
+            await response.aclose()
+        raise
+    else:
+        await response.aclose()

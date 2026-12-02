@@ -126,6 +126,20 @@ SKIPPED_NO_MESSAGE_ID: Final = "callback_without_message_id"
 _MESSAGE_LOCK_DOMAIN: Final = "altegio_bot/easyweek_voucher_production/message_identity/v1"
 
 
+async def lock_primary_attempt_route(
+    session: AsyncSession,
+    item: EasyWeekVoucherProductionBatchItem,
+    sender_digest: str | None,
+    recipient_digest: str | None,
+) -> None:
+    """Order creation and ID publication against scheduled admission for this route."""
+    if not sender_digest or not recipient_digest:
+        return
+    route = f"{item.company_id}:{item.easyweek_customer_uuid}:{sender_digest}:{recipient_digest}"
+    key = int.from_bytes(hashlib.sha256(f"ew_primary_attempt_route:{route}".encode()).digest()[:8], "big", signed=True)
+    await session.execute(sql_text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+
+
 async def lock_message_identity(session: AsyncSession, provider_message_id: str) -> None:
     """Serialize everything that happens about ONE Meta message identifier.
 
@@ -1309,6 +1323,7 @@ __all__ = [
     "bind_unmatched_failures",
     "lock_callback_scope",
     "lock_message_identity",
+    "lock_primary_attempt_route",
     "RECEIPT_KIND_STATUS",
     "ReceiptOutcome",
     "bind_unmatched_receipts",

@@ -257,8 +257,12 @@ async def _resolve(
     # A cancelled reader can still establish a provider-wide pause. Commit it
     # independently, before taking the batch lock shared with operator STOP.
     if cooldown_until is not None and cooldown_until > moment:
-        async with session_maker.begin() as session:
-            await schedule_cooldown.extend(session, work.schedule, cooldown_until)
+
+        async def save_pause() -> None:
+            async with session_maker.begin() as session:
+                await schedule_cooldown.extend(session, work.schedule, cooldown_until)
+
+        await schedule_cooldown.persist_response(save_pause)
     async with session_maker.begin() as session:
         await session.scalar(select(Batch.id).where(Batch.id == work.batch).with_for_update())
         position = await session.get(Position, work.position, with_for_update=True)
@@ -395,7 +399,20 @@ async def run_due_once(
         progressed, work = await _lease(session, started)
     if work is None:
         return progressed
-    carrier = transports or send_dispatch.Transports()
+    async with schedule_cooldown.reserve_publication(session_maker, work.schedule) as publish_pause:
+        return await _run_work(
+            session_maker, work, transports or send_dispatch.Transports(), started, now, publish_pause
+        )
+
+
+async def _run_work(
+    session_maker: async_sessionmaker[AsyncSession],
+    work: Work,
+    carrier: send_dispatch.Transports,
+    started: datetime,
+    now: Callable[[], datetime],
+    publish_pause: schedule_cooldown.PublishPause,
+) -> bool:
     cooldown: datetime | None = None
     deferred = False
     shared_pause: datetime | None = None
@@ -406,14 +423,10 @@ async def run_due_once(
         cooldown = max(cooldown, deadline) if cooldown else deadline
         return cooldown
 
-    async def persist_retry(delay: float) -> None:
-        deadline = remember_retry(delay)
+    async def persist_retry(delay: float | None) -> None:
+        deadline = remember_retry(RECHECK_INTERVAL.total_seconds() if delay is None else delay)
 
-        async def save() -> None:
-            async with session_maker.begin() as session:
-                await schedule_cooldown.extend(session, work.schedule, deadline)
-
-        await schedule_cooldown.persist_response(save)
+        await publish_pause(deadline)
 
     async def before_get() -> None:
         nonlocal deferred, shared_pause
@@ -463,7 +476,8 @@ async def run_due_once(
         if verdict.rate_limited:
             if verdict.retry_after_seconds is None:
                 state = "unknown"
-                remember_retry(RECHECK_INTERVAL.total_seconds())
+                if cooldown is None:
+                    remember_retry(RECHECK_INTERVAL.total_seconds())
             else:
                 state = "waiting"
                 if cooldown is None:
@@ -501,6 +515,7 @@ async def run_due_once(
         send_id=claim.send_id,
         now=now,
         expires_at=work.until,
+        publish_pause=publish_pause,
     )
     return True
 

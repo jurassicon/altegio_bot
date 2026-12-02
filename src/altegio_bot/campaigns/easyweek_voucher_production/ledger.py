@@ -2006,6 +2006,9 @@ async def claim_send(
             if row.status not in SEND_CLAIMABLE_FROM or int(row.send_attempt_count or 0) != 0:
                 return ClaimOutcome(False, CLAIM_REFUSED_STATE, row.status)
 
+            sender_digest = sender_route_digest(sender_phone_number_id)
+            recipient_digest = recipient_route_digest(destination_phone)
+            await delivery_evidence.lock_primary_attempt_route(session, row, sender_digest, recipient_digest)
             row.deliver_plan_digest = plan_digest
             row.live_guard_reproven_at = live_guard_reproven_at
             row.outbound_intent_uuid = intent
@@ -2030,8 +2033,8 @@ async def claim_send(
                     slot=row.slot,
                     outcome="claimed",
                     claimed_at=now,
-                    sender_phone_number_id_digest=sender_route_digest(sender_phone_number_id),
-                    recipient_digest=recipient_route_digest(destination_phone),
+                    sender_phone_number_id_digest=sender_digest,
+                    recipient_digest=recipient_digest,
                 )
             )
             # As in `_claim`: the claimed slot is unresolved, so the header is
@@ -2213,6 +2216,11 @@ async def record_item_outcome(
                     )
                 ).scalar_one_or_none()
                 if attempt is not None:
+                    if provider_message_id is not None:
+                        # An exact response can arrive even after recovery closed the claim as unknown.
+                        await delivery_evidence.lock_primary_attempt_route(
+                            session, row, attempt.sender_phone_number_id_digest, attempt.recipient_digest
+                        )
                     attempt.outcome = attempt_outcome
                     attempt.reason_code = reason_code
                     attempt.provider_message_id = provider_message_id

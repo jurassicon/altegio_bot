@@ -2209,6 +2209,9 @@ operator stop that covered its original voucher. A later worker check or
 another stop on that position preserves the first decision. Each schedule
 header still shows its own stop time. The executor can release an interrupted
 check on a stopped position while a different recipient's window is still open.
+For an older worker's late exclusion, both the page and its JSON report show
+the earlier operator stop when the position spent zero attempts. A decision
+completed before the stop retains its reason and time.
 
 A positive Retry-After from EasyWeek or the Meta template list pauses
 subsequent Karlsruhe checks and claims. This includes a Meta 503 with that
@@ -2218,6 +2221,12 @@ client, including a successful response without a pause. After a transient
 database error or connection pool timeout the executor retries the local
 write once using the original response time and deadline. Stopping the
 schedule that received the response preserves the shared pause.
+The executor reserves a connection before the provider check so that a busy
+database pool can still publish the pause. A template GET returning 429
+without a waiting time starts a five-minute pause. Releasing a connection
+after reading a complete Meta 200 preserves the returned message ID. Check
+the attempt's recorded outcome for a response with a missing ID or an
+interrupted body.
 Workers share the deadline reported by the reader, including
 while the first worker is waiting to retry or after its schedule is stopped.
 A read already in flight can finish. The next page, retry or check waits for
@@ -2236,6 +2245,19 @@ later response, recovery can match retained signed webhook events by that
 exact ID. The next voucher for the same customer, sender and recipient waits
 with zero attempts while a primary send, a manual follow-up claim or an
 admitted scheduled POST awaits its result, or while a journal check is pending.
+This includes a concurrent primary claim for the same customer and route.
+A queued signed read or delivery for an earlier follow-up with a recorded
+signed failure also holds the next position until the inbox settles the facts.
+Revision `23dc1f9e7a64` indexes processed signed status events for this
+release's historical failure checks. The upgrade builds the index concurrently.
+Existing delivery facts and stop decisions are read in place.
+Complete the upgrade of the primary voucher and follow-up executors before
+enabling automatic follow-up. Both participate in the same route-level
+ordering. For an older failure with a subsequent signed success, compare
+the two provider timestamps on the same message and route. A temporary
+failure strictly before the success can clear this particular hold. Missing
+times, contradictory evidence or a historical lookup exceeding its bound
+keep the position waiting.
 After the check succeeds, a confirmed permanent failure excludes the next send. A signed
 failure with a missing part of the route keeps it waiting when the known parts
 match. The check ignores an explicitly foreign route. Delivery and
@@ -2277,6 +2299,7 @@ WITH positions AS (
     SELECT *, first_stop IS NOT NULL AND attempts = 0 AND (
         status IN ('waiting', 'checking')
         OR (status = 'stopped' AND reason = 'schedule_stopped' AND stopped_at > first_stop)
+        OR (status IN ('excluded', 'expired', 'unknown') AND checked_at > first_stop)
     ) AS inherited_stop
     FROM positions
 ), effective AS (
@@ -2310,6 +2333,14 @@ index used by that release. Webhook inserts may wait while that index is built.
 Continuing directly to `d4a1c6b87e03` with the current migrator removes the
 scheduling indexes and their helper function on an installation eligible for
 that downgrade.
+
+If the signed-history index build is interrupted at `c7de1084af92`,
+check `pg_index.indisvalid` for `public.ix_wa_signed_processed_status_message_keys`.
+Retrying `upgrade head` with this release's migrator rebuilds an invalid
+index and reuses a valid one. For an approved rollback to c7 after an
+interrupted build, first let the upgrade finish and record `23dc1f9e7a64`,
+then downgrade to c7 with the same migrator. Voucher and inbox rows are
+preserved in both directions.
 
 ### 19.1 Recovering a partial e5 upgrade
 

@@ -9,15 +9,19 @@ different person must not become a global switch for the branch.
 
 from __future__ import annotations
 
+from itertools import chain
 from uuid import UUID
 
 from sqlalchemy import and_, case, false, literal, null, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from altegio_bot.campaigns.easyweek_voucher_followup.callbacks import CONFLICT_AFTER_SUCCESS
+from altegio_bot.campaigns.easyweek_voucher_followup.historical_primary_failures import verified_primary_failures
 from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import SCHEDULED_RECEIPT_RECHECK
 from altegio_bot.models.models import (
     DELIVERY_FAILURE_MATCH_CONFIRMED,
+    DELIVERY_FAILURE_MATCH_CONFLICTING,
     DELIVERY_FAILURE_MATCH_UNPROVEN,
     DELIVERY_FAILURE_SOURCE_CALLBACK,
     DELIVERY_FAILURE_SOURCE_META_API,
@@ -26,6 +30,7 @@ from altegio_bot.models.models import (
     FOLLOWUP_CALLBACK_READ,
     FOLLOWUP_SEND_REJECTED,
     INBOUND_AUTHENTICITY_SIGNED,
+    INBOUND_AUTHENTICITY_UNVERIFIED,
     PROVIDER_EASYWEEK,
     EasyWeekVoucherFollowupCallback,
     EasyWeekVoucherFollowupSend,
@@ -51,9 +56,9 @@ async def scheduled_failure_blocker(
     A callback must name the exact message and be signed. A local observation
     of a Meta API rejection is identified by the pre-POST intent instead. A
     signed failure missing part of its route, on this exact message/attempt,
-    is uncertain; an explicitly different route is unrelated. No raw payloads
-    or exception strings are read. A transient class is accepted only for a
-    specific classified code (zero carries no diagnosis).
+    is uncertain; an explicitly different route is unrelated. For old unsigned
+    projections the retained signed inbox can prove a matching fact. Only a
+    specific classified code proves a transient failure.
     """
     if not recipient_digest:
         return FAILURE_EVIDENCE_UNCERTAIN
@@ -84,7 +89,6 @@ async def scheduled_failure_blocker(
             or_(
                 and_(
                     failure.source == DELIVERY_FAILURE_SOURCE_CALLBACK,
-                    failure.authenticity == INBOUND_AUTHENTICITY_SIGNED,
                     failure.provider_message_id == item.provider_message_id,
                     failure.provider_message_id == attempt.provider_message_id,
                 ),
@@ -95,6 +99,18 @@ async def scheduled_failure_blocker(
                 ),
             ),
         )
+    )
+    unsigned_primary = primary.with_only_columns(
+        failure.provider_message_id,
+        failure.event_at,
+        failure.meta_error_code,
+        failure.observed_sender_digest,
+        failure.observed_recipient_digest,
+        failure.route_proven,
+        or_(item.delivered_at.is_not(None), item.read_at.is_not(None)),
+    ).where(failure.source == DELIVERY_FAILURE_SOURCE_CALLBACK, failure.authenticity == INBOUND_AUTHENTICITY_UNVERIFIED)
+    primary = primary.where(
+        or_(failure.source == DELIVERY_FAILURE_SOURCE_META_API, failure.authenticity == INBOUND_AUTHENTICITY_SIGNED)
     )
     send = EasyWeekVoucherFollowupSend
     callback = EasyWeekVoucherFollowupCallback
@@ -109,7 +125,7 @@ async def scheduled_failure_blocker(
     # Older workers could confirm a failure before processing an earlier
     # success for the same send. Consult the original signed facts on read.
     success = aliased(callback)
-    contradicts_failure = (
+    signed_success = (
         select(1)
         .where(
             success.send_id == callback.send_id,
@@ -120,20 +136,34 @@ async def scheduled_failure_blocker(
             success.route_proven.is_(True),
             success.observed_sender_digest == sender_digest,
             success.observed_recipient_digest == recipient_digest,
-            or_(success.event_at <= callback.event_at, success.event_at.is_(None), callback.event_at.is_(None)),
         )
         .correlate(callback)
-        .exists()
+    )
+    contradicts_failure = signed_success.where(
+        or_(success.event_at <= callback.event_at, success.event_at.is_(None), callback.event_at.is_(None))
+    ).exists()
+    # Older workers set route_proven=false on every conflicting row, even
+    # when both frozen digests matched. Only reverse this specific conflict
+    # when every signed success is provably later than the failure.
+    historical_earlier_failure = and_(
+        callback.match_state == DELIVERY_FAILURE_MATCH_CONFLICTING,
+        callback.reason_code == CONFLICT_AFTER_SUCCESS,
+        callback.observed_sender_digest == sender_digest,
+        callback.observed_recipient_digest == recipient_digest,
+        callback.event_at.is_not(None),
+        signed_success.exists(),
+        ~contradicts_failure,
     )
     effective_match = case(
         (
             and_(callback.match_state == DELIVERY_FAILURE_MATCH_CONFIRMED, contradicts_failure),
             DELIVERY_FAILURE_MATCH_UNPROVEN,
         ),
+        (historical_earlier_failure, DELIVERY_FAILURE_MATCH_CONFIRMED),
         else_=callback.match_state,
     )
     prior_followups = (
-        select(effective_match, callback.route_proven, callback.meta_error_code)
+        select(effective_match, or_(callback.route_proven, historical_earlier_failure), callback.meta_error_code)
         .select_from(send)
         .join(item, send.source_item_id == item.id)
         .join(callback, and_(callback.send_id == send.id, callback.provider_message_id == send.provider_message_id))
@@ -171,7 +201,9 @@ async def scheduled_failure_blocker(
         )
     )
     uncertain = False
-    for state, route_proven, code in await session.execute(primary.union(prior_followups, unresolved)):
+    historical = await verified_primary_failures(session, unsigned_primary)
+    current = await session.execute(primary.union(prior_followups, unresolved))
+    for state, route_proven, code in chain(historical, current):
         if state != DELIVERY_FAILURE_MATCH_CONFIRMED or not route_proven:
             uncertain = True
         elif classify_delivery_error_code(code) == DELIVERY_CLASS_PERMANENT:

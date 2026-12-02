@@ -640,6 +640,11 @@ check within its per-recipient limits leaves the position waiting.
 Ingress and the final claim use ordered message locks after their consent locks.
 A callback accepted before the claim takes effect before spending the attempt.
 Once claimed, a later callback cannot retract a POST already in progress.
+For an earlier follow-up with a recorded signed failure, a queued signed
+delivery or read on its exact ID and route also holds the next voucher.
+Once the inbox processes it, the timestamps from Meta determine whether the
+facts conflict. A temporary failure strictly before a proven success can
+permit the next voucher. An indeterminate order keeps the position waiting.
 
 For both filters the send checks the current sender and UUID, original voucher,
 approved German template and complete booking evidence across the configured
@@ -660,6 +665,11 @@ publication. A pending journal reconciliation continues to hold the next
 voucher until its evidence is available.
 For an original voucher, a separately accepted, signature-verified failure
 can establish the evidence for a fact previously received without verification.
+This applies when both events were processed by an older release. Admission
+compares the retained signed event with the original failure, including
+the exact ID, time, error code and observed route. Receipt history stays
+unchanged. Primary sends and the final scheduled claim coordinate by company,
+customer, sender and destination while a primary attempt or its ID is published.
 
 The executor derives each window from that position's original attempt, in elapsed
 24-hour days. Start is inclusive, end exclusive. Pending positions survive restarts
@@ -677,6 +687,15 @@ database write failure, including a connection pool timeout, gets one retry in
 a fresh transaction with the original response time and pause deadline. If the
 process loses the response before any durable write succeeds, recovery keeps
 the attempt spent.
+Before starting the proof, the executor reserves an idle database connection
+for publishing shared pauses. There is no open transaction during HTTP.
+On receipt of backoff, publication takes the shared admission lock. It
+retains that lock across a rolled-back write and its single retry so that
+a competing worker cannot spend an attempt between the two transactions.
+A scheduled Meta template GET returning 429 without a usable waiting time
+publishes the five-minute fallback at receipt. A complete message response
+is recorded before releasing its HTTP stream. An interrupted or unattributable
+2xx leaves the attempt spent with an unknown outcome.
 Each scheduled provider GET checks the shared pause before going to the transport, including
 pages and retries. Each new claim checks
 the persisted pause in the transaction that spends the attempt. A final check
@@ -712,6 +731,9 @@ two overlapping approvals. A checking lease left on a stopped position can
 be retired before its expiry. Other eligible positions may proceed after any
 shared provider pause ends. A stop cannot retract an already
 started POST.
+This reporting rule also covers an older worker's exclusion recorded after
+the effective stop. Earlier completed decisions and actual attempts keep
+their own outcomes.
 
 Existing batches and old DELIVER approvals do not acquire a schedule on upgrade.
 The operator runbook §19 covers the additional default-off switch and diagnostics.

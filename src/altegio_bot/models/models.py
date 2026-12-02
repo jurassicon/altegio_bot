@@ -1017,6 +1017,12 @@ class WhatsAppEvent(Base):
             postgresql_using="gin",
             postgresql_where=text(status_keys.PENDING),
         ),
+        Index(
+            status_keys.SIGNED_INDEX_NAME,
+            text("wa_status_id_keys_v1(payload)"),
+            postgresql_using="gin",
+            postgresql_where=text(status_keys.SIGNED_PROCESSED),
+        ),
     )
 
     id: Mapped[int] = mapped_column(

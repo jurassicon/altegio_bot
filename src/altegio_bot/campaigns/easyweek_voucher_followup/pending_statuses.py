@@ -15,10 +15,12 @@ from sqlalchemy import and_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from altegio_bot.campaigns.easyweek_voucher_followup.send_identity import SCHEDULED_POST_ADMITTED
+from altegio_bot.campaigns.easyweek_voucher_production.delivery_evidence import lock_primary_attempt_route
 from altegio_bot.models import whatsapp_status_keys_v1 as status_keys
 from altegio_bot.models.models import (
     FOLLOWUP_SEND_CLAIMED,
     FOLLOWUP_SEND_UNKNOWN,
+    INBOUND_AUTHENTICITY_SIGNED,
     PROVIDER_EASYWEEK,
     VOUCHER_PRODUCTION_ITEM_SEND_CLAIMED,
 )
@@ -65,7 +67,7 @@ async def fence_ingress(session: AsyncSession, payload: dict[str, Any]) -> None:
                 status = mapping_or_empty(status)
                 kind = str(status.get("status") or "").strip().lower()
                 msg_id = status.get("id")
-                if kind in ("read", "failed") and isinstance(msg_id, str) and msg_id.strip():
+                if kind in ("delivered", "read", "failed") and isinstance(msg_id, str) and msg_id.strip():
                     ids.add(msg_id.strip())
     await lock_status_ids(session, ids)
 
@@ -76,24 +78,33 @@ async def fence_ingress(session: AsyncSession, payload: dict[str, Any]) -> None:
 # has passed the baton to the ordinary receipt/failure ledger in its commit.
 _QUEUED = text(f"""
     WITH matching_events AS MATERIALIZED (
-        SELECT payload FROM whatsapp_events
+        SELECT payload, inbound_authenticity FROM whatsapp_events
          WHERE {status_keys.PENDING}
            AND wa_status_id_keys_v1(payload) && ARRAY(SELECT md5(id) FROM unnest(CAST(:related AS text[])) AS id)
+    ), statuses AS (
+        SELECT CASE WHEN jsonb_typeof(v->'metadata'->'phone_number_id') = 'string'
+                    THEN v->'metadata'->>'phone_number_id' END AS sender,
+               CASE WHEN jsonb_typeof(s->'recipient_id') = 'string'
+                    THEN s->>'recipient_id' END AS recipient,
+               lower(btrim(s->>'status', :ws)) AS kind, btrim(s->>'id', :ws) AS message_id,
+               e.inbound_authenticity
+          FROM matching_events e,
+               LATERAL jsonb_path_query(e.payload, '$.entry[*].changes[*].value') v,
+               LATERAL jsonb_path_query(v, '$.statuses[*]') s
+         WHERE jsonb_typeof(s->'id') = 'string'
     )
-    SELECT DISTINCT
-           CASE WHEN jsonb_typeof(v->'metadata'->'phone_number_id') = 'string'
-                THEN v->'metadata'->>'phone_number_id' END AS sender,
-           CASE WHEN jsonb_typeof(s->'recipient_id') = 'string'
-                THEN s->>'recipient_id' END AS recipient
-      FROM matching_events e,
-           LATERAL jsonb_path_query(e.payload, '$.entry[*].changes[*].value') v,
-           LATERAL jsonb_path_query(v, '$.statuses[*]') s
-     WHERE jsonb_typeof(s->'id') = 'string'
-       AND (
-         (lower(btrim(s->>'status', :ws)) = 'read' AND btrim(s->>'id', :ws) = :source_id)
-         OR
-         (lower(btrim(s->>'status', :ws)) = 'failed' AND btrim(s->>'id', :ws) = ANY(CAST(:related AS text[])))
-       )
+    SELECT DISTINCT sender, recipient, (kind = 'failed' OR (kind = 'read' AND message_id = :source_id)) AS allow_partial
+      FROM statuses
+     WHERE (kind = 'read' AND message_id = :source_id)
+        OR (kind = 'failed' AND message_id = ANY(CAST(:related AS text[])))
+        OR (kind IN ('delivered', 'read') AND inbound_authenticity = '{INBOUND_AUTHENTICITY_SIGNED}'
+            AND message_id = ANY(CAST(:followups AS text[]))
+            AND EXISTS (
+                SELECT 1 FROM easyweek_voucher_followup_callbacks f
+                 WHERE f.provider_message_id = statuses.message_id AND f.send_id IS NOT NULL
+                   AND f.kind = 'failed' AND f.authenticity = '{INBOUND_AUTHENTICITY_SIGNED}'
+                   AND f.observed_sender_digest = :sender_digest AND f.observed_recipient_digest = :recipient_digest
+            ))
      LIMIT :limit
 """)
 
@@ -117,18 +128,6 @@ async def pending_status_reason(
             Attempt.recipient_digest == recipient_digest,
         )
     )
-    if locking:
-        # A primary claim commits both route digests before its POST. Until
-        # its outcome commits, a queued failure can precede publication of
-        # that message ID. Publication updates both rows in one transaction.
-        in_flight = primary_attempts.where(
-            Item.status == VOUCHER_PRODUCTION_ITEM_SEND_CLAIMED,
-            Item.outbound_intent_uuid == Attempt.intent_uuid,
-            Item.provider_message_id.is_(None),
-            Attempt.provider_message_id.is_(None),
-        )
-        if await session.scalar(select(in_flight.exists())):
-            return PENDING_STATUS
     primary = primary_attempts.where(Attempt.provider_message_id == Item.provider_message_id)
     related_sends = (
         select(Send.provider_message_id)
@@ -166,27 +165,53 @@ async def pending_status_reason(
         # A recovered, unanswered handoff may never return. The lock fixes
         # its order with this claim without turning it into a permanent veto.
     other = related_sends.where(Send.provider_message_id.is_not(None))
-    ids = set(await session.scalars(primary.union(other).limit(MAX_RELATED_IDS + 1)))
+    # Keep the two ID sets bounded. A follow-up provider_message_id is unique,
+    # so a failed callback for such an ID belongs to this specific earlier send.
+    primary_ids = set(await session.scalars(primary.distinct().limit(MAX_RELATED_IDS + 1)))
+    followup_ids = set(await session.scalars(other.limit(MAX_RELATED_IDS + 1)))
+    ids = primary_ids | followup_ids
     ids.add(item.provider_message_id)
     if len(ids) > MAX_RELATED_IDS:
         return STATUS_SCAN_LIMIT
     if locking:
         await lock_status_ids(session, ids)
+        # The status locks cover only the IDs that already existed. Order new
+        # primary claims and late publication against this check too. If a
+        # publication beat the route lock, its ID needs its own ingress fence
+        # on the next pass. Taking extra buckets out of order could deadlock.
+        await lock_primary_attempt_route(session, item, sender_digest, recipient_digest)
+        changed = primary_attempts.where(
+            or_(
+                and_(
+                    Item.status == VOUCHER_PRODUCTION_ITEM_SEND_CLAIMED,
+                    Item.outbound_intent_uuid == Attempt.intent_uuid,
+                    Item.provider_message_id.is_(None),
+                    Attempt.provider_message_id.is_(None),
+                ),
+                and_(Attempt.provider_message_id == Item.provider_message_id, Attempt.provider_message_id.not_in(ids)),
+            )
+        )
+        if await session.scalar(select(changed.exists())):
+            return PENDING_STATUS
     variants = (
         await session.execute(
             _QUEUED,
             {
                 "source_id": item.provider_message_id,
                 "related": sorted(ids),
+                "followups": sorted(followup_ids),
+                "sender_digest": sender_digest,
+                "recipient_digest": recipient_digest,
                 "ws": status_keys.WHITESPACE,
                 "limit": MAX_STATUS_VARIANTS + 1,
             },
         )
     ).all()
-    if any(
-        sender_route_digest(sender) in (None, sender_digest)
-        and recipient_route_digest(recipient) in (None, recipient_digest)
-        for sender, recipient in variants
-    ):
-        return PENDING_STATUS
+    for sender, recipient, allow_partial in variants:
+        observed_sender = sender_route_digest(sender)
+        observed_recipient = recipient_route_digest(recipient)
+        if observed_sender not in (None, sender_digest) or observed_recipient not in (None, recipient_digest):
+            continue
+        if allow_partial or (observed_sender is not None and observed_recipient is not None):
+            return PENDING_STATUS
     return STATUS_SCAN_LIMIT if len(variants) > MAX_STATUS_VARIANTS else None

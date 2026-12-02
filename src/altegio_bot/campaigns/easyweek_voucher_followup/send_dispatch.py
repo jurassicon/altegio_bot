@@ -908,6 +908,7 @@ async def deliver_claimed(
     send_id: int,
     now: Callable[[], datetime],
     expires_at: datetime | None = None,
+    publish_pause: schedule_cooldown.PublishPause | None = None,
 ) -> tuple[str, str | None, int]:
     """One non-retrying POST after the durable claim; shared by both authorizations."""
     sender_id = await _active_sender_id(session_maker, company_id=company_id, expected_digest=contract.sender_digest)
@@ -954,6 +955,14 @@ async def deliver_claimed(
                         delay = schedule_cooldown.RECHECK_INTERVAL.total_seconds()
                     if delay is not None:
                         cooldown_until = schedule_cooldown.until(received_at, delay)
+                        # The provider-wide deadline must be visible even if this
+                        # worker subsequently waits for its accounting pool.
+                        if publish_pause is not None:
+                            try:
+                                await publish_pause(cooldown_until)
+                            except (SQLAlchemyError, OSError):
+                                # The outcome transaction also writes the same deadline.
+                                logger.warning("could not publish shared pause before recording send=%s", send_id)
                 if answer.outcome == DELIVERY_ACCEPTED and message_id:
                     status, reason = FOLLOWUP_SEND_ACCEPTED, None
                 elif answer.outcome == DELIVERY_REJECTED:

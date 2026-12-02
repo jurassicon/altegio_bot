@@ -3806,6 +3806,8 @@ async def test_reauthorizing_unused_slot_keeps_old_migration_history_on_upgrade_
             before = await schedule_reports(db, batch_id=payload["batch_id"])
         upgraded = _alembic(disposable_database, "upgrade", "head")
         assert upgraded.returncode == 0, upgraded.stderr
+        async with sessions() as db:
+            head_before_downgrade = await db.scalar(text("SELECT version_num FROM alembic_version"))
         # With a single permission c7 can roll back, but the e5 guard refuses
         # to erase it. Neither the revision nor the head index may change.
         refused = _alembic(disposable_database, "downgrade", "d4a1c6b87e03")
@@ -3814,11 +3816,13 @@ async def test_reauthorizing_unused_slot_keeps_old_migration_history_on_upgrade_
             assert await schedule_reports(db, batch_id=payload["batch_id"]) == before
             assert await db.scalar(
                 text("""
-                SELECT version_num = 'c7de1084af92'
+                SELECT version_num = :original_head
+                   AND to_regclass('ix_wa_signed_processed_status_message_keys') IS NOT NULL
                    AND to_regclass('ix_wa_pending_status_message_keys') IS NOT NULL
                    AND to_regclass('ix_wa_pending_delivery_status') IS NULL
                 FROM alembic_version
-            """)
+            """),
+                {"original_head": head_before_downgrade},
             )
         await confirm_delivery(ui_client, payload)
         async with sessions() as db:
@@ -3830,3 +3834,53 @@ async def test_reauthorizing_unused_slot_keeps_old_migration_history_on_upgrade_
             assert await schedule_reports(db, batch_id=payload["batch_id"]) == after
     finally:
         await engine.dispose()
+
+
+async def test_signed_status_history_index_upgrades_existing_inbox_and_rolls_back(disposable_database):
+    import asyncpg
+
+    from altegio_bot.models import whatsapp_status_keys_v1 as keys
+
+    async def migrate(*args):
+        result = await asyncio.to_thread(_alembic, disposable_database, *args)
+        assert result.returncode == 0, result.stderr
+
+    parent, revision = "c7de1084af92", "23dc1f9e7a64"
+    await migrate("upgrade", parent)
+    conn = await asyncpg.connect(disposable_database.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await conn.execute("""
+            INSERT INTO whatsapp_events (dedupe_key, status, inbound_authenticity, payload, query, headers)
+            SELECT s, 'processed', s,
+                '{"entry":[{"changes":[{"value":{"statuses":[{"id":" abc ","status":"failed"}]}}]}]}', '{}', '{}'
+            FROM unnest(ARRAY['signature_verified', 'unverified']) AS s
+        """)
+        # A real cancelled/failed concurrent build may have registered an
+        # invalid index before the revision can be stamped.
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await conn.execute(f"CREATE UNIQUE INDEX CONCURRENTLY {keys.SIGNED_INDEX_NAME} ON whatsapp_events (status)")
+        await migrate("upgrade", revision)
+        oid = await conn.fetchval("SELECT to_regclass($1)::oid", keys.SIGNED_INDEX_NAME)
+        await conn.execute("""
+            INSERT INTO whatsapp_events (dedupe_key, status, inbound_authenticity, payload, query, headers)
+            SELECT 'other-' || n, 'processed', 'signature_verified',
+                   jsonb_build_object('entry', jsonb_build_array(jsonb_build_object('changes', jsonb_build_array(
+                       jsonb_build_object('value', jsonb_build_object('statuses', jsonb_build_array(
+                           jsonb_build_object('id', 'unrelated-' || n, 'status', 'delivered')))))))),
+                   '{}', '{}'
+              FROM generate_series(1, 2000) AS n
+        """)
+        await conn.execute("ANALYZE whatsapp_events")
+        query = f"""SELECT dedupe_key FROM whatsapp_events WHERE {keys.SIGNED_PROCESSED}
+                    AND wa_status_id_keys_v1(payload) && ARRAY[md5('abc')]"""
+        assert await conn.fetchval(query) == "signature_verified"
+        assert keys.SIGNED_INDEX_NAME in "\n".join(row[0] for row in await conn.fetch("EXPLAIN " + query))
+        # A completed build that lost its revision stamp is already usable.
+        await migrate("stamp", parent)
+        await migrate("upgrade", revision)
+        assert await conn.fetchval("SELECT to_regclass($1)::oid", keys.SIGNED_INDEX_NAME) == oid
+        await migrate("downgrade", parent)
+        assert await conn.fetchval("SELECT to_regclass($1) IS NULL", keys.SIGNED_INDEX_NAME)
+        assert await conn.fetchval("SELECT count(*) FROM whatsapp_events") == 2002
+    finally:
+        await conn.close()

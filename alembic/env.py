@@ -7,7 +7,7 @@ from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
-from altegio_bot.models import Base
+from altegio_bot.models import Base, whatsapp_status_keys_v1
 from altegio_bot.settings import settings
 
 config = context.config
@@ -26,7 +26,13 @@ def run_revision_chain() -> None:
         # and downgrade guards, with the final revision's index definition.
         # A refused downgrade rolls back before taking inbox locks. Concurrent
         # index builds in the forward migration keep their own commit boundary.
-        for statement in context.get_context().opts.get("pending_whatsapp_index_ddl", ()):
+        opts = context.get_context().opts
+        pending = opts.get("pending_whatsapp_index_ddl", ())
+        # An interrupted concurrent build may have left its index behind
+        # without stamping its revision. Drop it before its expression function.
+        if opts.get("drop_signed_status_index") or whatsapp_status_keys_v1.DROP_FUNCTION in pending:
+            context.execute(whatsapp_status_keys_v1.DROP_SIGNED_INDEX)
+        for statement in pending:
             context.execute(statement)
 
 

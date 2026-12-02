@@ -6,20 +6,24 @@ from datetime import timedelta
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import VoucherDeliveryClient
+from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, schedule_cooldown
 from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch as scheduler
 from altegio_bot.campaigns.easyweek_voucher_followup.schedule import stop_schedule
 from altegio_bot.easyweek_client import EasyWeekClient
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW
-from altegio_bot.tests.test_easyweek_scheduled_execution import authorize
+from altegio_bot.tests.test_easyweek_scheduled_evidence_order import enqueue
+from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, authorize_next_voucher
 from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as synthetic
 from altegio_bot.tests.test_easyweek_scheduled_read_admission import template_client
+from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _process
 from altegio_bot.workers import easyweek_voucher_followup_worker as worker
 
 
@@ -105,6 +109,142 @@ async def test_one_pool_checkout_timeout_preserves_retry_after(session_maker, en
         assert (rule.stopped_at is not None) == (method == "GET")
         sends = (await session.execute(select(Send.http_status, Send.answered_at, Send.attempt_count))).all()
         assert sends == ([(429, NOW, 1)] if method == "POST" else [])
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_other_pool_cannot_send_while_received_pause_is_being_saved(session_maker, engine, monkeypatch, method):
+    batch, first, _ = await authorize(session_maker)
+    second, second_sender = await next_recipient(session_maker)
+    async with session_maker() as db:
+        schedule_id = await db.scalar(select(Schedule.id).where(Schedule.source_batch_id == batch))
+
+    limited = create_async_engine(
+        engine.url,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=1,
+        connect_args={"server_settings": {"application_name": "test_shared_pause_worker"}},
+    )
+    connections = text("SELECT xact_start FROM pg_stat_activity WHERE application_name = 'test_shared_pause_worker'")
+    first_sessions = async_sessionmaker(limited, expire_on_commit=False)
+    occupied, accounting, timed_out, release = (asyncio.Event() for _ in range(4))
+    pool = limited.sync_engine.pool
+    checkout = pool._do_get
+
+    def observe_checkout():
+        if occupied.is_set():
+            accounting.set()
+        try:
+            return checkout()
+        except PoolTimeout:
+            timed_out.set()
+            raise
+
+    monkeypatch.setattr(pool, "_do_get", observe_checkout)
+
+    async def occupy():
+        async with limited.connect():
+            occupied.set()
+            await release.wait()
+
+    async def throttled(request):
+        async with session_maker() as db:
+            running = (await db.scalars(connections)).all()
+            assert running and all(start is None for start in running)
+        if method == "GET":
+            assert await stop_schedule(session_maker, batch_id=batch, schedule_id=schedule_id, principal="ops")
+        tasks.create_task(occupy())
+        await occupied.wait()
+        return httpx.Response(429, headers={"Retry-After": "3600"})
+
+    try:
+        async with asyncio.timeout(15), AsyncExitStack() as clients, asyncio.TaskGroup() as tasks:
+            if method == "GET":
+                first.templates_obj = await clients.enter_async_context(template_client(throttled))
+            else:
+                first.sender = lambda: meta_sender(throttled)
+            tasks.create_task(scheduler.run_due_once(first_sessions, transports=first, now=lambda: NOW))
+            # This checkout happens *after* the first worker received the response.
+            await accounting.wait()
+            await scheduler.run_due_once(session_maker, transports=second, now=lambda: NOW + timedelta(seconds=1))
+            await timed_out.wait()
+            release.set()
+    finally:
+        await limited.dispose()
+
+    assert second_sender.count == 0
+    async with session_maker() as db:
+        assert (await db.scalars(connections)).all() == []
+        assert (await db.get(Schedule, schedule_id)).cooldown_until == NOW + timedelta(hours=1)
+    assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: NOW + timedelta(hours=1))
+    assert second_sender.count == 1
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_pause_publication_fences_admission_before_commit_and_across_rollback(
+    session_maker, engine, monkeypatch, method
+):
+    batch, first, _ = await authorize(session_maker)
+    second, sender = await next_recipient(session_maker)
+    separate_pool = create_async_engine(engine.url, pool_size=1, max_overflow=0)
+    first_sessions = async_sessionmaker(separate_pool, expire_on_commit=False)
+    async with session_maker() as db:
+        rule = await db.scalar(select(Schedule.id).where(Schedule.source_batch_id == batch))
+
+    written, rollback, retrying, finish_retry = (asyncio.Event() for _ in range(4))
+    attempts = 0
+    extend = schedule_cooldown.extend
+
+    async def interrupt_write(session, schedule_id, deadline):
+        nonlocal attempts
+        assert schedule_id == rule
+        attempts += 1
+        if attempts == 1:
+            await extend(session, schedule_id, deadline)
+            written.set()
+            await rollback.wait()
+            raise OperationalError(None, None, ConnectionResetError("synthetic transaction rollback"))
+        if attempts == 2:
+            # The first transaction is gone. The deadline is still invisible to other sessions.
+            retrying.set()
+            await finish_retry.wait()
+        await extend(session, schedule_id, deadline)
+
+    monkeypatch.setattr(schedule_cooldown, "extend", interrupt_write)
+
+    async def limited(request):
+        if method == "GET":
+            assert await stop_schedule(session_maker, batch_id=batch, schedule_id=rule, principal="ops")
+        return httpx.Response(429, headers={"Retry-After": "3600"})
+
+    async def check_other_worker():
+        async with session_maker() as db:
+            assert (await db.get(Schedule, rule)).cooldown_until is None
+        await scheduler.run_due_once(session_maker, transports=second, now=lambda: NOW + timedelta(seconds=1))
+        assert sender.count == 0
+
+    try:
+        async with asyncio.timeout(15), AsyncExitStack() as clients, asyncio.TaskGroup() as tasks:
+            if method == "GET":
+                first.templates_obj = await clients.enter_async_context(template_client(limited))
+            else:
+                first.sender = lambda: meta_sender(limited)
+            tasks.create_task(scheduler.run_due_once(first_sessions, transports=first, now=lambda: NOW))
+            try:
+                await written.wait()
+                await check_other_worker()
+                rollback.set()
+                await retrying.wait()
+                await check_other_worker()
+            finally:
+                rollback.set()
+                finish_retry.set()
+    finally:
+        await separate_pool.dispose()
+    async with session_maker() as db:
+        assert (await db.get(Schedule, rule)).cooldown_until == NOW + timedelta(hours=1)
+    assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: NOW + timedelta(hours=1))
+    assert sender.count == 1
 
 
 class InterruptedBody(httpx.AsyncByteStream):
@@ -194,3 +334,103 @@ async def test_incomplete_post_response_cannot_claim_acceptance(session_maker, h
         assert row.status == "unknown" and row.attempt_count == 1 and row.provider_message_id is None
         assert row.http_status == http_status and row.answered_at == result_time
     assert calls == ["POST"]
+
+
+@pytest.mark.parametrize("broken_close", [False, True])
+async def test_complete_accepted_body_survives_release_and_binds_failure(session_maker, monkeypatch, broken_close):
+    monkeypatch.setattr(callbacks, "utcnow", lambda: NOW)
+    _, carrier, _ = await authorize(session_maker)
+    message_id = "wamid.complete"
+    content = b'{"messages":[{"id":"wamid.complete"}]}'
+    calls = []
+    stream_events = []
+
+    class CompleteBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield content[:9]
+            yield content[9:]
+            stream_events.append("eof")
+
+        async def aclose(self):
+            stream_events.append("close")
+            if broken_close:
+                raise httpx.CloseError("release failed")
+
+    async def answer(request):
+        calls.append(request.method)
+        event = await enqueue(session_maker, monkeypatch, message_id, "failed")
+        await _process(session_maker, CaptureProvider(), event)
+        return httpx.Response(200, headers={"Content-Length": str(len(content))}, stream=CompleteBody())
+
+    carrier.sender = lambda: meta_sender(answer)
+    assert await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    _, subsequent, sender = await authorize_next_voucher(session_maker)
+    assert await scheduler.run_due_once(session_maker, transports=subsequent, now=lambda: NOW + timedelta(seconds=1))
+    async with session_maker() as db:
+        assert (await db.execute(select(Send.status, Send.provider_message_id, Send.attempt_count))).all() == [
+            ("failed", message_id, 1)
+        ]
+    assert calls == ["POST"] and sender.count == 0
+    assert stream_events == ["eof", "close"]
+
+
+@pytest.mark.parametrize(
+    ("body", "extra_octets"),
+    [(b'{"messages":[{"id":"wamid.prefix"}]}', 7), (b'{"messages":[{}]}', 0)],
+)
+async def test_only_complete_and_attributable_200_can_be_accepted(session_maker, body, extra_octets):
+    _, carrier, _ = await authorize(session_maker)
+    calls = []
+
+    class ReceivedBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield body
+
+    def answer(request):
+        calls.append(request.method)
+        return httpx.Response(200, headers={"Content-Length": str(len(body) + extra_octets)}, stream=ReceivedBody())
+
+    carrier.sender = lambda: meta_sender(answer)
+    assert await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    async with session_maker() as db:
+        assert (
+            await db.execute(select(Send.status, Send.http_status, Send.provider_message_id, Send.attempt_count))
+        ).one() == ("unknown", 200, None, 1)
+    assert calls == ["POST"]
+
+
+@pytest.mark.parametrize(
+    ("header", "broken_close", "seconds"), [(None, True, 300), (None, False, 300), ("3600", True, 3600)]
+)
+async def test_template_429_publishes_fallback_before_closing(session_maker, header, broken_close, seconds):
+    batch, first, first_sender = await authorize(session_maker)
+    second, next_sender = await next_recipient(session_maker)
+    deadline = NOW + timedelta(seconds=seconds)
+    seen_at_close = []
+
+    class ThrottledBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"{}"
+
+        async def aclose(self):
+            async with session_maker() as db:
+                seen_at_close.append(
+                    await db.scalar(select(Schedule.cooldown_until).where(Schedule.source_batch_id == batch))
+                )
+            if broken_close:
+                raise httpx.CloseError("release failed")
+
+    def answer(request):
+        return httpx.Response(429, headers={"Retry-After": header} if header else {}, stream=ThrottledBody())
+
+    async with template_client(answer) as first.templates_obj:
+        assert await scheduler.run_due_once(session_maker, transports=first, now=lambda: NOW)
+    assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: NOW + timedelta(seconds=1))
+    assert seen_at_close == [deadline]
+    assert first_sender.count == next_sender.count == 0
+    # Stop the first schedule so that the next eligible tick visits the independent customer.
+    async with session_maker() as db:
+        first_id = await db.scalar(select(Schedule.id).where(Schedule.source_batch_id == batch))
+    await stop_schedule(session_maker, batch_id=batch, schedule_id=first_id, principal="ops")
+    assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: deadline)
+    assert next_sender.count == 1
