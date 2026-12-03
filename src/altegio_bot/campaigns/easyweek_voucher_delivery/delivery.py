@@ -29,6 +29,7 @@ does not re-open the send, because the ledger allows one attempt per lifetime.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import zlib
@@ -68,6 +69,21 @@ _PROVEN_REJECTION_STATUSES: Final = frozenset({400, 401, 403, 404, 422})
 _REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
 
 _DEFAULT_TIMEOUT: Final = httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0)
+
+
+class DeliveryInterrupted(BaseException):
+    """A cancellation arrived after the provider had already answered.
+
+    The status line is a fact by then, and so is the moment it was read. The
+    cancellation still belongs to the caller, so it travels with the outcome
+    instead of replacing it: the ledger records what is known, and only then
+    does the cancellation continue on its way.
+    """
+
+    def __init__(self, outcome: "DeliveryOutcome", cancellation: BaseException) -> None:
+        super().__init__("scheduled send cancelled after its response headers")
+        self.outcome = outcome
+        self.cancellation = cancellation
 
 
 class _BodyWithDeferredClose(httpx.AsyncByteStream):
@@ -301,6 +317,19 @@ class VoucherDeliveryClient:
                     await response.aread()
             else:
                 response = await self._client.post(url, headers=headers, json=payload)
+        except asyncio.CancelledError as stop:
+            if status is None:
+                # Nothing was answered yet, so there is nothing to record.
+                raise
+            # The status line was read. Hand it to the caller with the
+            # cancellation so the one spent attempt keeps its known facts, and
+            # let the transport be closed by whoever owns the cleanup.
+            logger.error("easyweek_voucher_delivery: send cancelled after status=%s — outcome UNKNOWN", status)
+            self._response_cleanup.push_async_callback(response.aclose)
+            raise DeliveryInterrupted(
+                DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_UNREADABLE, http_status=status),
+                stop,
+            ) from stop
         except httpx.TimeoutException:
             # The request may have been delivered and the answer lost.
             logger.error("easyweek_voucher_delivery: send timed out — outcome UNKNOWN, no retry")

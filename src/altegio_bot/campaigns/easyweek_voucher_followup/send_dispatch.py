@@ -56,6 +56,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import (
     DELIVERY_ACCEPTED,
     DELIVERY_REJECTED,
+    DeliveryInterrupted,
     VoucherDeliveryClient,
 )
 from altegio_bot.campaigns.easyweek_voucher_followup import preview as preview_module
@@ -923,7 +924,7 @@ async def deliver_claimed(
     status, reason, requests = FOLLOWUP_SEND_UNKNOWN, SENDER_UNPROVEN, 0
     message_id = http_status = None
     received_at = cooldown_until = None
-    interrupted: asyncio.CancelledError | None = None
+    interrupted: BaseException | None = None
     sender_context = contextlib.AsyncExitStack()
     try:
         if sender_id is not None:
@@ -964,6 +965,12 @@ async def deliver_claimed(
                         language=contract.template_language,
                         params=verdict.params(),
                     )
+            except DeliveryInterrupted as stop:
+                # Cancelled while the body was still arriving. The status line
+                # and the moment it was read are facts of the one spent
+                # attempt; the cancellation continues after they are durable.
+                answer, interrupted = stop.outcome, stop.cancellation
+                logger.warning("followup transport was cancelled after answering send=%s", send_id)
             except Exception:  # noqa: BLE001 - a transport exception may follow transmission
                 logger.warning("followup transport returned no result for send=%s", send_id)
 

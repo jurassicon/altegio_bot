@@ -283,13 +283,17 @@ async def _resolve(
         elif moment >= work.until:
             _finish(position, "expired", reason, moment)
         elif state == "waiting":
-            next_check = max(resume_at or moment, cooldown_until or moment)
-            if next_check <= moment and not unresolved_pause:
-                # Nothing names when this becomes checkable again. A shared
-                # pause whose instruction is not readable yet does: as soon as
-                # it is, which is why it keeps the position due instead.
+            # A deadline that has already passed is not an absence of one. The
+            # reader can be finished with it — closing a throttled client takes
+            # as long as it takes — and then this position is checkable again
+            # at once, inside its original window. Only when nothing names a
+            # moment at all, and no outstanding publication will, is a recheck
+            # interval the honest answer.
+            known = [moment for moment in (resume_at, cooldown_until) if moment is not None]
+            next_check = max(known) if known else None
+            if next_check is None and not unresolved_pause:
                 next_check = moment + RECHECK_INTERVAL
-            _finish(position, state, reason, moment, min(work.until, max(next_check, moment)))
+            _finish(position, state, reason, moment, min(work.until, max(next_check or moment, moment)))
         else:
             _finish(position, state, reason, moment)
 
@@ -508,7 +512,9 @@ async def _run_work(
                     remember_retry(RECHECK_INTERVAL.total_seconds())
             else:
                 state = "waiting"
-                if cooldown is None:
+                if cooldown is None and verdict.retry_after_seconds > 0:
+                    # A non-positive delay names no future moment, so it is not
+                    # a deadline this position can resume from.
                     remember_retry(verdict.retry_after_seconds)
         elif verdict.unknown or cooldown or reason in {ids.CONSENT_PENDING_INBOUND, ids.TEMPLATE_UNPROVEN}:
             state = "waiting"

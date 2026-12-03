@@ -16,6 +16,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from altegio_bot.campaigns.easyweek_voucher_delivery import delivery
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import VoucherDeliveryClient
 from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, schedule_cooldown
 from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch as scheduler
@@ -24,6 +25,7 @@ from altegio_bot.easyweek_client import EasyWeekClient
 from altegio_bot.models.models import EasyWeekVoucherFollowupPause as Pause
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
+from altegio_bot.ops import voucher_followup as followup_ops
 from altegio_bot.ops import voucher_followup as ops
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW
 from altegio_bot.tests.test_easyweek_scheduled_evidence_order import enqueue
@@ -610,3 +612,92 @@ async def test_cancellation_while_saving_the_pause_keeps_the_whole_observed_answ
     else:
         assert (position["http_status"], position["http_response_at"]) == (answered, "2026-10-01T12:00:00+02:00")
         assert f"HTTP {answered} · 2026-10-01T12:00:00+02:00" in report["schedules_html"]
+
+
+@pytest.mark.parametrize("answered", ["200_incomplete", "503_no_delay", "before_headers"])
+async def test_cancellation_after_the_status_line_keeps_the_known_answer(
+    session_maker, monkeypatch, ui_client, answered
+):
+    """A cancellation while the body is still arriving cannot erase the answer.
+
+    The status line and the moment it was read belong to the one spent attempt.
+    Without a proven message ID the outcome is unknown either way, the POST is
+    never repeated, and the cancellation still reaches the caller once those
+    facts are durable. A cancellation before any answer has nothing to keep.
+    """
+    batch, carrier, _ = await authorize(session_maker)
+    answered_headers, reading, stalled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    requests = []
+    body = b'{"messages":[{"id":"wamid.cancelled"}]}'
+
+    # The status line is parsed before the body is iterated, so this is the
+    # proof that the answer is known and its body is still outstanding.
+    iterate = delivery._BodyWithDeferredClose.__aiter__
+
+    def observed(self):
+        reading.set()
+        return iterate(self)
+
+    monkeypatch.setattr(delivery._BodyWithDeferredClose, "__aiter__", observed)
+
+    async def respond(reader, writer):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode("ascii").split("\r\n")
+        headers = dict(line.lower().split(": ", 1) for line in head[1:] if line)
+        await reader.readexactly(int(headers["content-length"]))
+        requests.append(head[0].split()[0])
+        if answered != "before_headers":
+            status = "200 OK" if answered == "200_incomplete" else "503 Service Unavailable"
+            writer.write(
+                f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + body[:10]
+            )
+            await writer.drain()
+        answered_headers.set()
+        await stalled.wait()
+        writer.close()
+
+    async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
+        endpoint = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        carrier.sender = lambda: VoucherDeliveryClient(access_token="test", graph_url=endpoint, api_version="v19.0")
+        with respx.mock() as router:
+            router.post(url__startswith=endpoint + "/").pass_through()
+            task = asyncio.create_task(scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW))
+            try:
+                async with asyncio.timeout(20):
+                    await (answered_headers if answered == "before_headers" else reading).wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            finally:
+                stalled.set()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    assert requests == ["POST"]
+    async with session_maker() as db:
+        before = (await db.execute(select(Send.status, Send.http_status, Send.attempt_count))).one()
+    known = None if answered == "before_headers" else int(answered.split("_")[0])
+    assert before._tuple() == (("claimed" if known is None else "unknown"), known, 1)
+
+    # Recovery never repeats the POST and leaves an honest unknown outcome.
+    await scheduler.recover_stale_claims(session_maker, now=NOW + timedelta(minutes=11))
+    assert not await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW + timedelta(minutes=11))
+    assert requests == ["POST"]
+    async with session_maker() as db:
+        row = (await db.execute(select(Send))).scalar_one()
+        pause = await db.scalar(select(func.max(Pause.cooldown_until)))
+        schedule_pause = await db.scalar(select(func.max(Schedule.cooldown_until)))
+    assert (row.status, row.http_status, row.attempt_count, row.provider_message_id) == ("unknown", known, 1, None)
+    assert (row.answered_at is not None) == (known is not None)
+    assert pause is None and schedule_pause is None
+
+    monkeypatch.setattr(followup_ops, "SessionLocal", session_maker)
+    response = await ui_client.get(
+        f"/ops/voucher-mailings/{batch}/followup/status", headers={"X-Ops-Schedule-View": "1"}
+    )
+    assert response.is_success
+    (schedule,) = response.json()["schedules"]
+    (reported,) = schedule["rows"]
+    assert (reported["status"], reported["attempts"]) == ("attempted", 1)
+    assert schedule["attempts"] == 1

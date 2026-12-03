@@ -10,11 +10,13 @@ import pytest
 from sqlalchemy import select
 
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import DELIVERY_UNKNOWN, DeliveryOutcome
+from altegio_bot.campaigns.easyweek_voucher_followup import identity as ids
 from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch as scheduler
 from altegio_bot.campaigns.easyweek_voucher_followup.schedule import stop_schedule
 from altegio_bot.easyweek_client import EasyWeekClient
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
 from altegio_bot.models.models import EasyWeekVoucherFollowupScheduleItem as Position
+from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
 from altegio_bot.scripts.clone_meta_templates_for_location import MetaTemplateClient
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW, approved_meta_templates, person
 from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import CountingSender
@@ -280,3 +282,67 @@ async def test_long_delay_is_anchored_to_the_response_before_reader_closes(sessi
         assert await session.scalar(select(Schedule.cooldown_until)) == expected
         assert await session.scalar(select(Position.next_check_at)) == expected
     assert deadlines_at_close == [expected] and calls == ["GET"] and sender.count == 0
+
+
+@pytest.mark.parametrize("resumed_at", [4, 30])
+@pytest.mark.parametrize("closed_after", [1, 3])
+async def test_an_expired_retry_after_stays_available_inside_its_own_window(session_maker, closed_after, resumed_at):
+    """Thirty seconds of window, a two second pause, and a slow client close.
+
+    A deadline that has already passed by the time the reader is finished is not
+    an absence of one: the position is checkable again at once, inside its
+    original window. Treating it as "nothing is known" deferred it five minutes
+    and a thirty second window expired with the attempt unspent.
+    """
+    anchor = NOW - timedelta(days=29) + timedelta(seconds=30)
+    _, carrier, sender = await authorize(session_maker, slots=[{"state": "delivered", "attempted_at": anchor}], end=29)
+    until = NOW + timedelta(seconds=30)
+    clock = NOW
+    calls = []
+
+    def throttled(request):
+        calls.append(request.method)
+        return httpx.Response(429, headers={"Retry-After": "2"})
+
+    @asynccontextmanager
+    async def closing_reader():
+        nonlocal clock
+        yield carrier.reader_obj
+        clock = NOW + timedelta(seconds=closed_after)
+
+    carrier.reader = closing_reader
+    async with template_client(throttled) as carrier.templates_obj:
+        assert await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: clock)
+    assert calls == ["GET"] and sender.count == 0
+    resume = NOW + timedelta(seconds=max(2, closed_after))
+    async with session_maker() as db:
+        paused = (await db.execute(select(Position.status, Position.reason_code, Position.next_check_at))).one()
+    assert paused._tuple() == ("waiting", ids.TEMPLATE_UNPROVEN, resume)
+
+    # Nothing may go to a provider before the deadline the response named.
+    del carrier.reader
+    listed = []
+
+    def approved(request):
+        listed.append(request.method)
+        return httpx.Response(200, json={"data": approved_meta_templates()})
+
+    async with template_client(approved) as healthy:
+        carrier.templates_obj = healthy
+        await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW + timedelta(seconds=1))
+        assert listed == [] and sender.count == 0
+        progressed = await scheduler.run_due_once(
+            session_maker, transports=carrier, now=lambda: NOW + timedelta(seconds=resumed_at)
+        )
+    assert progressed
+    async with session_maker() as db:
+        final = (await db.execute(select(Position.status, Position.reason_code))).one()
+        spent = [row._tuple() for row in await db.execute(select(Send.status, Send.attempt_count))]
+    if resumed_at == 30:
+        # The right edge of the window is exclusive.
+        assert sender.count == 0 and spent == []
+        assert final._tuple() == ("expired", ids.TEMPLATE_UNPROVEN)
+    else:
+        assert sender.count == 1 and spent == [("accepted", 1)]
+        assert final._tuple() == ("attempted", None)
+    assert until == NOW + timedelta(seconds=30)

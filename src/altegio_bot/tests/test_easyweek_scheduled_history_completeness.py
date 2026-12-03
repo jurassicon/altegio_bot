@@ -4,7 +4,7 @@ import asyncio
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, func, select, text
 from sqlalchemy.engine import Engine
 
 from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, historical_primary_failures, scheduled_dispatch
@@ -426,7 +426,7 @@ async def test_history_budget_is_shared_across_a_recipient_s_prior_messages(
     signed_repeats = historical_primary_failures._signed_repeats
     projection_rows = historical_primary_failures._projection_rows
 
-    async def count_loaded(session, facts):
+    async def count_loaded(*args):
         loaded = []
 
         def record_load(obj, context):
@@ -434,7 +434,7 @@ async def test_history_budget_is_shared_across_a_recipient_s_prior_messages(
 
         event.listen(WhatsAppEvent, "load", record_load)
         try:
-            return await signed_repeats(session, facts)
+            return await signed_repeats(*args)
         finally:
             event.remove(WhatsAppEvent, "load", record_load)
             load_counts.append(len(loaded))
@@ -468,4 +468,177 @@ async def test_mixed_envelopes_only_charge_each_message_for_its_own_evidence(
                 session_maker, monkeypatch, [(message, "sent"), ("wamid.another", "delivered")], version
             )
     monkeypatch.setattr(historical_primary_failures, "MAX_HISTORICAL_FACTS", budget)
+    await _next(session_maker, PERMANENT, ui_client, monkeypatch)
+
+
+async def _extra_projection(db, message):
+    """Another transaction stores one more unverified fact about this message."""
+    async with db.begin() as session:
+        row = await session.scalar(
+            select(Callback).where(Callback.provider_message_id == message).order_by(Callback.id).limit(1)
+        )
+        skip = {"id", "created_at", "updated_at", "fact_key", "event_at"}
+        clone = Callback(**{c.name: getattr(row, c.name) for c in Callback.__table__.columns if c.name not in skip})
+        clone.fact_key = "race" + row.fact_key[4:]
+        clone.event_at = row.event_at - timedelta(seconds=900)
+        session.add(clone)
+
+
+@pytest.mark.parametrize("arrives", ["before_the_sample", "between_the_reads"])
+@pytest.mark.parametrize("own_history", ["readable", "too_long"])
+async def test_a_projection_stored_between_the_two_reads_cannot_discard_another_history(
+    session_maker, monkeypatch, ui_client, arrives, own_history
+):
+    """At the limit, one unrelated fact must not unprove somebody else's veto.
+
+    The claim reads this in READ COMMITTED while holding its locks, so another
+    transaction can store a projection between the compact sample that decides
+    which histories are worth reading and the read that fetches them. Fetching
+    the predicate again let that unrelated row push the transfer over the
+    budget, and the independently provable permanent failure went with it. A
+    history that does not fit on its own is still uncertain either way.
+    """
+    budget = 8
+    monkeypatch.setattr(historical_primary_failures, "MAX_HISTORICAL_FACTS", budget)
+    quiet, veto = await _two_earlier_vouchers(session_maker, "followup")
+    claiming, landed, stored = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def arrives_while_the_claim_waits():
+        with monkeypatch.context() as patch:
+            _pre_upgrade_inbox(patch)
+            for index in range(budget - 1):
+                await _receipt(
+                    session_maker,
+                    patch,
+                    "failed",
+                    message=quiet,
+                    signed=False,
+                    code=131000,
+                    at=NOW - timedelta(seconds=index + 1),
+                    version=index,
+                )
+            for index in range(budget + 1 if own_history == "too_long" else 1):
+                await _receipt(
+                    session_maker,
+                    patch,
+                    "failed",
+                    message=veto,
+                    signed=False,
+                    code=131026,
+                    at=NOW - timedelta(seconds=index + 1),
+                    version=index,
+                )
+            # The one exact signed repeat, on the oldest of the veto's own facts.
+            await _receipt(
+                session_maker, patch, "failed", message=veto, code=131026, at=NOW - timedelta(seconds=1), version=99
+            )
+        if arrives == "before_the_sample":
+            await _extra_projection(session_maker, quiet)
+        landed.set()
+
+    def around_the_claim(connection, cursor, statement, params, context, many):
+        # The claim is the first non-probing admission lock of the pass.
+        if "pg_advisory_xact_lock" in statement and not claiming.is_set():
+            claiming.set()
+            connection.connection.dbapi_connection.run_async(lambda driver: arrives_while_the_claim_waits())
+        compact = "easyweek_voucher_followup_callbacks.meta_error_code" in statement and "IN (" not in statement
+        if arrives == "between_the_reads" and compact and landed.is_set() and not stored.is_set():
+            stored.set()
+            connection.connection.dbapi_connection.run_async(lambda driver: _extra_projection(session_maker, quiet))
+
+    event.listen(Engine, "after_cursor_execute", around_the_claim)
+    try:
+        await _next(session_maker, UNCERTAIN if own_history == "too_long" else PERMANENT, ui_client, monkeypatch)
+    finally:
+        event.remove(Engine, "after_cursor_execute", around_the_claim)
+    assert landed.is_set() and stored.is_set() == (arrives == "between_the_reads")
+
+
+async def _three_previous_followups(sessions, ids):
+    """Three prior follow-ups of the same customer, with exactly these message IDs."""
+    await _ready(sessions, slots=[{"state": "delivered"}])
+    for offset, message in enumerate(ids, start=2):
+        batch, _ = await seed_source_batch(
+            sessions,
+            slots=[{"state": "delivered", "reuse_card": True, "booking_uuid": person(40 + offset)["booking_uuid"]}],
+            period_start=PERIOD_START - timedelta(days=31 * offset),
+            period_end=PERIOD_END - timedelta(days=31 * offset),
+        )
+        _, carrier, sender = await authorize(sessions, batch_id=batch)
+        sender.answers = [accepted(message)]
+        assert await scheduled_dispatch.run_due_once(sessions, transports=carrier, now=lambda: NOW)
+        assert sender.count == 1
+
+
+@pytest.mark.parametrize("records", ["projection", "journal"])
+@pytest.mark.parametrize("veto_first", [True, False])
+async def test_the_readable_history_of_a_provable_veto_is_chosen_whichever_id_it_is(
+    session_maker, monkeypatch, ui_client, records, veto_first
+):
+    """Three prior vouchers overflow the shared lookup; one of them can be read.
+
+    Local projections of 171/171/171 and signed journals of 341/86/86 both
+    exceed the budget together, and in both the exact signed 131026 sits on an
+    ID whose own history fits. Asking whether a history fits an equal share, and
+    then granting one guessed favourite a full probe, made the answer depend on
+    which identifier happened to sort first — and a decoy with the same
+    permanent code and no signed envelope at all won that comparison.
+    """
+    veto = "wamid.a.veto" if veto_first else "wamid.z.veto"
+    decoy = "wamid.z.decoy" if veto_first else "wamid.a.decoy"
+    large = "wamid.m.large"
+    await _three_previous_followups(session_maker, (veto, decoy, large))
+    with monkeypatch.context() as patch:
+        _pre_upgrade_inbox(patch)
+        if records == "projection":
+            for message, code in ((veto, 131026), (decoy, 131026), (large, 131000)):
+                for index in range(171):
+                    await _receipt(
+                        session_maker,
+                        patch,
+                        "failed",
+                        message=message,
+                        signed=False,
+                        code=code,
+                        at=NOW - timedelta(seconds=index + 1),
+                        version=index,
+                    )
+            await _receipt(
+                session_maker, patch, "failed", message=veto, code=131026, at=NOW - timedelta(seconds=1), version=500
+            )
+        else:
+            for message, code in ((veto, 131026), (decoy, 131026), (large, 131000)):
+                await _receipt(session_maker, patch, "failed", message=message, signed=False, code=code)
+            await _receipt(session_maker, patch, "failed", message=veto, code=131026, version=500)
+            for message, envelopes in ((veto, 85), (decoy, 86), (large, 341)):
+                for index in range(envelopes):
+                    await _receipt(session_maker, patch, "sent", message=message, version=index)
+    async with session_maker() as db:
+        journals = dict(
+            (
+                await db.execute(
+                    text(
+                        "SELECT m, (SELECT count(*) FROM whatsapp_events WHERE "
+                        + keys.SIGNED_PROCESSED
+                        + " AND wa_status_id_keys_v1(payload) && ARRAY[md5(m)]) "
+                        "FROM unnest(CAST(:ids AS text[])) AS m"
+                    ),
+                    {"ids": [veto, decoy, large]},
+                )
+            ).all()
+        )
+        facts = dict(
+            (
+                await db.execute(
+                    select(Callback.provider_message_id, func.count()).group_by(Callback.provider_message_id)
+                )
+            ).all()
+        )
+    if records == "projection":
+        # The signed repeat is the same fact, so it upgrades nothing and adds
+        # no row: three histories of 171 unverified projections each.
+        assert [facts[m] for m in (veto, decoy, large)] == [171, 171, 171]
+        assert [journals[m] for m in (veto, decoy, large)] == [1, 0, 0]
+    else:
+        assert [journals[m] for m in (veto, decoy, large)] == [86, 86, 341]
     await _next(session_maker, PERMANENT, ui_client, monkeypatch)

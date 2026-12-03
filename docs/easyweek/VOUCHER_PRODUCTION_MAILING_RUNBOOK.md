@@ -2230,7 +2230,11 @@ outstanding and no deadline is readable yet, the deferral is not an
 instruction: those positions keep the time they were already due at, so the
 deadline the provider actually sent is honoured from its own moment. A position
 deferred like this can therefore be selected two seconds later if that is what
-the response said. A five-minute delay in the check cannot release a GET or POST
+the response said. A deadline that has already passed by the time the reader is
+finished with the client behaves the same way: the position is checkable by the
+next pass, inside its original window, whose closing time stays exclusive. A
+delay of zero or a past date names no moment, so those keep the ordinary
+five-minute recheck. A five-minute delay in the check cannot release a GET or POST
 while the provider's deadline is still unknown. When the writer records the
 deadline and closes its registration, a competing worker checks that deadline
 before starting its request. If both sessions disconnect,
@@ -2256,8 +2260,12 @@ continues and a later reservation sweeps it, while a failure to close the
 registration or to publish a received deadline still stops the pass.
 A task cancelled while the shared pause is being written still records the
 deadline, the HTTP status the provider returned, the time it was read and the
-one spent attempt; only that local write may repeat. A request that produced no
-answer records no status and no deadline, and its outcome stays unknown.
+one spent attempt; only that local write may repeat. A cancellation after the
+status line and before the body is complete keeps the same facts, including for
+an interrupted 200 and a 503 with no delay. Without a proven message ID the
+outcome stays unknown, the POST is never repeated, and Ops and its JSON show
+one spent attempt with that HTTP status after recovery. A request that produced
+no answer records no status and no deadline, and its outcome stays unknown.
 The schedule's **Ответ Meta** column shows the recorded HTTP status and the time
 of the response in Karlsruhe. After a timeout without a response, the status
 JSON returns null for both `http_status` and `http_response_at`.
@@ -2329,8 +2337,20 @@ limit of 256 full webhook payloads across the messages it checks. A webhook
 covering several messages uses one payload slot. On overflow, a webhook
 reporting only `sent` for the message under review counts toward its history
 and its retention can be checked by ID. Delivery for a different message in
-the same webhook is considered only for that message. The executor prioritises
-evidence of a permanent failure.
+the same webhook is considered only for that message. The one payload limit
+also covers the proof of which callback stamped a delivered or read counter,
+and each webhook is read once; retention after it was read does not unprove it.
+The executor prioritises evidence of a permanent failure, and asks whether a
+history fits the whole limit rather than an equal share of it, sampling each
+readable history on its own. When the limit cannot hold all of them, it reads
+the one a retained signed webhook can speak for: a permanent code in a stored
+projection is only a hint until a signed webhook names that exact message. The
+decision therefore does not depend on which identifier sorts first. Full
+projections are fetched by the identifiers the compact sample chose, so a fact
+another transaction stores between the two reads neither discards another
+message's provable veto nor turns it into an uncertain one. Statuses are
+compared as the webhook handler normalises them, so case and ordinary or
+Unicode spacing cannot change a decision.
 When the remaining budget cannot establish an outcome, Ops reports an uncertain
 failure unless another message supplies a proven veto.
 If an inbox envelope is retained away between selecting the journal IDs and

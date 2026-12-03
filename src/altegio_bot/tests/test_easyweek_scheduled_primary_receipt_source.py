@@ -3,11 +3,17 @@
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import Engine
 
-from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch, scheduled_failures
+from altegio_bot.campaigns.easyweek_voucher_followup import (
+    historical_primary_failures,
+    scheduled_dispatch,
+    scheduled_failures,
+)
 from altegio_bot.campaigns.easyweek_voucher_production import delivery_evidence, ledger
+from altegio_bot.models import whatsapp_status_keys_v1 as keys
 from altegio_bot.models.models import EasyWeekVoucherProductionBatchItem as Item
 from altegio_bot.models.models import EasyWeekVoucherProductionDeliveryFailure as Failure
 from altegio_bot.models.models import WhatsAppEvent
@@ -24,6 +30,7 @@ from altegio_bot.tests.easyweek_voucher_followup_fixtures import (
 from altegio_bot.tests.test_easyweek_scheduled_evidence_order import enqueue
 from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, reports
 from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as synthetic
+from altegio_bot.tests.test_easyweek_scheduled_history_completeness import _receipt
 from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _process
 
 
@@ -229,3 +236,69 @@ async def test_known_irrelevant_primary_callback_does_not_clear_other_evidence(s
     assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
     assert (await reports(session_maker))[0] == [("waiting", "followup_delivery_failure_uncertain")]
     assert sender.count == 0
+
+
+@pytest.mark.parametrize("retained", [True, False])
+async def test_one_payload_budget_covers_the_whole_primary_failure_check(
+    session_maker, monkeypatch, ui_client, retained
+):
+    """Two hundred and fifty six envelopes, and one check that reads each once.
+
+    Proving that a delivered counter was stamped by an unrelated callback reads
+    the envelope that stamped it, which is as much a full payload as any the
+    journal lookup reads. Counted apart, the two reads together exceeded the
+    budget and fetched the same envelope twice — and a retention between them
+    discarded evidence this check had already read.
+    """
+    batch, carrier, sender = await authorize(session_maker)
+    message_id = await prior_primary(session_maker, monkeypatch, 131026)
+    # A signed delivery to somebody else stamped the counter of this message.
+    delivery = await _receipt(
+        session_maker, monkeypatch, "delivered", message=message_id, recipient=person(2)["phone"], version=900
+    )
+    for version in range(254):
+        await _receipt(session_maker, monkeypatch, "sent", message=message_id, version=version)
+    async with session_maker() as db:
+        envelopes = await db.scalar(
+            select(func.count())
+            .select_from(WhatsAppEvent)
+            .where(text(keys.SIGNED_PROCESSED), text("wa_status_id_keys_v1(payload) && ARRAY[md5(:id)]")),
+            {"id": message_id},
+        )
+        assert envelopes == historical_primary_failures.MAX_HISTORICAL_FACTS
+
+    loaded, payload_reads = [], []
+    checked = historical_primary_failures.verified_primary_failures
+
+    async def retire(db, event_id):
+        # A raw delete, so this fixture's own cleanup is not one of the
+        # payload reads being counted.
+        async with db.begin() as session:
+            await session.execute(delete(WhatsAppEvent).where(WhatsAppEvent.id == event_id))
+
+    def record_load(obj, context):
+        loaded.append(obj.id)
+
+    def between_the_reads(connection, cursor, statement, params, context, many):
+        if "FROM whatsapp_events" in statement and "whatsapp_events.id IN" in statement:
+            payload_reads.append(statement)
+            if not retained and len(payload_reads) == 1:
+                connection.connection.dbapi_connection.run_async(lambda driver: retire(session_maker, delivery))
+
+    async def counted(*args):
+        event.listen(WhatsAppEvent, "load", record_load)
+        event.listen(Engine, "after_cursor_execute", between_the_reads)
+        try:
+            return await checked(*args)
+        finally:
+            event.remove(WhatsAppEvent, "load", record_load)
+            event.remove(Engine, "after_cursor_execute", between_the_reads)
+
+    monkeypatch.setattr(scheduled_failures, "verified_primary_failures", counted)
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    await assert_report(
+        session_maker, monkeypatch, ui_client, batch, sender, "excluded", "followup_serious_delivery_failure"
+    )
+    assert 0 < len(loaded) <= historical_primary_failures.MAX_HISTORICAL_FACTS
+    assert len(loaded) == len(set(loaded))
+    assert len(payload_reads) == 1

@@ -681,9 +681,27 @@ The executor checks the provenance of the positive before interpreting the
 conflict flag on the old failure.
 
 Each historical lookup can fetch up to 256 full projection rows and up to
-256 signed webhook payloads across the selected messages. On overflow, it
-uses compact event identifiers to select complete histories, giving priority
-to evidence of a permanent failure. An envelope shared by several messages is
+256 signed webhook payloads across the selected messages, and the payload
+budget covers the WHOLE check: the journal lookup and the proof of which
+callback stamped a delivered or read counter share it, and each envelope is
+read at most once. Counted apart they together exceeded it and fetched the same
+envelope twice. A retention after an envelope has been read does not unprove
+what was read. On overflow, it uses compact event identifiers to select
+complete histories, giving priority to evidence of a permanent failure.
+Whether a history is complete is asked of the whole budget rather than of an
+equal share of it, in one bounded compact statement, and each readable history
+is then sampled on its own — a single shared sample is truncated at its own
+bound as soon as two histories are large, and a truncated sample can cost none
+of them. When the budget cannot hold every readable history, the one a retained
+signed envelope can actually speak for is read, because a permanent code in a
+stored projection proves nothing by itself; so the verdict does not depend on
+identifier order. The full projections are then fetched by the identifiers that
+compact sample chose, which is what keeps a projection another transaction
+stores between the two reads from discarding a history that was independently
+provable when it was sampled, and means no extra full row is read to discover
+an overflow. A status is compared as the webhook handler normalises it, trimmed
+and lowercased against the handler's own handled set, so the same bytes decide
+the same way on both sides of that boundary. An envelope shared by several messages is
 fetched once. An envelope reporting only `sent` for the message under review
 still counts toward the size of that message's history. Its identifier suffices
 to check retention on overflow, even if it reports delivery for a different ID.
@@ -736,7 +754,12 @@ While a response is outstanding, loss of one backend holds other admissions.
 Holding an admission is not an instruction: until a provider has named a
 deadline, a position deferred this way keeps the time it was already due at, so
 the received deadline is honoured from its own moment rather than from a
-provisional recheck. Loss of both starts a recovery interval on the first
+provisional recheck. A deadline that has already passed is not an absence of
+one either. Closing a throttled client takes as long as it takes, and a two
+second pause which expired meanwhile leaves the position checkable by the next
+pass, inside its original window and against its own exclusive end. Only when
+nothing has named a moment — a delay of zero or none among them — is a recheck
+interval the honest answer. Loss of both starts a recovery interval on the first
 database observation.
 A live executor renews this opportunity while it can reach PostgreSQL.
 Recovery requires continuous observations on the same PostgreSQL instance,
@@ -770,8 +793,13 @@ publishing a received deadline still stop the pass if they cannot be written.
 A cancellation that arrives while the shared pause is being saved does not
 discard the rest of the answer: the deadline, the observed HTTP status, its
 response time and the one attempt are all durable before the cancellation
-leaves, and only the local write repeats. A request with no answer keeps no
-status and no deadline.
+leaves, and only the local write repeats. The same holds for a cancellation
+that arrives after the status line and before the body is complete, including
+an interrupted 200 and a 503 with no delay: the status the provider returned
+and the moment it was read belong to the spent attempt, the outcome stays
+unknown without a proven message ID, the POST is never repeated, and the
+cancellation continues to the caller once those facts are durable. A request
+with no answer at all keeps no status and no deadline.
 A scheduled Meta template GET returning 429 without a usable waiting time
 publishes the five-minute fallback at receipt. A complete message response
 is recorded before releasing its HTTP stream. The scheduled POST accepts
