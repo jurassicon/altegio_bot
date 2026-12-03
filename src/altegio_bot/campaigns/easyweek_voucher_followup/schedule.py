@@ -99,6 +99,10 @@ async def schedule_reports(session: AsyncSession, *, batch_id: int) -> list[dict
             Send.status,
             Send.attempt_count,
             Send.reason_code,
+            Send.http_status,
+            # answered_at can also mark a locally recorded transport failure.
+            # Only expose it as the time of an HTTP reply when a status was received.
+            case((Send.http_status.is_not(None), Send.answered_at)),
             func.min(Schedule.stopped_at).over(partition_by=Item.source_item_id),
         )
         .join(Item, Item.schedule_id == Schedule.id)
@@ -119,7 +123,18 @@ async def schedule_reports(session: AsyncSession, *, batch_id: int) -> list[dict
         .order_by(Schedule.id, Source.slot)
     )
     reports: dict[int, dict[str, Any]] = {}
-    for schedule, item, slot, sent_at, outcome, attempts, send_reason, source_stopped_at in records:
+    for (
+        schedule,
+        item,
+        slot,
+        sent_at,
+        outcome,
+        attempts,
+        send_reason,
+        http_status,
+        response_at,
+        source_stopped_at,
+    ) in records:
         if schedule.id not in reports:
             reports[schedule.id] = {
                 "id": schedule.id,
@@ -177,6 +192,8 @@ async def schedule_reports(session: AsyncSession, *, batch_id: int) -> list[dict
                 else None,
                 "attempts": attempts or 0,
                 "outcome": outcome,
+                "http_status": http_status,
+                "http_response_at": response_at.astimezone(KARLSRUHE_ZONE).isoformat() if response_at else None,
             }
         )
     return list(reports.values())

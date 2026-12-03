@@ -680,14 +680,18 @@ unrelated positive, or the signature of the failure was recovered later.
 The executor checks the provenance of the positive before interpreting the
 conflict flag on the old failure.
 
-On a historical overflow each message is judged on its own journal, read
-within the shared budget, so a long history cannot hide another message's
-proven veto and the verdict does not depend on which other messages share the
-lookup. A message whose own history exceeds the budget stays uncertain. The
-journal is read in two steps and the final claim reads it in READ COMMITTED,
-so an envelope can be retained away between them: that makes the messages THAT
-envelope accounted for uncertain and no others, including when one envelope
-carried several message IDs.
+Each historical lookup can fetch up to 256 full projection rows and up to
+256 signed webhook payloads across the selected messages. On overflow, it
+uses compact event identifiers to select complete histories, giving priority
+to evidence of a permanent failure. An envelope shared by several messages is
+fetched once. An envelope reporting only `sent` for the message under review
+still counts toward the size of that message's history. Its identifier suffices
+to check retention on overflow, even if it reports delivery for a different ID.
+When the budget leaves an essential history incomplete, the position waits
+unless another message independently proves a permanent failure.
+The final claim reads the journal in READ COMMITTED. If an envelope disappears
+between selecting its ID and loading it, each message it covered loses that
+evidence. Other messages retain their own evidence.
 
 For an earlier follow-up, a recorded failure must be accounted for by a
 classifiable fact. Ordering a temporary failure also requires evidence for
@@ -751,6 +755,9 @@ A received delay is committed to the shared pause table
 independently of any schedule row. The executor also updates the original
 schedule's deadline if it can lock the row immediately. Admission uses the
 latest deadline from either table, including deadlines on stopped schedules.
+A worker entering its final GET or POST check during publication must observe
+either the outstanding request or its committed deadline, including when the
+connection holding the publication lock disconnects and the writer survives.
 A timeout during publication waits for the received instruction to be saved.
 Another schedule can resume at the original deadline even while the source
 schedule remains locked.

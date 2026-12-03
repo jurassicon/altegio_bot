@@ -115,6 +115,8 @@ _REGISTERED_BACKENDS = """
      LEFT JOIN pg_stat_activity a ON a.pid = p.publisher_pid AND a.backend_start = p.publisher_started
      LEFT JOIN pg_stat_activity b ON b.pid = p.witness_pid AND b.backend_start = p.witness_started
 """
+_ORPHAN_WHERE = " WHERE p.publisher_pid IS NOT NULL AND a.pid IS NULL AND b.pid IS NULL"
+
 # One statement decides each orphaned registration, because observing its
 # recovery interval and retiring it are the same decision. Two statements with
 # independent SKIP LOCKED could skip the observation of a row another session
@@ -129,8 +131,8 @@ _OBSERVE_ORPHANS = (
     "      OR p.recovery_server_started IS DISTINCT FROM pg_postmaster_start_time() "
     "    THEN :deadline ELSE p.recover_after END AS due "
     + _REGISTERED_BACKENDS
-    + "  WHERE p.publisher_pid IS NOT NULL AND a.pid IS NULL AND b.pid IS NULL "
-    "  FOR UPDATE OF p SKIP LOCKED"
+    + _ORPHAN_WHERE
+    + " FOR UPDATE OF p SKIP LOCKED"
     "), observed AS ("
     "  UPDATE easyweek_voucher_followup_pauses t SET recover_after = o.due, recovery_seen_at = :moment, "
     "    recovery_server_started = pg_postmaster_start_time() "
@@ -407,24 +409,31 @@ async def try_lock_admission(session: AsyncSession, moment: datetime) -> bool:
     return not await _lost_publisher(session, moment)
 
 
+async def recover_idle_publications(session: AsyncSession, moment: datetime) -> None:
+    # A worker may see an empty queue because a peer already locked its only
+    # due position. Take the admission locks only if there is recovery work;
+    # try_lock_admission checks the registration again under those locks.
+    orphan = text("SELECT EXISTS(SELECT 1 " + _REGISTERED_BACKENDS + _ORPHAN_WHERE + ")")
+    if await session.scalar(orphan):
+        await try_lock_admission(session, moment)
+
+
 @dataclass(frozen=True)
 class ProviderPause:
-    """Why admission is closed, and whether a provider has named the deadline.
+    """An outstanding publication has no deadline until its writer records one."""
 
-    ``durable`` tells the two apart, because they schedule differently. A
-    deadline a provider sent is the instruction: nothing may run until it, and
-    the position resumes exactly at it. An outstanding generation whose
-    instruction is not readable yet closes admission just as firmly, but
-    ``until`` is only this check's own horizon — treating it as the instruction
-    turned a two second wait into a five minute one and made the neighbour miss
-    the real deadline by minutes.
-    """
+    until: datetime | None
 
-    until: datetime
-    durable: bool
+    def blocks_at(self, moment: datetime) -> bool:
+        return self.until is None or self.until > moment
 
 
 async def active_until(session: AsyncSession, moment: datetime) -> ProviderPause | None:
+    # The writer retires its registration and publishes the deadline in one
+    # commit. If its lock connection dies, that commit can race admission.
+    # Once recovery sees the registration closed, read the deadline it left.
+    if await _lost_publisher(session, moment):
+        return ProviderPause(None)
     deadline = await session.scalar(
         select(
             func.greatest(
@@ -433,13 +442,7 @@ async def active_until(session: AsyncSession, moment: datetime) -> ProviderPause
             )
         )
     )
-    if deadline is not None:
-        return ProviderPause(deadline, True)
-    if await _lost_publisher(session, moment):
-        # A read or a claim which was already in progress checks the same
-        # reservation as a fresh lease. Missing evidence cannot admit a POST.
-        return ProviderPause(moment + RECHECK_INTERVAL, False)
-    return None
+    return ProviderPause(deadline) if deadline is not None else None
 
 
 async def extend(session: AsyncSession | AsyncConnection, schedule_id: int, deadline: datetime) -> None:

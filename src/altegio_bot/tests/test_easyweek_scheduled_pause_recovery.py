@@ -5,6 +5,7 @@ import contextlib
 import os
 import sys
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from datetime import timedelta
 
 import httpx
@@ -356,3 +357,43 @@ async def test_empty_queue_still_finishes_the_recovery_of_a_dead_process(session
         assert list(await db.scalars(select(Position.status))) == ["attempted"]
     assert spent._tuple() == (1, "unknown", "followup_meta_unknown")
     assert sender.count == carrier.templates_obj.calls == 0
+
+
+@pytest.mark.parametrize("empty_pass", ["lease", "recover"])
+async def test_idle_pass_cannot_lock_out_the_only_due_recipient(session_maker, monkeypatch, empty_pass):
+    _, carrier, sender = await authorize(session_maker)
+    selected, idle_committing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    idle = ContextVar("idle_scheduler_pass", default=False)
+    batch_gate = scheduler.preview.batch_gate
+
+    async def hold_selected(*args, **kwargs):
+        selected.set()
+        await idle_committing.wait()
+        return await batch_gate(*args, **kwargs)
+
+    def before_idle_commit(connection):
+        if idle.get() and not idle_committing.is_set():
+            idle_committing.set()
+            connection.connection.dbapi_connection.run_async(lambda driver: asyncio.wait_for(release.wait(), 15))
+
+    async def maintenance():
+        idle.set(True)
+        if empty_pass == "recover":
+            await scheduler.recover_stale_claims(session_maker, now=NOW)
+        else:
+            assert not await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+
+    monkeypatch.setattr(scheduler.preview, "batch_gate", hold_selected)
+    event.listen(Engine, "commit", before_idle_commit)
+    try:
+        async with asyncio.timeout(20), asyncio.TaskGroup() as tasks:
+            due = tasks.create_task(scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW))
+            await selected.wait()  # The only due position is already locked.
+            tasks.create_task(maintenance())
+            try:
+                assert await due
+            finally:
+                release.set()
+    finally:
+        event.remove(Engine, "commit", before_idle_commit)
+    assert sender.count == 1

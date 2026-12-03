@@ -2230,7 +2230,10 @@ outstanding and no deadline is readable yet, the deferral is not an
 instruction: those positions keep the time they were already due at, so the
 deadline the provider actually sent is honoured from its own moment. A position
 deferred like this can therefore be selected two seconds later if that is what
-the response said. If both sessions disconnect,
+the response said. A five-minute delay in the check cannot release a GET or POST
+while the provider's deadline is still unknown. When the writer records the
+deadline and closes its registration, a competing worker checks that deadline
+before starting its request. If both sessions disconnect,
 the first observation of their loss starts a three-minute recovery interval.
 A worker that still owns the request can reset the interval with its heartbeat.
 A PostgreSQL restart or a gap of more than 90 seconds between observations
@@ -2244,7 +2247,9 @@ fences the owner too: an executor whose own check retires its registration
 starts no request under it, and Ops shows the spent attempt with its refusal
 reason and no provider call. Ordinary passes carry this recovery forward even
 when no position is due and no claim is stale, so a process that died on the
-last position of all does not leave a registration outstanding.
+last position of all does not leave a registration outstanding. When no
+registration needs recovery, an idle pass leaves the admission locks available
+to the worker checking a due recipient.
 A complete response retires its reservation before the transport closes.
 Removing the closed row is optional: if that delete cannot be written the pass
 continues and a later reservation sweeps it, while a failure to close the
@@ -2253,6 +2258,9 @@ A task cancelled while the shared pause is being written still records the
 deadline, the HTTP status the provider returned, the time it was read and the
 one spent attempt; only that local write may repeat. A request that produced no
 answer records no status and no deadline, and its outcome stays unknown.
+The schedule's **Ответ Meta** column shows the recorded HTTP status and the time
+of the response in Karlsruhe. After a timeout without a response, the status
+JSON returns null for both `http_status` and `http_response_at`.
 The deadline is stored in
 `easyweek_voucher_followup_pauses`. The source schedule's `cooldown_until`
 is updated when its row is available. To determine when work can resume,
@@ -2316,11 +2324,15 @@ earlier read. If evidence is missing or the journal limit prevents ordering
 the events, Ops shows an uncertain delivery failure and zero attempts. A
 separately proven permanent refusal on another message for that customer
 and route remains an exclusion.
-Each earlier message whose own signed history can be read within the
-historical lookup budget is evaluated separately, so one long history does not
-hide another message's proven veto and the verdict does not depend on how many
-other messages happen to share the lookup. A message whose own history does not
-fit the budget stays uncertain, and so does a genuinely ambiguous failure on it.
+The historical lookup shares one limit of 256 full projection rows and one
+limit of 256 full webhook payloads across the messages it checks. A webhook
+covering several messages uses one payload slot. On overflow, a webhook
+reporting only `sent` for the message under review counts toward its history
+and its retention can be checked by ID. Delivery for a different message in
+the same webhook is considered only for that message. The executor prioritises
+evidence of a permanent failure.
+When the remaining budget cannot establish an outcome, Ops reports an uncertain
+failure unless another message supplies a proven veto.
 If an inbox envelope is retained away between selecting the journal IDs and
 reading their contents, only the messages that envelope accounted for become
 uncertain; a surviving exact signed permanent failure on another message still

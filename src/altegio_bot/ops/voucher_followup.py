@@ -1734,11 +1734,19 @@ def _schedule_block(reports: list[dict[str, Any]]) -> str:
             if row["opens_at"] is not None:
                 window = f"{row['opens_at']} — {row['closes_at']}"
             reason = _reason_sentence(row["reason_code"]) or row["reason_code"] or ""
+            response = "—"
+            if row["http_status"] is not None:
+                response = f"HTTP {row['http_status']}"
+                if row["http_response_at"]:
+                    response += f" · {row['http_response_at']}"
+            elif row["reason_code"] == send_ids.META_UNKNOWN:
+                response = "HTTP-ответ не зафиксирован"
             rows.append(
                 f"<tr><td>{row['slot']}</td><td>{_esc(window)}</td>"
                 f"<td>{_esc(_SCHEDULE_STATES.get(row['status'], row['status']))}</td>"
                 f"<td>{_esc(reason)}</td><td>{_esc(row['checked_at'] or '—')}</td><td>{row['attempts']}</td>"
-                f"<td>{_esc(_SEND_STATUS_LABELS.get(row['outcome'], row['outcome'] or '—'))}</td></tr>"
+                f"<td>{_esc(_SEND_STATUS_LABELS.get(row['outcome'], row['outcome'] or '—'))}</td>"
+                f"<td>{_esc(response)}</td></tr>"
             )
         stop = (
             "<b>Расписание остановлено</b>"
@@ -1762,7 +1770,8 @@ def _schedule_block(reports: list[dict[str, Any]]) -> str:
             f"<p>{mode}. Окно от {report['start_days']} до {report['end_days']} суток после исходной попытки. "
             f"Время Karlsruhe. Максимум получателей: {report['authorized_count']}. Попыток: {report['attempts']}.</p>"
             f'<p>{_esc(counts)}</p><table class="table table-sm"><thead><tr><th>Позиция</th><th>Окно отправки</th>'
-            "<th>Проверка</th><th>Причина</th><th>Последнее решение</th><th>Попыток</th><th>Результат</th></tr></thead>"
+            "<th>Проверка</th><th>Причина</th><th>Последнее решение</th><th>Попыток</th><th>Результат</th>"
+            "<th>Ответ Meta</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table>{stop}</div></section>"
         )
     if sections and not (

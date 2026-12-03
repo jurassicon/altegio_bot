@@ -890,7 +890,7 @@ async def _pre_post_refusal(
                 return ids.SEND_DISABLED
             if expires_at is not None and moment >= expires_at:
                 return "followup_expired_before_post"
-            if pause is not None and pause.until > moment:
+            if pause is not None and pause.blocks_at(moment):
                 return "followup_provider_pause_before_post"
             # Recovery locks the same row. Only the winner can hand the call
             # to the transport, and no database transaction spans that call.

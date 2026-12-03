@@ -56,6 +56,9 @@ async def _older_batch(db, *, offset, state):
         (5, "foreign_repeat", 4, False, UNCERTAIN),
         (4, "incomplete", 4, False, UNCERTAIN),
         (5, "exact", 4, True, PERMANENT),
+        (12, "exact", 4, False, PERMANENT),
+        (12, "veto_above_share", 4, False, PERMANENT),
+        (12, "exact", 4, True, PERMANENT),
     ],
 )
 async def test_prior_message_has_its_own_failure_evidence(
@@ -109,6 +112,9 @@ async def test_prior_message_has_its_own_failure_evidence(
                     at=NOW - timedelta(seconds=1),
                     version=1 + int(signed),
                 )
+        if b_history == "veto_above_share":
+            for version in range(2):
+                await _receipt(session_maker, old, "sent", message=b, version=version)
         if b_history == "incomplete":
             for version in range(limit):
                 await _receipt(session_maker, old, "sent", message=b, version=version)

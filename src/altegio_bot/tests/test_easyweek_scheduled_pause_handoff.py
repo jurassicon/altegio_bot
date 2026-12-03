@@ -221,7 +221,7 @@ async def test_authoritative_deadline_survives_lost_commit_acknowledgement(sessi
     assert lost and len(writes) == 2 and requests == ["POST"]
     async with session_maker() as db:
         assert await schedule_cooldown.active_until(db, NOW) == schedule_cooldown.ProviderPause(
-            NOW + timedelta(minutes=1), True
+            NOW + timedelta(minutes=1)
         )
         assert (await db.execute(select(Send.attempt_count, Send.http_status))).all() == [(1, 429)]
     await scheduler.run_due_once(session_maker, transports=second, now=lambda: NOW + timedelta(seconds=59))

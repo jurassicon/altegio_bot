@@ -634,3 +634,96 @@ async def test_neighbour_resumes_from_the_published_deadline_not_a_provisional_o
         assert sender.count == 0
     assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: deadline)
     assert sender.count == 1 and requests == ["POST"]
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("response_committed", [True, False])
+async def test_admission_during_a_publishers_disconnect(session_maker, monkeypatch, method, response_committed):
+    """A lost gate can expose the unfinished write to a concurrent GET or final POST."""
+    _, first, _ = await authorize(session_maker)
+    second, sender = await next_recipient(session_maker)
+    first_post, second_ready = asyncio.Event(), asyncio.Event()
+    gate_lost, allow_write, published = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    final_admission = ContextVar("competing_admission", default=False)
+    pause_seconds = 60 if response_committed else 600
+    clock = NOW + timedelta(seconds=1)
+    gate = None
+    reads = []
+
+    async def throttled(request):
+        nonlocal gate
+        assert request.method == "POST"
+        async with session_maker() as db:
+            gate = (await db.scalars(select(Pause.publisher_pid).where(Pause.publisher_pid.is_not(None)))).one()
+        first_post.set()
+        await second_ready.wait()
+        return httpx.Response(429, headers={"Retry-After": str(pause_seconds)})
+
+    @asynccontextmanager
+    async def competing(client):
+        async with client as ready:
+            second_ready.set()
+            await gate_lost.wait()
+            final_admission.set(True)
+            yield ready
+
+    def list_templates(request):
+        reads.append(request.method)
+        return httpx.Response(200, json={"data": approved_meta_templates()})
+
+    def after_read(connection, cursor, statement, params, context, many):
+        nonlocal clock
+        reads_deadline = "SELECT greatest(" in statement
+        reads_registration = "SELECT EXISTS(SELECT 1 " in statement and "p.publisher_pid IS NOT NULL" in statement
+        if final_admission.get() and (reads_deadline or reads_registration):
+            final_admission.set(False)
+            if response_committed:
+                # Commit on the writer between the competing admission's SQL reads.
+                allow_write.set()
+                connection.connection.dbapi_connection.run_async(lambda driver: asyncio.wait_for(published.wait(), 15))
+            else:
+                # The provider's 600 s instruction is still outstanding. Five
+                # minutes of local delay must not turn that uncertainty into permission.
+                clock = NOW + timedelta(seconds=302)
+
+    persist = cooldown._persist_received
+
+    async def interrupt_publication(write):
+        if getattr(write, "__name__", None) != "publish_deadline":
+            return await persist(write)
+        await disconnect(session_maker, [gate])
+        gate_lost.set()
+        await asyncio.wait_for(allow_write.wait(), 15)
+        await persist(write)
+        published.set()
+
+    monkeypatch.setattr(cooldown, "_persist_received", interrupt_publication)
+    first.sender = lambda: meta_sender(throttled)
+    event.listen(Engine, "after_cursor_execute", after_read)
+    try:
+        async with asyncio.timeout(25), AsyncExitStack() as stack, asyncio.TaskGroup() as workers:
+            if method == "POST":
+                second.sender = lambda: competing(StubTransports(sender=sender).sender())
+            else:
+                second.reader = lambda: competing(StubTransports(reader=second.reader_obj).reader())
+                second.templates_obj = await stack.enter_async_context(template_client(list_templates))
+            workers.create_task(scheduler.run_due_once(session_maker, transports=first, now=lambda: NOW))
+            await first_post.wait()
+            try:
+                assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: clock)
+            finally:
+                allow_write.set()
+    finally:
+        event.remove(Engine, "after_cursor_execute", after_read)
+    assert gate_lost.is_set() and published.is_set()
+    assert reads == [] and sender.count == 0
+    async with session_maker() as db:
+        assert await db.scalar(select(func.max(Pause.cooldown_until))) == NOW + timedelta(seconds=pause_seconds)
+        rows = (
+            await db.execute(select(Send.http_status, Send.attempt_count, Send.reason_code).order_by(Send.id))
+        ).all()
+    assert rows[0][:2] == (429, 1)
+    if method == "POST":
+        assert rows[1:] == [(None, 1, "followup_provider_pause_before_post")]
+    else:
+        assert len(rows) == 1

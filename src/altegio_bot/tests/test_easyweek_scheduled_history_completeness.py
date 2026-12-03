@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import event, select
 from sqlalchemy.engine import Engine
 
-from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, scheduled_dispatch
+from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, historical_primary_failures, scheduled_dispatch
 from altegio_bot.models import whatsapp_status_keys_v1 as keys
 from altegio_bot.models.models import EasyWeekVoucherFollowupCallback as Callback
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
@@ -39,6 +39,24 @@ from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _ing
 
 async def _receipt(db, patch, kind, *, message=MESSAGE, **fields):
     event_id = await _enqueue(db, patch, message, kind, **fields)
+    await _process(db, CaptureProvider(), event_id)
+    return event_id
+
+
+async def _mixed_receipt(db, patch, statuses, version):
+    """A signed webhook can report several messages in the same change."""
+    envelope = payload(*statuses[0])
+    records = envelope["entry"][0]["changes"][0]["value"]["statuses"]
+    for message, kind in statuses[1:]:
+        records.append(payload(message, kind)["entry"][0]["changes"][0]["value"]["statuses"][0])
+    for record in records:
+        record["timestamp"] = str(int(NOW.timestamp()))
+        record["pricing"] = {"envelope_version": version}
+        if record["status"] == "failed":
+            record["errors"][0]["code"] = 131026
+    reply = await _ingest(db, envelope, signed=True, monkeypatch=patch)
+    assert reply.status_code == 200 and not reply.json()["ignored"]
+    event_id = reply.json()["id"]
     await _process(db, CaptureProvider(), event_id)
     return event_id
 
@@ -298,12 +316,19 @@ async def test_each_independently_readable_history_keeps_its_own_veto(
     await _next(session_maker, expected, ui_client, monkeypatch)
 
 
+@pytest.mark.parametrize("kind", ["followup", "primary"])
 @pytest.mark.parametrize(
     ("removed", "expected"),
-    [("other_voucher", PERMANENT), ("own_proof", UNCERTAIN), ("shared_envelope", UNCERTAIN)],
+    [
+        ("other_voucher", PERMANENT),
+        ("own_proof", UNCERTAIN),
+        ("shared_envelope", UNCERTAIN),
+        ("other_mixed_neutral", PERMANENT),
+        ("own_mixed_neutral", UNCERTAIN),
+    ],
 )
 async def test_retention_between_the_two_journal_reads_is_judged_per_message(
-    session_maker, monkeypatch, ui_client, removed, expected
+    session_maker, monkeypatch, ui_client, kind, removed, expected
 ):
     """The claim reads the journal in two steps, in READ COMMITTED.
 
@@ -315,30 +340,31 @@ async def test_retention_between_the_two_journal_reads_is_judged_per_message(
     failure still on disk. Losing the proof of the message under decision, or an
     envelope that spoke for both, still waits.
     """
-    veto, quiet = await _two_earlier_vouchers(session_maker, "followup")
+    veto, quiet = await _two_earlier_vouchers(session_maker, kind)
+    if removed in {"other_mixed_neutral", "own_mixed_neutral"}:
+        monkeypatch.setattr(historical_primary_failures, "MAX_HISTORICAL_FACTS", 4)
     landed, claiming, removed_between = asyncio.Event(), asyncio.Event(), asyncio.Event()
     victim = None
 
     async def arrives_while_the_claim_waits():
         nonlocal victim
         with monkeypatch.context() as patch:
-            _pre_upgrade_inbox(patch)
+            if kind == "followup":
+                _pre_upgrade_inbox(patch)
+            else:
+                _old_primary_inbox(patch)
             for message in (veto, quiet):
                 await _receipt(session_maker, patch, "failed", message=message, signed=False, code=131026)
             if removed == "shared_envelope":
-                # One signed delivery report naming both vouchers.
-                envelope = payload(veto, "failed")
-                statuses = envelope["entry"][0]["changes"][0]["value"]["statuses"]
-                statuses[0]["timestamp"] = str(int(NOW.timestamp()))
-                statuses[0]["pricing"] = {"envelope_version": 7}
-                statuses[0]["errors"][0]["code"] = 131026
-                companion = payload(quiet, "sent")["entry"][0]["changes"][0]["value"]["statuses"][0]
-                companion["timestamp"] = str(int(NOW.timestamp()))
-                statuses.append(companion)
-                reply = await _ingest(session_maker, envelope, signed=True, monkeypatch=patch)
-                assert reply.status_code == 200 and not reply.json()["ignored"]
-                victim = reply.json()["id"]
-                await _process(session_maker, CaptureProvider(), victim)
+                victim = await _mixed_receipt(session_maker, patch, [(veto, "failed"), (quiet, "sent")], 7)
+            elif removed in {"other_mixed_neutral", "own_mixed_neutral"}:
+                await _receipt(session_maker, patch, "failed", message=veto, code=131026, version=2)
+                target = quiet if removed == "other_mixed_neutral" else veto
+                victim = await _mixed_receipt(
+                    session_maker, patch, [(target, "sent"), ("wamid.unrelated", "delivered")], 7
+                )
+                for version in range(3):
+                    await _receipt(session_maker, patch, "sent", message=quiet, version=version)
             else:
                 proof = await _receipt(session_maker, patch, "failed", message=veto, code=131026, version=2)
                 neighbour = await _receipt(session_maker, patch, "sent", message=quiet, version=2)
@@ -364,3 +390,82 @@ async def test_retention_between_the_two_journal_reads_is_judged_per_message(
     assert landed.is_set() and removed_between.is_set()
     async with session_maker() as db:
         assert await db.get(WhatsAppEvent, victim) is None
+
+
+@pytest.mark.parametrize("records", ["journal", "projection"])
+async def test_history_budget_is_shared_across_a_recipient_s_prior_messages(
+    session_maker, monkeypatch, ui_client, records
+):
+    """An overflow may still veto, without loading a budget per message."""
+    veto, transient = await _two_earlier_vouchers(session_maker, "followup")
+    budget = 4
+    with monkeypatch.context() as patch:
+        _pre_upgrade_inbox(patch)
+        for message, code in ((veto, 131026), (transient, 131000)):
+            for signed in (False, True):
+                await _receipt(
+                    session_maker, patch, "failed", message=message, code=code, signed=signed, version=int(signed)
+                )
+            for i in range(2):
+                if records == "projection":
+                    await _receipt(
+                        session_maker,
+                        patch,
+                        "failed",
+                        message=message,
+                        signed=False,
+                        code=code,
+                        at=NOW - timedelta(seconds=i + 1),
+                        version=i + 2,
+                    )
+                else:
+                    await _receipt(session_maker, patch, "sent", message=message, version=i + 2)
+    monkeypatch.setattr(historical_primary_failures, "MAX_HISTORICAL_FACTS", budget)
+    load_counts = []
+    projection_lengths = []
+    signed_repeats = historical_primary_failures._signed_repeats
+    projection_rows = historical_primary_failures._projection_rows
+
+    async def count_loaded(session, facts):
+        loaded = []
+
+        def record_load(obj, context):
+            loaded.append(obj.id)
+
+        event.listen(WhatsAppEvent, "load", record_load)
+        try:
+            return await signed_repeats(session, facts)
+        finally:
+            event.remove(WhatsAppEvent, "load", record_load)
+            load_counts.append(len(loaded))
+
+    async def count_projections(*args):
+        rows, complete = await projection_rows(*args)
+        projection_lengths.append(len(rows))
+        return rows, complete
+
+    monkeypatch.setattr(historical_primary_failures, "_signed_repeats", count_loaded)
+    monkeypatch.setattr(historical_primary_failures, "_projection_rows", count_projections)
+    await _next(session_maker, PERMANENT, ui_client, monkeypatch)
+    assert 0 < max(load_counts) <= budget
+    assert 0 < max(projection_lengths) <= budget
+
+
+@pytest.mark.parametrize(("budget", "second_target"), [(256, False), (8, True)])
+async def test_mixed_envelopes_only_charge_each_message_for_its_own_evidence(
+    session_maker, monkeypatch, ui_client, budget, second_target
+):
+    quiet, veto = await _two_earlier_vouchers(session_maker, "primary")
+    with monkeypatch.context() as patch:
+        _old_primary_inbox(patch)
+        for message in (quiet, veto):
+            await _receipt(session_maker, patch, "failed", message=message, signed=False, code=131026)
+        companion = quiet if second_target else "wamid.unrelated"
+        await _mixed_receipt(session_maker, patch, [(companion, "sent"), ("\u202f" + veto + "\x1c", "failed")], 7)
+    for message in (quiet, veto):
+        for version in range(budget // 2):
+            await _mixed_receipt(
+                session_maker, monkeypatch, [(message, "sent"), ("wamid.another", "delivered")], version
+            )
+    monkeypatch.setattr(historical_primary_failures, "MAX_HISTORICAL_FACTS", budget)
+    await _next(session_maker, PERMANENT, ui_client, monkeypatch)

@@ -170,7 +170,7 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
         # registration's recovery forward. A process that died on the last
         # position of all must not leave one outstanding for ever, with nobody
         # left to read it and a schema that cannot be rolled back because of it.
-        await schedule_cooldown.try_lock_admission(session, moment)
+        await schedule_cooldown.recover_idle_publications(session, moment)
         return False, None
     position, rule, source, attempt = found
     stopped_at = await source_schedule_stopped_at(session, source_item_id=source.id)
@@ -228,7 +228,7 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
         return False, None
     cooldown = await schedule_cooldown.active_until(session, moment)
     if cooldown is not None:
-        if not cooldown.durable:
+        if cooldown.until is None:
             # Admission is closed and no provider has named a deadline yet.
             # Leave this position exactly as due as it was, so the instruction
             # that lands is honoured from its own moment.
@@ -385,7 +385,7 @@ async def _claim(
             # A deadline a provider sent is when this position resumes. One
             # that is merely not readable yet leaves it due, so the instruction
             # which lands a moment later is honoured from its own moment.
-            next_check = min(work.until, pause.until) if pause.durable else moment
+            next_check = min(work.until, pause.until) if pause.until is not None else moment
             _finish(position, "waiting", PROVIDER_PAUSE, moment, next_check)
             return send_ledger.ClaimOutcome(False, PROVIDER_PAUSE)
         outcome = await send_ledger.spend_attempt(
@@ -462,7 +462,7 @@ async def _run_work(
                 deferred = True
                 raise _ReadDeferred
             moment = now()
-            deferred = moment >= work.until or (shared_pause is not None and shared_pause.until > moment)
+            deferred = moment >= work.until or (shared_pause is not None and shared_pause.blocks_at(moment))
         if deferred:
             raise _ReadDeferred
 
@@ -492,8 +492,8 @@ async def _run_work(
             EXPIRED if moment >= work.until else PROVIDER_PAUSE,
             moment,
             cooldown_until=cooldown,
-            resume_at=shared_pause.until if shared_pause is not None and shared_pause.durable else None,
-            unresolved_pause=shared_pause is not None and not shared_pause.durable,
+            resume_at=shared_pause.until if shared_pause is not None else None,
+            unresolved_pause=shared_pause is not None and shared_pause.until is None,
         )
         return True
     except TimeoutError:
@@ -555,7 +555,7 @@ async def recover_stale_claims(session_maker: async_sessionmaker[AsyncSession], 
         # under the admission locks and keeps the documented order. A pass that
         # finds no stale claim and no due position still observes an orphaned
         # registration, which is the only way one gets retired at all.
-        await schedule_cooldown.try_lock_admission(session, now)
+        await schedule_cooldown.recover_idle_publications(session, now)
     async with session_maker.begin() as session:
         rows = await session.scalars(
             select(Send)

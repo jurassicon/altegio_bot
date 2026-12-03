@@ -1,6 +1,6 @@
 """Resolve callback signatures lost to older workers' first-write-wins fact keys."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -35,7 +35,7 @@ from altegio_bot.models.models import (
 from altegio_bot.models.models import (
     EasyWeekVoucherProductionDeliveryReceipt as Positive,
 )
-from altegio_bot.services.meta_error_classifier import parse_meta_error_code
+from altegio_bot.services.meta_error_classifier import DELIVERY_PERMANENT_ERROR_CODES, parse_meta_error_code
 from altegio_bot.webhooks.whatsapp_statuses import extract_statuses
 from altegio_bot.whatsapp_consent import is_chatwoot_sourced, recipient_route_digest, sender_route_digest
 
@@ -71,50 +71,80 @@ class Repeats:
     incomplete_messages: set[str] = field(default_factory=set)
 
 
-async def _small_histories(
-    session: AsyncSession, message_ids: set[str], matching: Callable[[ColumnElement], Select]
+async def _probe_histories(
+    session: AsyncSession,
+    message_ids: set[str],
+    matching: Callable[[ColumnElement], Select],
+    preferred: set[str],
+    sampled: Collection[str],
 ) -> set[str]:
-    """After a shared overflow, name the messages whose OWN history still fits.
-
-    The question each message answers is whether its complete evidence can be
-    read within the shared budget — not whether it fits in an equal share of
-    it. A share made the answer depend on how many other messages happened to
-    be in the same lookup: two prior vouchers with 128 and 129 events each have
-    a readable history, and the one holding the permanent failure was dropped
-    for exceeding half the budget, leaving a proven veto unaccounted for.
-
-    The correlated existence probe skips at most one budget of index rows per
-    ID, which is what bounds this. Nothing is transferred: each history is read
-    separately afterwards, within the same budget.
-    """
+    """Bound index work on large overflows, independently of the number of messages."""
     if not 1 < len(message_ids) <= MAX_HISTORICAL_FACTS:
         return set()
     candidates = select(func.unnest(cast(sorted(message_ids), ARRAY(Text))).label("message_id")).subquery()
     message = candidates.c.message_id
-    overflow = matching(message).correlate(candidates).offset(MAX_HISTORICAL_FACTS).limit(1).exists()
-    return set(await session.scalars(select(message).where(~overflow)))
+    share = MAX_HISTORICAL_FACTS // len(message_ids)
+    overflow = matching(message).correlate(candidates).offset(share).limit(1).exists()
+    complete = set(await session.scalars(select(message).where(~overflow)))
+    larger = message_ids - complete
+    if larger:
+        # One more message can use a full probe. Prefer a potential veto and
+        # the message least represented in the initial bounded sample.
+        counts = Counter(sampled)
+        first = min(larger, key=lambda m: (m not in preferred, counts[m], m))
+        exceeds = matching(literal(first)).offset(MAX_HISTORICAL_FACTS).limit(1).exists()
+        if not await session.scalar(select(exceeds)):
+            complete.add(first)
+    return complete
 
 
-async def _projection_rows(session: AsyncSession, query: Select, message, sources: Select) -> tuple[list, bool]:
-    """Read at most one bounded batch of facts for each pass; never classify a truncated message."""
-    rows = (await session.execute(query.limit(MAX_HISTORICAL_FACTS + 1))).all()
-    if len(rows) <= MAX_HISTORICAL_FACTS:
-        return list(rows), True
-    probe = query.with_only_columns(literal(1), maintain_column_froms=True)
-    # Enumerate prior sends, not distinct values across all of their ledger
-    # rows. Each incoming message may have arbitrarily many callbacks.
-    candidates = sources.limit(MAX_HISTORICAL_FACTS + 1).subquery()
-    has_facts = probe.where(message == candidates.c.message_id).correlate(candidates).exists()
-    ids = set(await session.scalars(select(candidates.c.message_id).where(has_facts)))
-    complete = await _small_histories(session, ids, lambda candidate: probe.where(message == candidate))
-    # Each message that survived is evaluated on its own facts, read within the
-    # same budget, so one noisy history cannot discard another's evidence.
-    rows = []
-    for message_id in sorted(complete):
-        own = (await session.execute(query.where(message == message_id).limit(MAX_HISTORICAL_FACTS + 1))).all()
-        if len(own) <= MAX_HISTORICAL_FACTS:
-            rows.extend(own)
-    return rows, False
+def _within_budget(costs: dict[str, set[int]], preferred: set[str]) -> set[str]:
+    """Select whole histories. Shared envelopes cost one payload across all messages."""
+    selected, used = set(), set()
+    for message in sorted(costs, key=lambda m: (m not in preferred, len(costs[m]), m)):
+        required = costs[message] - used
+        if len(required) <= MAX_HISTORICAL_FACTS - len(used):
+            selected.add(message)
+            used.update(required)
+    return selected
+
+
+async def _projection_rows(session: AsyncSession, query: Select, table, sources: Select) -> tuple[list, bool]:
+    # Only compact identifiers and a hint about potential vetoes are sampled.
+    # Fetch full projections once, across all selected messages together.
+    message = table.provider_message_id
+    probe = query.with_only_columns(message, table.id, table.meta_error_code, maintain_column_froms=True)
+    sample = (await session.execute(probe.limit(2 * MAX_HISTORICAL_FACTS + 1))).all()
+    if not sample:
+        return [], True
+    large = len(sample) > 2 * MAX_HISTORICAL_FACTS
+    if large:
+        candidates = sources.limit(MAX_HISTORICAL_FACTS + 1).subquery()
+        has_facts = probe.where(message == candidates.c.message_id).correlate(candidates).exists()
+        ids = set(await session.scalars(select(candidates.c.message_id).where(has_facts)))
+        preferred = {m for m, _, code in sample if code in DELIVERY_PERMANENT_ERROR_CODES}
+        readable = await _probe_histories(
+            session, ids, lambda m: probe.where(message == m), preferred, [r[0] for r in sample]
+        )
+        sample = (await session.execute(probe.where(message.in_(readable)).limit(2 * MAX_HISTORICAL_FACTS + 1))).all()
+        if len(sample) > 2 * MAX_HISTORICAL_FACTS:
+            return [], False
+    costs = defaultdict(set)
+    for m, row_id, _ in sample:
+        costs[m].add(row_id)
+    preferred = {m for m, _, code in sample if code in DELIVERY_PERMANENT_ERROR_CODES}
+    selected = _within_budget(costs, preferred)
+    if not selected:
+        return [], False
+    complete = not large and selected == costs.keys()
+    selected_query = query if complete else query.where(message.in_(selected))
+    # READ COMMITTED can acquire another projection after sampling the keys.
+    # Count the overflow sentinel in PostgreSQL, without transferring its data.
+    limited = selected_query.limit(MAX_HISTORICAL_FACTS + 1).subquery()
+    rows = (await session.execute(select(*limited.c, func.count().over()).limit(MAX_HISTORICAL_FACTS))).all()
+    if rows and rows[0][-1] > MAX_HISTORICAL_FACTS:
+        return [], False
+    return [row[:-1] for row in rows], complete
 
 
 # Returns, for each signed event, the message IDs of this lookup it carries.
@@ -123,12 +153,24 @@ async def _projection_rows(session: AsyncSession, query: Select, message, source
 # reads, and then only the messages that event spoke for become unprovable.
 # Treating the whole lookup as unprovable discarded evidence that was still
 # there, and the message whose own proof vanished is the one that must wait.
-_SIGNED_HITS = (
-    "SELECT id, ARRAY(SELECT m FROM unnest(CAST(:ids AS text[])) AS m "
-    "       WHERE md5(m) = ANY(wa_status_id_keys_v1(payload))) AS messages "
-    "FROM whatsapp_events WHERE " + keys.SIGNED_PROCESSED + " AND wa_status_id_keys_v1(payload) && "
-    "ARRAY(SELECT md5(m) FROM unnest(CAST(:ids AS text[])) AS m) ORDER BY id LIMIT :limit"
-)
+_SIGNED_HITS = f"""
+    SELECT id, owners.messages, owners.relevant
+    FROM whatsapp_events
+    CROSS JOIN LATERAL (
+        SELECT array_agg(DISTINCT message_id) AS messages,
+               array_agg(DISTINCT message_id) FILTER (WHERE kind IS DISTINCT FROM 'sent') AS relevant
+        FROM (
+            SELECT btrim(st->>'id', :whitespace) AS message_id, st->>'status' AS kind
+            FROM jsonb_path_query(payload, '$.entry[*].changes[*].value.statuses[*]') AS st
+            WHERE jsonb_typeof(st->'id') = 'string'
+        ) AS statuses
+        WHERE message_id = ANY(CAST(:ids AS text[]))
+    ) AS owners
+    WHERE {keys.SIGNED_PROCESSED} AND wa_status_id_keys_v1(payload) &&
+          ARRAY(SELECT md5(m) FROM unnest(CAST(:ids AS text[])) AS m)
+          AND owners.messages IS NOT NULL
+    LIMIT :limit
+"""
 
 
 async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt]) -> Repeats:
@@ -142,26 +184,54 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt]) -> 
     message_ids = {f.message_id for f in facts}
     signed = select(WhatsAppEvent.id).where(text(keys.SIGNED_PROCESSED))
     message_keys = func.wa_status_id_keys_v1(WhatsAppEvent.payload)
-    hits = text(_SIGNED_HITS).bindparams(limit=MAX_HISTORICAL_FACTS + 1)
+    limit = 2 * MAX_HISTORICAL_FACTS + 1
+    hits = text(_SIGNED_HITS).bindparams(limit=limit, whitespace=keys.WHITESPACE)
     found = (await session.execute(hits, {"ids": sorted(message_ids)})).all()
-    batches = [found]
-    if len(found) > MAX_HISTORICAL_FACTS:
-        complete = await _small_histories(
-            session, message_ids, lambda message: signed.where(message_keys.op("&&")(array([func.md5(message)])))
+    preferred = {f.message_id for f in facts if f.code in DELIVERY_PERMANENT_ERROR_CODES}
+    if len(found) == limit:
+        readable = await _probe_histories(
+            session,
+            message_ids,
+            lambda m: signed.where(message_keys.op("&&")(array([func.md5(m)]))),
+            preferred,
+            [m for row in found for m in row.messages],
         )
-        result.incomplete_messages = message_ids - complete
-        # Each message whose own journal is readable is evaluated separately,
-        # within the same budget. Pooling them again would discard a complete,
-        # independently verifiable history because another one is long.
-        batches = []
-        for message_id in sorted(complete):
-            own = (await session.execute(hits, {"ids": [message_id]})).all()
-            if len(own) > MAX_HISTORICAL_FACTS:
-                result.incomplete_messages.add(message_id)
-                continue
-            batches.append(own)
-    for batch in batches:
-        await _apply_signed_batch(session, batch, by_identity, result)
+        result.incomplete_messages = message_ids - readable
+        if not readable:
+            return result
+        sampled = {row.id: set(row.messages) & readable for row in found}
+        found = (await session.execute(hits, {"ids": sorted(readable)})).all()
+        for vanished in sampled.keys() - {row.id for row in found}:
+            result.incomplete_messages.update(sampled[vanished])
+        if len(found) == limit:
+            result.incomplete_messages = message_ids
+            return result
+
+    costs = defaultdict(set)
+    counts = Counter()
+    compact = len(found) > MAX_HISTORICAL_FACTS
+    for row in found:
+        relevant = set(row.relevant or ())
+        for message in row.messages:
+            counts[message] += 1
+            needed = costs[message]
+            # An envelope can contain a neutral status on this message and a
+            # delivery on a different one. Only charge it where proof needs it.
+            if not compact or message in relevant:
+                needed.add(row.id)
+    result.incomplete_messages.update(m for m, n in counts.items() if n > MAX_HISTORICAL_FACTS)
+    readable_costs = {m: ids for m, ids in costs.items() if m not in result.incomplete_messages}
+    selected = _within_budget(readable_costs, preferred)
+    result.incomplete_messages.update(readable_costs.keys() - selected)
+    event_ids = set().union(*(costs[m] for m in selected))
+    batch = [row for row in found if row.id in event_ids]
+    if compact:
+        neutral = {row.id: set(row.messages) & selected for row in found if row.id not in event_ids}
+        if neutral:
+            retained = set(await session.scalars(signed.where(WhatsAppEvent.id.in_(neutral))))
+            for missing in neutral.keys() - retained:
+                result.incomplete_messages.update(neutral[missing])
+    await _apply_signed_batch(session, batch, by_identity, result)
     return result
 
 
@@ -282,7 +352,7 @@ class PrimaryEvidence(NamedTuple):
 async def verified_primary_failures(
     session: AsyncSession, query: Select, sources: Select
 ) -> tuple[set[tuple[str, bool, int | None]], set[int]]:
-    facts, complete = await _projection_rows(session, query, Failure.provider_message_id, sources)
+    facts, complete = await _projection_rows(session, query, Failure, sources)
     rows = {
         Receipt(*fields): (
             fact_id,
@@ -322,7 +392,7 @@ class CallbackHistory(NamedTuple):
 
 
 async def historical_callback_ids(session: AsyncSession, unverified: Select, sources: Select) -> CallbackHistory:
-    rows, complete = await _projection_rows(session, unverified, Callback.provider_message_id, sources)
+    rows, complete = await _projection_rows(session, unverified, Callback, sources)
     by_receipt = {Receipt(*fields): fact_id for *fields, fact_id in rows}
     repeats = await _signed_repeats(session, by_receipt.keys())
     return CallbackHistory(

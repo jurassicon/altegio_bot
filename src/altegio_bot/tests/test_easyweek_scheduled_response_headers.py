@@ -24,6 +24,7 @@ from altegio_bot.easyweek_client import EasyWeekClient
 from altegio_bot.models.models import EasyWeekVoucherFollowupPause as Pause
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
+from altegio_bot.ops import voucher_followup as ops
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW
 from altegio_bot.tests.test_easyweek_scheduled_evidence_order import enqueue
 from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, authorize_next_voucher
@@ -535,7 +536,9 @@ async def test_template_429_publishes_fallback_before_closing(session_maker, hea
 
 
 @pytest.mark.parametrize("answered", [429, 503, "timeout"])
-async def test_cancellation_while_saving_the_pause_keeps_the_whole_observed_answer(session_maker, answered):
+async def test_cancellation_while_saving_the_pause_keeps_the_whole_observed_answer(
+    session_maker, answered, ui_client, monkeypatch
+):
     """A cancelled task still accounts for the response that spent the attempt.
 
     The deadline, the HTTP status the provider actually returned, the moment it
@@ -543,7 +546,7 @@ async def test_cancellation_while_saving_the_pause_keeps_the_whole_observed_answ
     being written, and only that local write may repeat. A request that produced
     no answer has no status and no deadline to keep, and says so.
     """
-    _, carrier, _ = await authorize(session_maker)
+    batch, carrier, _ = await authorize(session_maker)
     saving, release = asyncio.Event(), asyncio.Event()
     requests = []
 
@@ -585,3 +588,25 @@ async def test_cancellation_while_saving_the_pause_keeps_the_whole_observed_answ
         assert (row.http_status, pause) == (None, None)
     else:
         assert (row.http_status, row.answered_at, pause) == (answered, NOW, NOW + timedelta(seconds=60))
+
+    # The operator must be able to tell a real HTTP response from a spent,
+    # unanswered attempt even after the scheduler's ordinary recovery pass.
+    await scheduler.recover_stale_claims(session_maker, now=NOW + timedelta(days=1))
+    monkeypatch.setattr(ops, "SessionLocal", session_maker)
+    response = await ui_client.get(
+        f"/ops/voucher-mailings/{batch}/followup/status", headers={"X-Ops-Schedule-View": "1"}
+    )
+    assert response.is_success
+    report = response.json()
+    (position,) = report["schedules"][0]["rows"]
+    assert (position["attempts"], position["outcome"], position["reason_code"]) == (
+        1,
+        "unknown",
+        "followup_meta_unknown",
+    )
+    if answered == "timeout":
+        assert (position["http_status"], position["http_response_at"]) == (None, None)
+        assert "HTTP-ответ не зафиксирован" in report["schedules_html"]
+    else:
+        assert (position["http_status"], position["http_response_at"]) == (answered, "2026-10-01T12:00:00+02:00")
+        assert f"HTTP {answered} · 2026-10-01T12:00:00+02:00" in report["schedules_html"]
