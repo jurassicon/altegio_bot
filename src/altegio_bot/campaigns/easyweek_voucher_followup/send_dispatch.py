@@ -41,6 +41,7 @@ an honest ``unknown``. There is deliberately no transition back.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator
@@ -877,15 +878,19 @@ async def _pre_post_refusal(
             row = await session.get(EasyWeekVoucherFollowupSend, send_id, with_for_update=True)
             if row is None or row.status != ids.CLAIMED or row.evidence.get(ids.SCHEDULED_POST_ADMITTED):
                 return ids.CLAIM_LEASE_LOST
+            # The admission read is also this generation's maintenance: it can
+            # retire an orphaned registration, this caller's own included. So
+            # ownership is decided on what the same transaction commits, never
+            # on the state before it.
+            pause = await schedule_cooldown.active_until(session, now())
             if publication is not None and not await publication.owns_request(session):
                 return "followup_provider_pause_before_post"
-            pause = await schedule_cooldown.active_until(session, now())
             moment = now()
             if not scheduling_enabled():
                 return ids.SEND_DISABLED
             if expires_at is not None and moment >= expires_at:
                 return "followup_expired_before_post"
-            if pause is not None and pause > moment:
+            if pause is not None and pause.until > moment:
                 return "followup_provider_pause_before_post"
             # Recovery locks the same row. Only the winner can hand the call
             # to the transport, and no database transaction spans that call.
@@ -918,6 +923,7 @@ async def deliver_claimed(
     status, reason, requests = FOLLOWUP_SEND_UNKNOWN, SENDER_UNPROVEN, 0
     message_id = http_status = None
     received_at = cooldown_until = None
+    interrupted: asyncio.CancelledError | None = None
     sender_context = contextlib.AsyncExitStack()
     try:
         if sender_id is not None:
@@ -927,16 +933,22 @@ async def deliver_claimed(
                 sender = await sender_context.enter_async_context(carrier.sender())
                 if isinstance(sender, VoucherDeliveryClient):
                     sender.defer_throttle_body = contract.scheduled
-                if publication is not None:
-                    await publication.begin_request()
-                refusal = await _pre_post_refusal(
-                    session_maker,
-                    scheduled=contract.scheduled,
-                    send_id=send_id,
-                    expires_at=expires_at,
-                    now=now,
-                    publication=publication,
-                )
+                try:
+                    if publication is not None:
+                        await publication.begin_request()
+                except schedule_cooldown.PublicationExpired:
+                    # A retired token proves this process started nothing. Say
+                    # so, rather than reporting an unknown provider outcome.
+                    refusal = "followup_provider_pause_before_post"
+                else:
+                    refusal = await _pre_post_refusal(
+                        session_maker,
+                        scheduled=contract.scheduled,
+                        send_id=send_id,
+                        expires_at=expires_at,
+                        now=now,
+                        publication=publication,
+                    )
                 if refusal == ids.CLAIM_LEASE_LOST:
                     # The recovery or original caller owns the durable result.
                     return FOLLOWUP_SEND_UNKNOWN, refusal, 0
@@ -970,6 +982,13 @@ async def deliver_claimed(
                         if publication is not None:
                             try:
                                 await publication.publish(cooldown_until)
+                            except asyncio.CancelledError as stop:
+                                # Publishing the deadline finished regardless, and
+                                # the answer that carried it is this recipient's
+                                # one spent attempt. Account for it before this
+                                # cancellation leaves, or the row keeps no status,
+                                # no response time and nothing but a later guess.
+                                interrupted = stop
                             except (SQLAlchemyError, OSError):
                                 # The outcome transaction also writes the same deadline.
                                 logger.warning("could not publish shared pause before recording send=%s", send_id)
@@ -1007,6 +1026,9 @@ async def deliver_claimed(
             await sender_context.aclose()
         except Exception:  # noqa: BLE001 - closing the transport cannot change an observed response
             logger.warning("could not close followup transport for send=%s", send_id)
+    if interrupted is not None:
+        # The observed answer is durable now. The cancellation still happened.
+        raise interrupted
     return status, reason, requests
 
 

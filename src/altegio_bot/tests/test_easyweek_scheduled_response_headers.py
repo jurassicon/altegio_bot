@@ -1,6 +1,7 @@
 """Provider backoff belongs to the received headers even when the pool or response body fails."""
 
 import asyncio
+import contextlib
 import gzip
 import zlib
 from contextlib import AsyncExitStack
@@ -9,7 +10,8 @@ from datetime import timedelta
 import httpx
 import pytest
 import respx
-from sqlalchemy import select, text
+from sqlalchemy import event, func, select, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -19,6 +21,7 @@ from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, schedule_
 from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch as scheduler
 from altegio_bot.campaigns.easyweek_voucher_followup.schedule import stop_schedule
 from altegio_bot.easyweek_client import EasyWeekClient
+from altegio_bot.models.models import EasyWeekVoucherFollowupPause as Pause
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW
@@ -529,3 +532,56 @@ async def test_template_429_publishes_fallback_before_closing(session_maker, hea
     await stop_schedule(session_maker, batch_id=batch, schedule_id=first_id, principal="ops")
     assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: deadline)
     assert next_sender.count == 1
+
+
+@pytest.mark.parametrize("answered", [429, 503, "timeout"])
+async def test_cancellation_while_saving_the_pause_keeps_the_whole_observed_answer(session_maker, answered):
+    """A cancelled task still accounts for the response that spent the attempt.
+
+    The deadline, the HTTP status the provider actually returned, the moment it
+    was read and the one attempt are all facts by the time the shared pause is
+    being written, and only that local write may repeat. A request that produced
+    no answer has no status and no deadline to keep, and says so.
+    """
+    _, carrier, _ = await authorize(session_maker)
+    saving, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    def barrier(connection, cursor, statement, params, context, many):
+        if statement.startswith("UPDATE easyweek_voucher_followup_pauses SET cooldown_until=") and not saving.is_set():
+            saving.set()
+            connection.connection.dbapi_connection.run_async(lambda driver: release.wait())
+
+    async def reply(request):
+        requests.append(request.method)
+        if answered == "timeout":
+            raise httpx.ReadTimeout("synthetic timeout with no response", request=request)
+        return httpx.Response(answered, headers={"Retry-After": "60"})
+
+    carrier.sender = lambda: meta_sender(reply)
+    event.listen(Engine, "after_cursor_execute", barrier)
+    task = asyncio.create_task(scheduler.run_due_once(session_maker, transports=carrier, now=lambda: NOW))
+    try:
+        async with asyncio.timeout(20):
+            if answered == "timeout":
+                assert await task
+            else:
+                await saving.wait()
+                task.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+    finally:
+        release.set()
+        event.remove(Engine, "after_cursor_execute", barrier)
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+    assert requests == ["POST"]
+    async with session_maker() as db:
+        row = (await db.execute(select(Send))).scalar_one()
+        pause = await db.scalar(select(func.max(Pause.cooldown_until)))
+    assert (row.status, row.attempt_count, row.provider_message_id) == ("unknown", 1, None)
+    if answered == "timeout":
+        assert (row.http_status, pause) == (None, None)
+    else:
+        assert (row.http_status, row.answered_at, pause) == (answered, NOW, NOW + timedelta(seconds=60))

@@ -1,11 +1,14 @@
 """A retained send projection and its signed callbacks must tell a complete story."""
 
+import asyncio
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.engine import Engine
 
 from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, scheduled_dispatch
+from altegio_bot.models import whatsapp_status_keys_v1 as keys
 from altegio_bot.models.models import EasyWeekVoucherFollowupCallback as Callback
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
 from altegio_bot.models.models import WhatsAppEvent
@@ -29,8 +32,9 @@ from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import (
     _pre_upgrade_inbox,
     _previous_followup,
 )
+from altegio_bot.tests.test_easyweek_scheduled_status_backlog import payload
 from altegio_bot.tests.test_easyweek_voucher_followup_send import _ready, _run
-from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _process
+from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _ingest, _process
 
 
 async def _receipt(db, patch, kind, *, message=MESSAGE, **fields):
@@ -209,3 +213,154 @@ async def test_related_journal_limit_preserves_only_an_independent_veto(
     if independent_veto:
         await _receipt(session_maker, monkeypatch, "failed", message=other_message, code=131026)
     await _next(session_maker, expected, ui_client, monkeypatch)
+
+
+def _old_primary_inbox(patch):
+    # The pre-chronology worker kept the first unsigned fact and its event
+    # pointer when a signed envelope repeated the same delivery failure.
+    from sqlalchemy.dialects.postgresql import insert
+
+    from altegio_bot.campaigns.easyweek_voucher_production import delivery_evidence
+    from altegio_bot.models.models import EasyWeekVoucherProductionDeliveryFailure as Failure
+
+    async def old_insert(session, values, *, table=Failure):
+        stmt = insert(table).values(**values).on_conflict_do_nothing(index_elements=["fact_key"]).returning(table.id)
+        return await session.scalar(stmt)
+
+    patch.setattr(delivery_evidence, "_insert_fact", old_insert)
+
+
+async def _two_earlier_vouchers(sessions, kind):
+    """Two prior vouchers of the same customer, each with one unsigned failure."""
+    if kind == "followup":
+        await _previous_followup(sessions, True)
+        second = "wamid.second.followup"
+        batch, _ = await seed_source_batch(
+            sessions,
+            slots=[{"state": "delivered", "reuse_card": True, "booking_uuid": person(26)["booking_uuid"]}],
+            period_start=PERIOD_START - timedelta(days=62),
+            period_end=PERIOD_END - timedelta(days=62),
+        )
+        _, carrier, sender = await authorize(sessions, batch_id=batch)
+        sender.answers = [accepted(second)]
+        assert await scheduled_dispatch.run_due_once(sessions, transports=carrier, now=lambda: NOW)
+        assert sender.count == 1
+        return (MESSAGE, second)
+    # The branch's one sender and this customer's card, as a first mailing left them.
+    await _ready(sessions, slots=[{"state": "delivered"}])
+    messages = []
+    for days, who in ((62, 93), (93, 94)):
+        batch, _ = await seed_source_batch(
+            sessions,
+            slots=[{"state": "accepted", "reuse_card": True, "booking_uuid": person(who)["booking_uuid"]}],
+            period_start=PERIOD_START - timedelta(days=days),
+            period_end=PERIOD_END - timedelta(days=days),
+        )
+        messages.append(f"wamid.b{batch}s1")
+    return tuple(messages)
+
+
+@pytest.mark.parametrize(
+    ("kind", "veto_on", "veto_events", "expected"),
+    [
+        ("followup", 0, 129, PERMANENT),
+        ("followup", 1, 129, PERMANENT),
+        ("primary", 0, 129, PERMANENT),
+        ("primary", 1, 129, PERMANENT),
+        ("followup", 0, 257, UNCERTAIN),
+    ],
+)
+async def test_each_independently_readable_history_keeps_its_own_veto(
+    session_maker, monkeypatch, ui_client, kind, veto_on, veto_events, expected
+):
+    """Two prior vouchers whose journals do not both fit the shared budget.
+
+    One of them carries 128 neutral envelopes and one exact signed permanent
+    failure, so its own complete history is independently verifiable within the
+    budget. Splitting the budget between them dropped exactly that history and
+    left a proven veto unaccounted for, whichever of the two held it. A history
+    that does not fit on its own is still uncertain.
+    """
+    messages = await _two_earlier_vouchers(session_maker, kind)
+    veto, quiet = messages[veto_on], messages[1 - veto_on]
+    with monkeypatch.context() as patch:
+        if kind == "followup":
+            _pre_upgrade_inbox(patch)
+        else:
+            _old_primary_inbox(patch)
+        for message in messages:
+            await _receipt(session_maker, patch, "failed", message=message, signed=False, code=131026)
+        await _receipt(session_maker, patch, "failed", message=veto, code=131026, version=2)
+    for version in range(veto_events - 1):
+        await _receipt(session_maker, monkeypatch, "sent", message=veto, version=version)
+    for version in range(128):
+        await _receipt(session_maker, monkeypatch, "sent", message=quiet, version=version)
+    await _next(session_maker, expected, ui_client, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("removed", "expected"),
+    [("other_voucher", PERMANENT), ("own_proof", UNCERTAIN), ("shared_envelope", UNCERTAIN)],
+)
+async def test_retention_between_the_two_journal_reads_is_judged_per_message(
+    session_maker, monkeypatch, ui_client, removed, expected
+):
+    """The claim reads the journal in two steps, in READ COMMITTED.
+
+    Its transaction waits for locks, so a signed repeat can land after the
+    proof and be read here for the first time — and an envelope can be retained
+    away between selecting the IDs and reading their contents. Losing one makes
+    the messages THAT envelope accounted for unprovable, and only those:
+    treating the whole lookup as unreadable threw away a signed permanent
+    failure still on disk. Losing the proof of the message under decision, or an
+    envelope that spoke for both, still waits.
+    """
+    veto, quiet = await _two_earlier_vouchers(session_maker, "followup")
+    landed, claiming, removed_between = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    victim = None
+
+    async def arrives_while_the_claim_waits():
+        nonlocal victim
+        with monkeypatch.context() as patch:
+            _pre_upgrade_inbox(patch)
+            for message in (veto, quiet):
+                await _receipt(session_maker, patch, "failed", message=message, signed=False, code=131026)
+            if removed == "shared_envelope":
+                # One signed delivery report naming both vouchers.
+                envelope = payload(veto, "failed")
+                statuses = envelope["entry"][0]["changes"][0]["value"]["statuses"]
+                statuses[0]["timestamp"] = str(int(NOW.timestamp()))
+                statuses[0]["pricing"] = {"envelope_version": 7}
+                statuses[0]["errors"][0]["code"] = 131026
+                companion = payload(quiet, "sent")["entry"][0]["changes"][0]["value"]["statuses"][0]
+                companion["timestamp"] = str(int(NOW.timestamp()))
+                statuses.append(companion)
+                reply = await _ingest(session_maker, envelope, signed=True, monkeypatch=patch)
+                assert reply.status_code == 200 and not reply.json()["ignored"]
+                victim = reply.json()["id"]
+                await _process(session_maker, CaptureProvider(), victim)
+            else:
+                proof = await _receipt(session_maker, patch, "failed", message=veto, code=131026, version=2)
+                neighbour = await _receipt(session_maker, patch, "sent", message=quiet, version=2)
+                victim = proof if removed == "own_proof" else neighbour
+        landed.set()
+
+    def around_the_claim(connection, cursor, statement, params, context, many):
+        # The claim is the first non-probing admission lock of the pass, and
+        # nothing external runs under it.
+        if "pg_advisory_xact_lock" in statement and not claiming.is_set():
+            claiming.set()
+            connection.connection.dbapi_connection.run_async(lambda driver: arrives_while_the_claim_waits())
+        journal = keys.SIGNED_PROCESSED in statement and "wa_status_id_keys_v1(payload) &&" in statement
+        if journal and landed.is_set() and not removed_between.is_set():
+            removed_between.set()
+            connection.connection.dbapi_connection.run_async(lambda driver: _forget_envelope(session_maker, victim))
+
+    event.listen(Engine, "after_cursor_execute", around_the_claim)
+    try:
+        await _next(session_maker, expected, ui_client, monkeypatch)
+    finally:
+        event.remove(Engine, "after_cursor_execute", around_the_claim)
+    assert landed.is_set() and removed_between.is_set()
+    async with session_maker() as db:
+        assert await db.get(WhatsAppEvent, victim) is None

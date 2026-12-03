@@ -4029,3 +4029,80 @@ async def test_signed_status_history_index_upgrades_existing_inbox_and_rolls_bac
         assert await conn.fetchval("SELECT count(*) FROM whatsapp_events") == 2002
     finally:
         await conn.close()
+
+
+async def test_ordinary_passes_release_a_dead_publication_before_the_rollback(disposable_database):
+    """A rollback is blocked by an outstanding response and only by one.
+
+    A publisher that still holds its two sessions is unfinished business, and
+    the schema says so. One whose process died is not: the executor's ordinary
+    passes finish its recovery with no provider request, and the rollback that
+    was impossible until then succeeds.
+    """
+    from contextlib import AsyncExitStack
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch
+
+    head, without_pauses = "b39fa5e682d1", "23dc1f9e7a64"
+    applied = await asyncio.to_thread(_alembic, disposable_database, "upgrade", head)
+    assert applied.returncode == 0, applied.stderr
+
+    engine = create_async_engine(disposable_database, poolclass=NullPool)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    token, start = uuid_module.uuid4(), utcnow()
+
+    async def registrations() -> int:
+        async with sessions() as db:
+            return await db.scalar(text("SELECT count(*) FROM easyweek_voucher_followup_pauses"))
+
+    try:
+        async with AsyncExitStack() as held:
+            backends = []
+            for _ in range(2):
+                conn = await held.enter_async_context(engine.connect())
+                backends.append(
+                    (
+                        await conn.execute(
+                            text("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()")
+                        )
+                    ).one()
+                )
+            async with sessions.begin() as db:
+                await db.execute(
+                    text(
+                        "INSERT INTO easyweek_voucher_followup_pauses (id, source_schedule_id, publisher_pid, "
+                        "publisher_started, witness_pid, witness_started) VALUES (:id, 321, :p, :ps, :w, :ws)"
+                    ),
+                    {
+                        "id": token,
+                        "p": backends[0][0],
+                        "ps": backends[0][1],
+                        "w": backends[1][0],
+                        "ws": backends[1][1],
+                    },
+                )
+            refused = await asyncio.to_thread(_alembic, disposable_database, "downgrade", without_pauses)
+            assert refused.returncode != 0 and "Resolve pending scheduled follow-up responses" in refused.stderr
+            # Nor can an ordinary pass retire a response that is still outstanding.
+            await scheduled_dispatch.recover_stale_claims(sessions, now=start + timedelta(seconds=1))
+            assert await registrations() == 1
+
+        # Both of its sessions are gone, and only continuous observation retires it.
+        for elapsed in (1, 61, 121):
+            await scheduled_dispatch.recover_stale_claims(sessions, now=start + timedelta(seconds=elapsed))
+            assert await registrations() == 1
+        await scheduled_dispatch.recover_stale_claims(sessions, now=start + timedelta(seconds=181))
+        assert await registrations() == 0
+
+        rolled_back = await asyncio.to_thread(_alembic, disposable_database, "downgrade", without_pauses)
+        assert rolled_back.returncode == 0, rolled_back.stderr
+        async with sessions() as db:
+            assert await db.scalar(text("SELECT to_regclass('easyweek_voucher_followup_pauses')")) is None
+        restored = await asyncio.to_thread(_alembic, disposable_database, "upgrade", head)
+        assert restored.returncode == 0, restored.stderr
+        assert await registrations() == 0
+    finally:
+        await engine.dispose()

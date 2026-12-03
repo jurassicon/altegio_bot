@@ -1,6 +1,7 @@
 """A received response outlives losing its database sessions, but not its HTTP cleanup."""
 
 import asyncio
+import contextlib
 import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -10,9 +11,9 @@ from datetime import timedelta
 import httpx
 import pytest
 import respx
-from asyncpg import CannotConnectNowError
+from asyncpg import CannotConnectNowError, PostgresError
 from pydantic import SecretStr
-from sqlalchemy import delete, event, select, text, update
+from sqlalchemy import delete, event, func, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -21,10 +22,11 @@ from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch a
 from altegio_bot.campaigns.easyweek_voucher_followup.schedule import stop_schedule
 from altegio_bot.models.models import EasyWeekVoucherFollowupPause as Pause
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
+from altegio_bot.models.models import EasyWeekVoucherFollowupScheduleItem as Position
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
 from altegio_bot.settings import settings
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW, approved_meta_templates, location_map
-from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import CountingSender, StubTransports
+from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import CountingSender, StubTransports, accepted
 from altegio_bot.tests.test_easyweek_scheduled_execution import authorize
 from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as synthetic
 from altegio_bot.tests.test_easyweek_scheduled_read_admission import template_client
@@ -371,3 +373,264 @@ async def test_postgres_recovery_retries_only_persistence_of_received_post(sessi
 
 if __name__ == "__main__":
     asyncio.run(_crash_in_synthetic_post(int(sys.argv[1])))
+
+
+async def lost_sessions(sessions, token):
+    """Point a live owner's registration at the two sessions it has since lost.
+
+    The pool closes each of these backends on exit, so the recorded pair is gone
+    for good while the publisher itself keeps its reconnected gate and writer —
+    which is what a publisher looks like after both of its registered sessions
+    ended and it came back before its heartbeat could renew the opportunity.
+    """
+    gone = []
+    for _ in range(2):
+        async with sessions() as db:
+            gone.append(
+                (await db.execute(text("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()")))
+                .one()
+                ._tuple()
+            )
+    async with sessions.begin() as db:
+        await db.execute(
+            update(Pause)
+            .where(Pause.id == token)
+            .values(
+                publisher_pid=gone[0][0],
+                publisher_started=gone[0][1],
+                witness_pid=gone[1][0],
+                witness_started=gone[1][1],
+            )
+        )
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("retired_by", ["owner", "neighbour"])
+async def test_owner_cannot_start_a_request_under_a_token_its_check_retired(session_maker, method, retired_by):
+    """The maintenance that retires a registration also fences its own owner.
+
+    The publisher lost both of the sessions it registered while an outstanding
+    generation was open. Three observations keep the recovery interval
+    continuous, so the next check past it retires the token — including when
+    that check is the owner's own, immediately before it would hand its request
+    to the transport.
+    """
+    _, first, _ = await authorize(session_maker)
+    second, neighbour = await next_recipient(session_maker)
+    clock = NOW
+    opened, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    def answer(request):
+        requests.append(request.method)
+        return httpx.Response(200, json={"data": approved_meta_templates(), "messages": [{"id": "wamid.late"}]})
+
+    @asynccontextmanager
+    async def held(client):
+        async with client as ready:
+            opened.set()
+            await release.wait()
+            yield ready
+
+    if method == "GET":
+        first.reader = lambda: held(StubTransports(reader=first.reader_obj).reader())
+        first.templates_obj = template_client(answer)
+    else:
+        first.sender = lambda: held(meta_sender(answer))
+    task = asyncio.create_task(scheduler.run_due_once(session_maker, transports=first, now=lambda: clock))
+    try:
+        async with asyncio.timeout(20):
+            await opened.wait()
+            async with session_maker() as db:
+                token = await db.scalar(select(Pause.id).where(Pause.publisher_pid.is_not(None)))
+            await lost_sessions(session_maker, token)
+            for elapsed in (1, 61, 121):
+                assert not await scheduler.run_due_once(
+                    session_maker, transports=second, now=lambda: NOW + timedelta(seconds=elapsed)
+                )
+                assert second.templates_obj.calls == neighbour.count == 0
+            async with session_maker() as db:
+                assert await db.scalar(select(Pause.recover_after).where(Pause.id == token)) == NOW + timedelta(
+                    seconds=181
+                )
+            clock = NOW + timedelta(seconds=182)
+            if retired_by == "neighbour":
+                # The same decision, reached by the executor that observed it.
+                assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: clock)
+                assert neighbour.count == 1
+            release.set()
+            await task
+            assert requests == []
+    finally:
+        release.set()
+        with contextlib.suppress(Exception):
+            await task
+    async with session_maker() as db:
+        assert await db.scalar(select(Pause.id).where(Pause.id == token)) is None
+        spent = [
+            row._tuple()
+            for row in await db.execute(
+                select(Send.attempt_count, Send.status, Send.reason_code).order_by(Send.schedule_item_id)
+            )
+        ]
+    owner_row = [(1, "unknown", "followup_provider_pause_before_post")] if method == "POST" else []
+    assert spent == owner_row + ([(1, "accepted", None)] if retired_by == "neighbour" else [])
+
+
+@pytest.mark.parametrize("failing", ["discard", "close", "publish_deadline"])
+async def test_only_the_optional_removal_of_a_closed_registration_may_fail(session_maker, monkeypatch, failing):
+    """Ten seconds of window left, and a cleanup that cannot be written twice.
+
+    Closing the generation and publishing a received instruction are what other
+    admissions read, so losing either must stop this pass. Removing the closed
+    row is not: a later reservation sweeps it, and a window with ten seconds in
+    it has no second chance.
+    """
+    attempts = []
+    real = cooldown.persist_response
+
+    async def flaky(write):
+        if getattr(write, "__name__", "") != failing:
+            return await real(write)
+
+        async def unavailable():
+            attempts.append(failing)
+            raise PostgresError("synthetic write failure")
+
+        return await real(unavailable)
+
+    slot = {"state": "delivered", "attempted_at": NOW - timedelta(days=29) + timedelta(seconds=10)}
+    _, first, sender = await authorize(session_maker, slots=[slot], end=29)
+    second, sweeper = await next_recipient(session_maker)
+    sweeper.answers = [accepted("wamid.followup.sweeper")]
+    throttled = failing == "publish_deadline"
+    requests = []
+
+    def answer(request):
+        requests.append(request.method)
+        if throttled:
+            return httpx.Response(429, headers={"Retry-After": "30"})
+        return httpx.Response(200, json={"data": approved_meta_templates()})
+
+    async with asyncio.timeout(20), template_client(answer) as first.templates_obj:
+        with monkeypatch.context() as patch:
+            patch.setattr(cooldown, "PERSIST_RETRY_SECONDS", 0.01, raising=False)
+            patch.setattr(cooldown, "persist_response", flaky)
+            with contextlib.suppress(PostgresError):
+                await scheduler.run_due_once(session_maker, transports=first, now=lambda: NOW)
+    assert attempts[:2] == [failing, failing]
+    assert requests == ["GET"]
+    async with session_maker() as db:
+        spent = [row._tuple() for row in await db.execute(select(Send.status, Send.attempt_count))]
+        positions = [row._tuple() for row in await db.execute(select(Position.status).order_by(Position.id))]
+        closed = [
+            row._tuple()
+            for row in await db.execute(select(Pause.publisher_pid, Pause.witness_pid, Pause.cooldown_until))
+        ]
+    if failing == "discard":
+        assert sender.count == 1
+        assert spent == [("accepted", 1)] and positions[0] == ("attempted",)
+        # The closed row stays readable, blocks nobody, and a later ordinary
+        # reservation removes it once its own recovery interval has passed.
+        # One left by the proof's generation and one by the POST's.
+        assert closed == [(None, None, None)] * 2
+        async with session_maker.begin() as db:
+            await db.execute(update(Pause).values(recover_after=text("now() - interval '1 second'")))
+        assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: NOW)
+        async with session_maker() as db:
+            assert list(await db.scalars(select(Pause.id))) == []
+    else:
+        assert sender.count == 0 and spent == []
+        assert positions[0] == ("checking",)
+
+
+@pytest.mark.parametrize("delay", [60, 2])
+@pytest.mark.parametrize("lost", [True, False])
+async def test_neighbour_resumes_from_the_published_deadline_not_a_provisional_one(session_maker, delay, lost):
+    """A closed admission with no deadline yet is not a five minute instruction.
+
+    The first executor has already spent its own position and is publishing the
+    ``Retry-After`` its POST received. The second is mid-proof on another
+    position, so its claim is the next check that reads the pause. Whether the
+    publisher keeps the session holding the publication lock or loses it, the
+    neighbour must start nothing before the received deadline and must be
+    selected at that deadline rather than at a provisional recheck.
+    """
+    _, first, _ = await authorize(session_maker)
+    second, sender = await next_recipient(session_maker)
+    sender.answers = [accepted("wamid.followup.neighbour")]
+    posted, finish_post = asyncio.Event(), asyncio.Event()
+    publishing, finish_publish = asyncio.Event(), asyncio.Event()
+    proving, finish_proof = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    def barrier(connection, cursor, statement, params, context, many):
+        if (
+            posted.is_set()
+            and not publishing.is_set()
+            and "pg_advisory_xact_lock" in statement
+            and cooldown.PUBLICATION_LOCK in params
+        ):
+            publishing.set()
+            connection.connection.dbapi_connection.run_async(lambda driver: finish_publish.wait())
+
+    async def throttled(request):
+        requests.append(request.method)
+        posted.set()
+        await finish_post.wait()
+        return httpx.Response(429, headers={"Retry-After": str(delay)})
+
+    @asynccontextmanager
+    async def held_proof(client):
+        async with client as ready:
+            proving.set()
+            await finish_proof.wait()
+            yield ready
+
+    first.sender = lambda: meta_sender(throttled)
+    second.reader = lambda: held_proof(StubTransports(reader=second.reader_obj).reader())
+    event.listen(Engine, "after_cursor_execute", barrier)
+    owner = neighbour = None
+    try:
+        async with asyncio.timeout(25):
+            owner = asyncio.create_task(scheduler.run_due_once(session_maker, transports=first, now=lambda: NOW))
+            await posted.wait()
+            # The owner's own position is already spent, so another one is free
+            # to be leased while its response is outstanding.
+            neighbour = asyncio.create_task(scheduler.run_due_once(session_maker, transports=second, now=lambda: NOW))
+            await proving.wait()
+            finish_post.set()
+            await publishing.wait()
+            if lost:
+                async with session_maker() as db:
+                    gate = await db.scalar(select(Pause.publisher_pid).where(Pause.publisher_pid.is_not(None)))
+                await disconnect(session_maker, [gate])
+                finish_proof.set()
+                assert await neighbour
+                assert sender.count == 0
+                finish_publish.set()
+                await owner
+            else:
+                finish_proof.set()
+                finish_publish.set()
+                await asyncio.gather(owner, neighbour)
+            assert sender.count == 0
+    finally:
+        finish_post.set()
+        finish_proof.set()
+        finish_publish.set()
+        event.remove(Engine, "after_cursor_execute", barrier)
+        for task in (owner, neighbour):
+            if task is not None:
+                with contextlib.suppress(Exception):
+                    await task
+
+    deadline = NOW + timedelta(seconds=delay)
+    async with session_maker() as db:
+        assert await db.scalar(select(func.max(Pause.cooldown_until))) == deadline
+    # Admission stays closed until the received deadline, and opens at it.
+    for elapsed in sorted({1, delay - 1}):
+        await scheduler.run_due_once(session_maker, transports=second, now=lambda: NOW + timedelta(seconds=elapsed))
+        assert sender.count == 0
+    assert await scheduler.run_due_once(session_maker, transports=second, now=lambda: deadline)
+    assert sender.count == 1 and requests == ["POST"]

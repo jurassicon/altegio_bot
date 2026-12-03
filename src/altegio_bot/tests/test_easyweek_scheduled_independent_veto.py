@@ -22,6 +22,7 @@ from altegio_bot.tests.test_easyweek_scheduled_history_completeness import _rece
 from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import (
     MESSAGE,
     PERMANENT,
+    SENT,
     UNCERTAIN,
     _next,
     _pre_upgrade_inbox,
@@ -47,7 +48,12 @@ async def _older_batch(db, *, offset, state):
         (255, "exact", 256, False, PERMANENT),
         (256, "exact", 256, False, PERMANENT),
         (4, "contradicted", 4, False, UNCERTAIN),
-        (4, "foreign_repeat", 4, False, UNCERTAIN),
+        # B's own journal is complete within the budget and says the only
+        # repeat of its failure is on another route, which §14 disregards. A's
+        # is complete too, and its own failure is a classified transient one.
+        (4, "foreign_repeat", 4, False, SENT),
+        # The same evidence while A's own journal does not fit still waits.
+        (5, "foreign_repeat", 4, False, UNCERTAIN),
         (4, "incomplete", 4, False, UNCERTAIN),
         (5, "exact", 4, True, PERMANENT),
     ],

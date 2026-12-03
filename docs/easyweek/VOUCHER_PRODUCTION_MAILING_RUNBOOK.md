@@ -2225,14 +2225,34 @@ database write with a delay. No repeat provider request is needed. Stopping the
 schedule that received the response preserves the shared pause.
 For each scheduled provider request the executor registers a token and two
 independent database sessions. If one disconnects, other workers defer new
-checks and claims while the response is outstanding. If both disconnect,
+checks and claims while the response is outstanding. While a response is
+outstanding and no deadline is readable yet, the deferral is not an
+instruction: those positions keep the time they were already due at, so the
+deadline the provider actually sent is honoured from its own moment. A position
+deferred like this can therefore be selected two seconds later if that is what
+the response said. If both sessions disconnect,
 the first observation of their loss starts a three-minute recovery interval.
 A worker that still owns the request can reset the interval with its heartbeat.
 A PostgreSQL restart or a gap of more than 90 seconds between observations
-starts the interval again. Following a crash, keep a healthy scheduler polling
+starts the interval again. Retiring a registration takes that registration's
+own continuous observations: an observation the maintenance could not take,
+because another session held the row, does not let the same maintenance discard
+it a moment later. Following a crash, keep a healthy scheduler polling
 for the full interval so it can release the orphan. A worker cut off from the
-database for that whole interval can also lose its token.
+database for that whole interval can also lose its token. The maintenance
+fences the owner too: an executor whose own check retires its registration
+starts no request under it, and Ops shows the spent attempt with its refusal
+reason and no provider call. Ordinary passes carry this recovery forward even
+when no position is due and no claim is stale, so a process that died on the
+last position of all does not leave a registration outstanding.
 A complete response retires its reservation before the transport closes.
+Removing the closed row is optional: if that delete cannot be written the pass
+continues and a later reservation sweeps it, while a failure to close the
+registration or to publish a received deadline still stops the pass.
+A task cancelled while the shared pause is being written still records the
+deadline, the HTTP status the provider returned, the time it was read and the
+one spent attempt; only that local write may repeat. A request that produced no
+answer records no status and no deadline, and its outcome stays unknown.
 The deadline is stored in
 `easyweek_voucher_followup_pauses`. The source schedule's `cooldown_until`
 is updated when its row is available. To determine when work can resume,
@@ -2296,9 +2316,15 @@ earlier read. If evidence is missing or the journal limit prevents ordering
 the events, Ops shows an uncertain delivery failure and zero attempts. A
 separately proven permanent refusal on another message for that customer
 and route remains an exclusion.
-This includes a small complete message history alongside a message that uses
-up the historical lookup budget. A genuinely ambiguous failure on the second
-message still leaves the position waiting. For an early signed callback
+Each earlier message whose own signed history can be read within the
+historical lookup budget is evaluated separately, so one long history does not
+hide another message's proven veto and the verdict does not depend on how many
+other messages happen to share the lookup. A message whose own history does not
+fit the budget stays uncertain, and so does a genuinely ambiguous failure on it.
+If an inbox envelope is retained away between selecting the journal IDs and
+reading their contents, only the messages that envelope accounted for become
+uncertain; a surviving exact signed permanent failure on another message still
+excludes the position. For an early signed callback
 without a Meta timestamp, the response and binding records can identify which
 callback wrote the stored timestamp. Binding time cannot establish whether a
 read preceded the failure.

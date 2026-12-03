@@ -74,17 +74,24 @@ class Repeats:
 async def _small_histories(
     session: AsyncSession, message_ids: set[str], matching: Callable[[ColumnElement], Select]
 ) -> set[str]:
-    """After a shared overflow, inspect only histories that fit in their share.
+    """After a shared overflow, name the messages whose OWN history still fits.
 
-    The correlated existence probe skips at most budget // ids rows per ID.
-    Its SQL, result size and total work bound do not scale as budget * ids.
+    The question each message answers is whether its complete evidence can be
+    read within the shared budget — not whether it fits in an equal share of
+    it. A share made the answer depend on how many other messages happened to
+    be in the same lookup: two prior vouchers with 128 and 129 events each have
+    a readable history, and the one holding the permanent failure was dropped
+    for exceeding half the budget, leaving a proven veto unaccounted for.
+
+    The correlated existence probe skips at most one budget of index rows per
+    ID, which is what bounds this. Nothing is transferred: each history is read
+    separately afterwards, within the same budget.
     """
     if not 1 < len(message_ids) <= MAX_HISTORICAL_FACTS:
         return set()
     candidates = select(func.unnest(cast(sorted(message_ids), ARRAY(Text))).label("message_id")).subquery()
     message = candidates.c.message_id
-    share = MAX_HISTORICAL_FACTS // len(message_ids)
-    overflow = matching(message).correlate(candidates).offset(share).limit(1).exists()
+    overflow = matching(message).correlate(candidates).offset(MAX_HISTORICAL_FACTS).limit(1).exists()
     return set(await session.scalars(select(message).where(~overflow)))
 
 
@@ -100,10 +107,28 @@ async def _projection_rows(session: AsyncSession, query: Select, message, source
     has_facts = probe.where(message == candidates.c.message_id).correlate(candidates).exists()
     ids = set(await session.scalars(select(candidates.c.message_id).where(has_facts)))
     complete = await _small_histories(session, ids, lambda candidate: probe.where(message == candidate))
-    if not complete:
-        return [], False
-    rows = (await session.execute(query.where(message.in_(complete)).limit(MAX_HISTORICAL_FACTS + 1))).all()
-    return (list(rows) if len(rows) <= MAX_HISTORICAL_FACTS else []), False
+    # Each message that survived is evaluated on its own facts, read within the
+    # same budget, so one noisy history cannot discard another's evidence.
+    rows = []
+    for message_id in sorted(complete):
+        own = (await session.execute(query.where(message == message_id).limit(MAX_HISTORICAL_FACTS + 1))).all()
+        if len(own) <= MAX_HISTORICAL_FACTS:
+            rows.extend(own)
+    return rows, False
+
+
+# Returns, for each signed event, the message IDs of this lookup it carries.
+# Which messages an event accounts for has to be known BEFORE its payload is
+# read: under READ COMMITTED the envelope can be retained away between the two
+# reads, and then only the messages that event spoke for become unprovable.
+# Treating the whole lookup as unprovable discarded evidence that was still
+# there, and the message whose own proof vanished is the one that must wait.
+_SIGNED_HITS = (
+    "SELECT id, ARRAY(SELECT m FROM unnest(CAST(:ids AS text[])) AS m "
+    "       WHERE md5(m) = ANY(wa_status_id_keys_v1(payload))) AS messages "
+    "FROM whatsapp_events WHERE " + keys.SIGNED_PROCESSED + " AND wa_status_id_keys_v1(payload) && "
+    "ARRAY(SELECT md5(m) FROM unnest(CAST(:ids AS text[])) AS m) ORDER BY id LIMIT :limit"
+)
 
 
 async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt]) -> Repeats:
@@ -117,31 +142,43 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt]) -> 
     message_ids = {f.message_id for f in facts}
     signed = select(WhatsAppEvent.id).where(text(keys.SIGNED_PROCESSED))
     message_keys = func.wa_status_id_keys_v1(WhatsAppEvent.payload)
-    hits = signed.where(
-        text("wa_status_id_keys_v1(payload) && ARRAY(SELECT md5(id) FROM unnest(CAST(:ids AS text[])) AS id)")
-    ).limit(MAX_HISTORICAL_FACTS + 1)
-    ids = list(await session.scalars(hits, {"ids": sorted(message_ids)}))
-    if len(ids) > MAX_HISTORICAL_FACTS:
+    hits = text(_SIGNED_HITS).bindparams(limit=MAX_HISTORICAL_FACTS + 1)
+    found = (await session.execute(hits, {"ids": sorted(message_ids)})).all()
+    batches = [found]
+    if len(found) > MAX_HISTORICAL_FACTS:
         complete = await _small_histories(
             session, message_ids, lambda message: signed.where(message_keys.op("&&")(array([func.md5(message)])))
         )
         result.incomplete_messages = message_ids - complete
-        if not complete:
-            return result
-        ids = list(await session.scalars(hits, {"ids": sorted(complete)}))
-        if len(ids) > MAX_HISTORICAL_FACTS:
-            result.incomplete_messages = message_ids
-            return result
-    if not ids:
-        return result
-    # Transfer and parse at most one budget of payloads, even on overflow.
-    # Reapply authenticity and detect retention between the two reads.
+        # Each message whose own journal is readable is evaluated separately,
+        # within the same budget. Pooling them again would discard a complete,
+        # independently verifiable history because another one is long.
+        batches = []
+        for message_id in sorted(complete):
+            own = (await session.execute(hits, {"ids": [message_id]})).all()
+            if len(own) > MAX_HISTORICAL_FACTS:
+                result.incomplete_messages.add(message_id)
+                continue
+            batches.append(own)
+    for batch in batches:
+        await _apply_signed_batch(session, batch, by_identity, result)
+    return result
+
+
+async def _apply_signed_batch(session: AsyncSession, batch: list, by_identity: dict, result: Repeats) -> None:
+    """Read and classify one bounded batch of retained payloads."""
+    if not batch:
+        return
+    accounted = {row.id: set(row.messages) for row in batch}
+    # Transfer and parse at most one budget of payloads per batch, even on
+    # overflow. Reapply authenticity and detect retention between the two reads.
     events = list(
-        await session.scalars(select(WhatsAppEvent).where(WhatsAppEvent.id.in_(ids), text(keys.SIGNED_PROCESSED)))
+        await session.scalars(
+            select(WhatsAppEvent).where(WhatsAppEvent.id.in_(list(accounted)), text(keys.SIGNED_PROCESSED))
+        )
     )
-    if len(events) != len(ids):
-        result.incomplete_messages = message_ids
-        return result
+    for event_id in accounted.keys() - {event.id for event in events}:
+        result.incomplete_messages |= accounted[event_id]
     for event in events:
         if is_chatwoot_sourced(event, event.payload):
             continue
@@ -163,7 +200,6 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt]) -> 
                     # Older workers validated against processing time, not receipt time.
                     # A different plausible instant remains a distinct fact.
                     result.uncertain.add(candidate)
-    return result
 
 
 def primary_success_columns(item, attempt):

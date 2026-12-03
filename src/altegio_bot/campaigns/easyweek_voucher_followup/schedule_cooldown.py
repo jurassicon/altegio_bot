@@ -1,8 +1,10 @@
 """Provider backoff shared by every automatic Karlsruhe follow-up."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -16,6 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 
 from altegio_bot.models.models import EasyWeekVoucherFollowupPause as Pause
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
+
+logger = logging.getLogger(__name__)
 
 ADMISSION_LOCK = "ew_scheduled_karlsruhe_reads"
 PUBLICATION_LOCK = "ew_scheduled_karlsruhe_publication"
@@ -111,8 +115,28 @@ _REGISTERED_BACKENDS = """
      LEFT JOIN pg_stat_activity a ON a.pid = p.publisher_pid AND a.backend_start = p.publisher_started
      LEFT JOIN pg_stat_activity b ON b.pid = p.witness_pid AND b.backend_start = p.witness_started
 """
-_ORPHANS = (
-    "SELECT p.id " + _REGISTERED_BACKENDS + " WHERE p.publisher_pid IS NOT NULL AND a.pid IS NULL AND b.pid IS NULL"
+# One statement decides each orphaned registration, because observing its
+# recovery interval and retiring it are the same decision. Two statements with
+# independent SKIP LOCKED could skip the observation of a row another session
+# held and still delete it a moment later on the interval that observation was
+# there to restart, which released a received instruction nobody had published.
+# The CTE takes the row lock once, so a row it cannot lock is left untouched by
+# both halves, and the UPDATE and the DELETE act on disjoint sets.
+_OBSERVE_ORPHANS = (
+    "WITH orphan AS MATERIALIZED ("
+    "  SELECT p.id, CASE "
+    "    WHEN p.recover_after IS NULL OR p.recovery_seen_at IS NULL OR p.recovery_seen_at < :oldest "
+    "      OR p.recovery_server_started IS DISTINCT FROM pg_postmaster_start_time() "
+    "    THEN :deadline ELSE p.recover_after END AS due "
+    + _REGISTERED_BACKENDS
+    + "  WHERE p.publisher_pid IS NOT NULL AND a.pid IS NULL AND b.pid IS NULL "
+    "  FOR UPDATE OF p SKIP LOCKED"
+    "), observed AS ("
+    "  UPDATE easyweek_voucher_followup_pauses t SET recover_after = o.due, recovery_seen_at = :moment, "
+    "    recovery_server_started = pg_postmaster_start_time() "
+    "  FROM orphan o WHERE t.id = o.id AND o.due > :moment"
+    ") DELETE FROM easyweek_voucher_followup_pauses "
+    "WHERE id IN (SELECT id FROM orphan WHERE due <= :moment)"
 )
 
 
@@ -128,27 +152,11 @@ async def _lost_publisher(session: AsyncSession, moment: datetime) -> bool:
     if not await session.scalar(missing):
         return False
     # Recovery requires a continuous opportunity for the live publisher to
-    # reconnect to this PostgreSQL instance. An outage or restart between
-    # observations must not consume that interval.
+    # reconnect to this PostgreSQL instance. An outage, a restart or a skipped
+    # observation between two of them must not consume that interval.
     await session.execute(
-        text(
-            "UPDATE easyweek_voucher_followup_pauses SET recover_after = CASE "
-            "WHEN recover_after IS NULL OR recovery_seen_at IS NULL OR recovery_seen_at < :oldest "
-            "OR recovery_server_started IS DISTINCT FROM pg_postmaster_start_time() "
-            "THEN :deadline ELSE recover_after END, "
-            "recovery_seen_at = :moment, recovery_server_started = pg_postmaster_start_time() WHERE id IN ("
-            + _ORPHANS
-            + " FOR UPDATE OF p SKIP LOCKED)"
-        ),
+        text(_OBSERVE_ORPHANS),
         {"oldest": moment - OBSERVATION_GAP, "moment": moment, "deadline": moment + RECOVERY_INTERVAL},
-    )
-    await session.execute(
-        text(
-            "DELETE FROM easyweek_voucher_followup_pauses WHERE id IN ("
-            + _ORPHANS
-            + " AND p.recover_after <= :moment FOR UPDATE OF p SKIP LOCKED) AND recover_after <= :moment"
-        ),
-        {"moment": moment},
     )
     return bool(await session.scalar(missing))
 
@@ -272,12 +280,18 @@ class ResponsePublication:
         self.token = None
 
         # A lost DELETE acknowledgement is harmless: admission already sees a
-        # completed generation. If cleanup fails, a later reservation sweeps it.
+        # completed generation. So is a DELETE that cannot be written at all —
+        # the row this leaves behind holds nobody back and the next reservation
+        # sweeps it, while failing the caller here would cost a recipient the
+        # one attempt their window still had room for.
         async def discard() -> None:
             async with self.writer.begin():
                 await self.writer.execute(delete(Pause).where(Pause.id == token, Pause.cooldown_until.is_(None)))
 
-        await persist_response(discard)
+        try:
+            await persist_response(discard)
+        except _DATABASE_ERROR:
+            logger.warning("could not remove the closed scheduled publication %s", token)
 
     async def publish(self, deadline: datetime) -> None:
         token = self.token
@@ -393,7 +407,24 @@ async def try_lock_admission(session: AsyncSession, moment: datetime) -> bool:
     return not await _lost_publisher(session, moment)
 
 
-async def active_until(session: AsyncSession, moment: datetime) -> datetime | None:
+@dataclass(frozen=True)
+class ProviderPause:
+    """Why admission is closed, and whether a provider has named the deadline.
+
+    ``durable`` tells the two apart, because they schedule differently. A
+    deadline a provider sent is the instruction: nothing may run until it, and
+    the position resumes exactly at it. An outstanding generation whose
+    instruction is not readable yet closes admission just as firmly, but
+    ``until`` is only this check's own horizon — treating it as the instruction
+    turned a two second wait into a five minute one and made the neighbour miss
+    the real deadline by minutes.
+    """
+
+    until: datetime
+    durable: bool
+
+
+async def active_until(session: AsyncSession, moment: datetime) -> ProviderPause | None:
     deadline = await session.scalar(
         select(
             func.greatest(
@@ -402,11 +433,13 @@ async def active_until(session: AsyncSession, moment: datetime) -> datetime | No
             )
         )
     )
-    if deadline is None and await _lost_publisher(session, moment):
+    if deadline is not None:
+        return ProviderPause(deadline, True)
+    if await _lost_publisher(session, moment):
         # A read or a claim which was already in progress checks the same
         # reservation as a fresh lease. Missing evidence cannot admit a POST.
-        return moment + RECHECK_INTERVAL
-    return deadline
+        return ProviderPause(moment + RECHECK_INTERVAL, False)
+    return None
 
 
 async def extend(session: AsyncSession | AsyncConnection, schedule_id: int, deadline: datetime) -> None:

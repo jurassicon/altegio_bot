@@ -680,6 +680,15 @@ unrelated positive, or the signature of the failure was recovered later.
 The executor checks the provenance of the positive before interpreting the
 conflict flag on the old failure.
 
+On a historical overflow each message is judged on its own journal, read
+within the shared budget, so a long history cannot hide another message's
+proven veto and the verdict does not depend on which other messages share the
+lookup. A message whose own history exceeds the budget stays uncertain. The
+journal is read in two steps and the final claim reads it in READ COMMITTED,
+so an envelope can be retained away between them: that makes the messages THAT
+envelope accounted for uncertain and no others, including when one envelope
+carried several message IDs.
+
 For an earlier follow-up, a recorded failure must be accounted for by a
 classifiable fact. Ordering a temporary failure also requires evidence for
 each recorded read or delivery that could change that decision. This applies
@@ -720,13 +729,25 @@ The executor reserves a publication before the proof and gives each subsequent
 HTTP request its own token. The reservation records two independent PostgreSQL
 sessions by PID and backend start time. Neither holds a transaction during HTTP.
 While a response is outstanding, loss of one backend holds other admissions.
-Loss of both starts a recovery interval on the first database observation.
+Holding an admission is not an instruction: until a provider has named a
+deadline, a position deferred this way keeps the time it was already due at, so
+the received deadline is honoured from its own moment rather than from a
+provisional recheck. Loss of both starts a recovery interval on the first
+database observation.
 A live executor renews this opportunity while it can reach PostgreSQL.
-Recovery requires continuous observations on the same PostgreSQL instance.
+Recovery requires continuous observations on the same PostgreSQL instance,
+each of them this registration's own: observing its interval and retiring it
+are one decision on one locked row, so a skipped observation cannot be followed
+by a deletion on the interval it was there to restart.
 If the owner disappears, another executor can retire the token after the
-recovery interval.
+recovery interval. Ordinary passes carry that recovery forward even with an
+empty queue, which is what releases the registration of a process that died on
+the last position.
 An executor that observes its token has been retired cannot initiate a new
-request under it. A received delay is committed to the shared pause table
+request under it. The admission read is itself that maintenance, so ownership
+is decided on what the same transaction commits: a check that retires its own
+registration refuses, with one spent attempt and zero requests.
+A received delay is committed to the shared pause table
 independently of any schedule row. The executor also updates the original
 schedule's deadline if it can lock the row immediately. Admission uses the
 latest deadline from either table, including deadlines on stopped schedules.
@@ -735,7 +756,15 @@ Another schedule can resume at the original deadline even while the source
 schedule remains locked.
 Accounting for a response releases that request's reservation before HTTP
 cleanup. A slow client close therefore cannot extend a saved deadline or
-create a pause after a complete acceptance.
+create a pause after a complete acceptance. Removing the closed reservation row
+is optional: a delete that cannot be written leaves a row that holds nobody
+back and the next reservation sweeps it, while closing the reservation and
+publishing a received deadline still stop the pass if they cannot be written.
+A cancellation that arrives while the shared pause is being saved does not
+discard the rest of the answer: the deadline, the observed HTTP status, its
+response time and the one attempt are all durable before the cancellation
+leaves, and only the local write repeats. A request with no answer keeps no
+status and no deadline.
 A scheduled Meta template GET returning 429 without a usable waiting time
 publishes the five-minute fallback at receipt. A complete message response
 is recorded before releasing its HTTP stream. The scheduled POST accepts

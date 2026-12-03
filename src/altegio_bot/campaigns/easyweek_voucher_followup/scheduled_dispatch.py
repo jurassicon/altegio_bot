@@ -166,6 +166,11 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
     )
     found = (await session.execute(sel)).one_or_none()
     if found is None:
+        # An empty queue is still the pass that carries an orphaned
+        # registration's recovery forward. A process that died on the last
+        # position of all must not leave one outstanding for ever, with nobody
+        # left to read it and a schema that cannot be rolled back because of it.
+        await schedule_cooldown.try_lock_admission(session, moment)
         return False, None
     position, rule, source, attempt = found
     stopped_at = await source_schedule_stopped_at(session, source_item_id=source.id)
@@ -223,7 +228,12 @@ async def _lease(session: AsyncSession, moment: datetime) -> tuple[bool, Work | 
         return False, None
     cooldown = await schedule_cooldown.active_until(session, moment)
     if cooldown is not None:
-        _finish(position, "waiting", PROVIDER_PAUSE, moment, min(until, cooldown))
+        if not cooldown.durable:
+            # Admission is closed and no provider has named a deadline yet.
+            # Leave this position exactly as due as it was, so the instruction
+            # that lands is honoured from its own moment.
+            return False, None
+        _finish(position, "waiting", PROVIDER_PAUSE, moment, min(until, cooldown.until))
         return True, None
     if await session.scalar(
         select(Position.id)
@@ -251,6 +261,7 @@ async def _resolve(
     *,
     cooldown_until: datetime | None = None,
     resume_at: datetime | None = None,
+    unresolved_pause: bool = False,
 ) -> None:
     # A cancelled reader can still establish a provider-wide pause. Commit it
     # independently, before taking the batch lock shared with operator STOP.
@@ -273,9 +284,12 @@ async def _resolve(
             _finish(position, "expired", reason, moment)
         elif state == "waiting":
             next_check = max(resume_at or moment, cooldown_until or moment)
-            if next_check <= moment:
+            if next_check <= moment and not unresolved_pause:
+                # Nothing names when this becomes checkable again. A shared
+                # pause whose instruction is not readable yet does: as soon as
+                # it is, which is why it keeps the position due instead.
                 next_check = moment + RECHECK_INTERVAL
-            _finish(position, state, reason, moment, min(work.until, next_check))
+            _finish(position, state, reason, moment, min(work.until, max(next_check, moment)))
         else:
             _finish(position, state, reason, moment)
 
@@ -368,7 +382,11 @@ async def _claim(
             return send_ledger.ClaimOutcome(False, CHECK_TIMEOUT)
         pause = await schedule_cooldown.active_until(session, moment)
         if pause is not None:
-            _finish(position, "waiting", PROVIDER_PAUSE, moment, min(work.until, pause))
+            # A deadline a provider sent is when this position resumes. One
+            # that is merely not readable yet leaves it due, so the instruction
+            # which lands a moment later is honoured from its own moment.
+            next_check = min(work.until, pause.until) if pause.durable else moment
+            _finish(position, "waiting", PROVIDER_PAUSE, moment, next_check)
             return send_ledger.ClaimOutcome(False, PROVIDER_PAUSE)
         outcome = await send_ledger.spend_attempt(
             session,
@@ -411,7 +429,7 @@ async def _run_work(
 ) -> bool:
     cooldown: datetime | None = None
     deferred = False
-    shared_pause: datetime | None = None
+    shared_pause: schedule_cooldown.ProviderPause | None = None
 
     def remember_retry(delay: float) -> datetime:
         nonlocal cooldown
@@ -434,12 +452,17 @@ async def _run_work(
                 raise _ReadDeferred from None
             async with session_maker.begin() as session:
                 await schedule_cooldown.lock_admission(session)
-                if not await publication.owns_request(session):
-                    deferred = True
-                    raise _ReadDeferred
+                # The admission read is also this generation's maintenance: it
+                # can retire an orphaned registration, including this reader's
+                # own. So ownership is decided after it, on the state the same
+                # transaction commits, and never on the state before it.
                 shared_pause = await schedule_cooldown.active_until(session, now())
+                retired = not await publication.owns_request(session)
+            if retired:
+                deferred = True
+                raise _ReadDeferred
             moment = now()
-            deferred = moment >= work.until or (shared_pause is not None and shared_pause > moment)
+            deferred = moment >= work.until or (shared_pause is not None and shared_pause.until > moment)
         if deferred:
             raise _ReadDeferred
 
@@ -469,7 +492,8 @@ async def _run_work(
             EXPIRED if moment >= work.until else PROVIDER_PAUSE,
             moment,
             cooldown_until=cooldown,
-            resume_at=shared_pause,
+            resume_at=shared_pause.until if shared_pause is not None and shared_pause.durable else None,
+            unresolved_pause=shared_pause is not None and not shared_pause.durable,
         )
         return True
     except TimeoutError:
@@ -526,6 +550,12 @@ async def _run_work(
 
 async def recover_stale_claims(session_maker: async_sessionmaker[AsyncSession], *, now: datetime) -> None:
     """Reconcile one batch of stale, unanswered POSTs without ever resending."""
+    async with session_maker.begin() as session:
+        # Its own transaction, ahead of any row lock, so this reads nothing
+        # under the admission locks and keeps the documented order. A pass that
+        # finds no stale claim and no due position still observes an orphaned
+        # registration, which is the only way one gets retired at all.
+        await schedule_cooldown.try_lock_admission(session, now)
     async with session_maker.begin() as session:
         rows = await session.scalars(
             select(Send)
