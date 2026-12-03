@@ -33,9 +33,10 @@ import asyncio
 import json
 import logging
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from datetime import datetime
 from types import TracebackType
 from typing import Any, Final
 
@@ -43,6 +44,7 @@ import httpx
 
 from altegio_bot.easyweek_client import _parse_retry_after
 from altegio_bot.settings import settings
+from altegio_bot.utils import utcnow
 
 logger = logging.getLogger("easyweek_voucher_delivery")
 
@@ -160,6 +162,11 @@ class DeliveryOutcome:
     provider_message_id: str | None = None
     http_status: int | None = None
     retry_after_seconds: float | None = None
+    # When the transport read the status line. An attempt's response time is a
+    # fact of the answer, not of whenever the caller got round to writing it
+    # down: a cancellation arriving while the body is still coming in must not
+    # move it, and neither may a slow body or a busy accounting pool.
+    answered_at: datetime | None = None
 
     @property
     def accepted(self) -> bool:
@@ -219,6 +226,9 @@ class VoucherDeliveryClient:
         self._graph_url = (graph_url if graph_url is not None else settings.whatsapp_graph_url).strip().rstrip("/")
         self._api_version = (api_version if api_version is not None else settings.whatsapp_api_version).strip()
         self.defer_throttle_body = False
+        # The caller's own clock, so a recorded response time is on the same
+        # scale as the deadlines and windows that caller reasons about.
+        self.clock: Callable[[], datetime] = utcnow
         self._response_cleanup = AsyncExitStack()
         self._client = httpx.AsyncClient(
             timeout=timeout or _DEFAULT_TIMEOUT,
@@ -280,6 +290,7 @@ class VoucherDeliveryClient:
 
         headers = {"Authorization": f"Bearer {self._token}"}
         status = None
+        answered = None
         content = None
         try:
             if self.defer_throttle_body:
@@ -287,6 +298,7 @@ class VoucherDeliveryClient:
                 request = self._client.build_request("POST", url, headers=headers, json=payload)
                 response = await self._client.send(request, stream=True)
                 status = response.status_code
+                answered = self.clock()
                 delay = (
                     _parse_retry_after(response.headers.get("Retry-After"))
                     if status == 429 or 500 <= status < 600
@@ -300,6 +312,7 @@ class VoucherDeliveryClient:
                         outcome=DELIVERY_UNKNOWN,
                         reason=REASON_RATE_LIMITED if status == 429 else REASON_SERVER_ERROR,
                         http_status=status,
+                        answered_at=answered,
                         retry_after_seconds=delay,
                     )
                 if not response.is_closed:
@@ -312,11 +325,14 @@ class VoucherDeliveryClient:
                 if 200 <= status < 300:
                     content = await _complete_message_body(response)
                     if content is None:
-                        return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_UNREADABLE, http_status=status)
+                        return DeliveryOutcome(
+                            outcome=DELIVERY_UNKNOWN, reason=REASON_UNREADABLE, http_status=status, answered_at=answered
+                        )
                 else:
                     await response.aread()
             else:
                 response = await self._client.post(url, headers=headers, json=payload)
+                answered = self.clock()
         except asyncio.CancelledError as stop:
             if status is None:
                 # Nothing was answered yet, so there is nothing to record.
@@ -327,27 +343,38 @@ class VoucherDeliveryClient:
             logger.error("easyweek_voucher_delivery: send cancelled after status=%s — outcome UNKNOWN", status)
             self._response_cleanup.push_async_callback(response.aclose)
             raise DeliveryInterrupted(
-                DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_UNREADABLE, http_status=status),
+                DeliveryOutcome(
+                    outcome=DELIVERY_UNKNOWN,
+                    reason=REASON_UNREADABLE,
+                    http_status=status,
+                    answered_at=answered,
+                ),
                 stop,
             ) from stop
         except httpx.TimeoutException:
             # The request may have been delivered and the answer lost.
             logger.error("easyweek_voucher_delivery: send timed out — outcome UNKNOWN, no retry")
-            return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_TIMEOUT, http_status=status)
+            return DeliveryOutcome(
+                outcome=DELIVERY_UNKNOWN, reason=REASON_TIMEOUT, http_status=status, answered_at=answered
+            )
         except httpx.HTTPError as exc:
             # Only the exception CLASS: an httpx message can embed the full URL.
             logger.error(
                 "easyweek_voucher_delivery: transport failure error_type=%s — outcome UNKNOWN, no retry",
                 type(exc).__name__,
             )
-            return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_TRANSPORT, http_status=status)
+            return DeliveryOutcome(
+                outcome=DELIVERY_UNKNOWN, reason=REASON_TRANSPORT, http_status=status, answered_at=answered
+            )
 
         status = response.status_code
         logger.info("easyweek_voucher_delivery: send status=%s attempts=1", status)
 
         if status in _REDIRECT_STATUSES:
             # Not followed, but the request did leave this process.
-            return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_REDIRECT, http_status=status)
+            return DeliveryOutcome(
+                outcome=DELIVERY_UNKNOWN, reason=REASON_REDIRECT, http_status=status, answered_at=answered
+            )
 
         if 200 <= status < 300:
             try:
@@ -364,11 +391,13 @@ class VoucherDeliveryClient:
                     outcome=DELIVERY_UNKNOWN,
                     reason=REASON_NO_MESSAGE_ID,
                     http_status=status,
+                    answered_at=answered,
                 )
             return DeliveryOutcome(
                 outcome=DELIVERY_ACCEPTED,
                 provider_message_id=identifier,
                 http_status=status,
+                answered_at=answered,
             )
 
         if status == 429:
@@ -376,15 +405,19 @@ class VoucherDeliveryClient:
                 outcome=DELIVERY_UNKNOWN,
                 reason=REASON_RATE_LIMITED,
                 http_status=status,
+                answered_at=answered,
                 retry_after_seconds=_parse_retry_after(response.headers.get("Retry-After")),
             )
         if status == 409:
-            return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_CONFLICT, http_status=status)
+            return DeliveryOutcome(
+                outcome=DELIVERY_UNKNOWN, reason=REASON_CONFLICT, http_status=status, answered_at=answered
+            )
         if 500 <= status < 600:
             return DeliveryOutcome(
                 outcome=DELIVERY_UNKNOWN,
                 reason=REASON_SERVER_ERROR,
                 http_status=status,
+                answered_at=answered,
                 retry_after_seconds=_parse_retry_after(response.headers.get("Retry-After")),
             )
 
@@ -393,10 +426,14 @@ class VoucherDeliveryClient:
             # A rejection still does not re-open the send: the ledger allows one
             # attempt for the lifetime of the row.
             logger.error("easyweek_voucher_delivery: send rejected status=%s", status)
-            return DeliveryOutcome(outcome=DELIVERY_REJECTED, reason=REASON_REJECTED, http_status=status)
+            return DeliveryOutcome(
+                outcome=DELIVERY_REJECTED, reason=REASON_REJECTED, http_status=status, answered_at=answered
+            )
 
         logger.error("easyweek_voucher_delivery: unattributable status=%s — UNKNOWN", status)
-        return DeliveryOutcome(outcome=DELIVERY_UNKNOWN, reason=REASON_UNREADABLE, http_status=status)
+        return DeliveryOutcome(
+            outcome=DELIVERY_UNKNOWN, reason=REASON_UNREADABLE, http_status=status, answered_at=answered
+        )
 
 
 def _carries_meta_error(response: httpx.Response) -> bool:

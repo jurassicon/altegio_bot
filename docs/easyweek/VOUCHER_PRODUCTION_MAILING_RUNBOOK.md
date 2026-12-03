@@ -2267,8 +2267,12 @@ outcome stays unknown, the POST is never repeated, and Ops and its JSON show
 one spent attempt with that HTTP status after recovery. A request that produced
 no answer records no status and no deadline, and its outcome stays unknown.
 The schedule's **Ответ Meta** column shows the recorded HTTP status and the time
-of the response in Karlsruhe. After a timeout without a response, the status
-JSON returns null for both `http_status` and `http_response_at`.
+of the response in Karlsruhe. That time is the moment the transport read the
+status line. Reading the body, an interrupted or cancelled read, closing the
+client and waiting for the accounting pool all come after it and do not move
+it, and the shared pause of a `Retry-After` is measured from the same moment.
+After a timeout without a response, the status JSON returns null for both
+`http_status` and `http_response_at`.
 The deadline is stored in
 `easyweek_voucher_followup_pauses`. The source schedule's `cooldown_until`
 is updated when its row is available. To determine when work can resume,
@@ -2337,16 +2341,25 @@ limit of 256 full webhook payloads across the messages it checks. A webhook
 covering several messages uses one payload slot. On overflow, a webhook
 reporting only `sent` for the message under review counts toward its history
 and its retention can be checked by ID. Delivery for a different message in
-the same webhook is considered only for that message. The one payload limit
+the same webhook is considered only for that message. A status the handler does
+not process, or one about another message, is part of no history even though
+the hashed identifier key carries it; that key only preselects webhooks to
+inspect. The one payload limit
 also covers the proof of which callback stamped a delivered or read counter,
 and each webhook is read once; retention after it was read does not unprove it.
+That limit is divided across the whole check: a failure already stored with a
+verified signature needs no journal read, so the single webhook proving what
+stamped its counter is reserved before the journal lookup selects histories.
 The executor prioritises evidence of a permanent failure, and asks whether a
 history fits the whole limit rather than an equal share of it, sampling each
-readable history on its own. When the limit cannot hold all of them, it reads
-the one a retained signed webhook can speak for: a permanent code in a stored
-projection is only a hint until a signed webhook names that exact message. The
-decision therefore does not depend on which identifier sorts first. Full
-projections are fetched by the identifiers the compact sample chose, so a fact
+readable history on its own and re-reading each of them in its own statement.
+The overflow starts at the limit itself, not at twice it. When the limit cannot
+hold all of them, it reads the one a retained signed webhook can speak for: a
+webhook reporting a failure for that exact message, because a permanent code in
+a stored projection is only a hint, and a signed `sent` — on that message or on
+another one in the same webhook — proves no failure. The decision therefore
+does not depend on which identifier sorts first. Full projections are fetched
+by the identifiers the compact sample chose, so a fact
 another transaction stores between the two reads neither discards another
 message's provable veto nor turns it into an uncertain one. Statuses are
 compared as the webhook handler normalises them, so case and ordinary or

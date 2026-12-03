@@ -934,6 +934,9 @@ async def deliver_claimed(
                 sender = await sender_context.enter_async_context(carrier.sender())
                 if isinstance(sender, VoucherDeliveryClient):
                     sender.defer_throttle_body = contract.scheduled
+                    # Stamp the answer on this run's clock, at the moment the
+                    # transport reads the status line.
+                    sender.clock = now
                 try:
                     if publication is not None:
                         await publication.begin_request()
@@ -975,7 +978,13 @@ async def deliver_claimed(
                 logger.warning("followup transport returned no result for send=%s", send_id)
 
             if answer is not None:
-                received_at = now()
+                # The moment the transport read the status line, whenever there
+                # was one. A cancellation while the body is still arriving, a
+                # slow close or a busy accounting pool all come later, and none
+                # of them is this attempt's response time — not in the ledger,
+                # not in Ops, and not for the pause a Retry-After is measured
+                # from. Only an answer nobody timed falls back to now.
+                received_at = answer.answered_at or now()
                 http_status = answer.http_status
                 message_id = answer.provider_message_id
                 if contract.scheduled:

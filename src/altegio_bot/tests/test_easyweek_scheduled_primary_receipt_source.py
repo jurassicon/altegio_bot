@@ -30,7 +30,13 @@ from altegio_bot.tests.easyweek_voucher_followup_fixtures import (
 from altegio_bot.tests.test_easyweek_scheduled_evidence_order import enqueue
 from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, reports
 from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as synthetic
-from altegio_bot.tests.test_easyweek_scheduled_history_completeness import _receipt
+from altegio_bot.tests.test_easyweek_scheduled_history_completeness import (
+    _more_envelopes,
+    _old_primary_inbox,
+    _receipt,
+    _two_earlier_vouchers,
+)
+from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import PERMANENT, _next
 from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _process
 
 
@@ -302,3 +308,68 @@ async def test_one_payload_budget_covers_the_whole_primary_failure_check(
     assert 0 < len(loaded) <= historical_primary_failures.MAX_HISTORICAL_FACTS
     assert len(loaded) == len(set(loaded))
     assert len(payload_reads) == 1
+
+
+@pytest.mark.parametrize(
+    ("repeats", "kind"),
+    [(255, "failed"), (256, "failed"), (255, "sent")],
+    ids=["255_signed_repeats", "256_signed_repeats", "255_neutral_envelopes"],
+)
+async def test_the_read_budget_covers_the_proof_of_a_delivered_counter(
+    session_maker, monkeypatch, ui_client, repeats, kind
+):
+    """An independently proven veto still needs one read, and must get it.
+
+    A's permanent failure is signed in its own projection, so no journal read
+    can add anything to it. What it does need is the envelope that stamped its
+    delivered counter, and a single read settles that. B's unsigned transient
+    failure is repeated by a journal deep enough to spend the whole budget, and
+    allocated after that journal the one read the veto needed had nothing left
+    to come from. The limit of 256 full envelopes holds, each is read once, and
+    the proven veto excludes the recipient in every case.
+    """
+    veto, transient = await _two_earlier_vouchers(session_maker, "primary")
+    # A's own failure is signed, and its delivered counter was stamped by a
+    # signed delivery to somebody else: one envelope to read, and no more.
+    await _receipt(session_maker, monkeypatch, "failed", message=veto, code=131026)
+    stamp = await _receipt(
+        session_maker, monkeypatch, "delivered", message=veto, recipient=person(2)["phone"], version=900
+    )
+    with monkeypatch.context() as old:
+        _old_primary_inbox(old)
+        await _receipt(session_maker, old, "failed", message=transient, signed=False, code=131000)
+        # Its own envelope version, or the ingress would recognise the
+        # unsigned copy of the same payload and keep that one instead.
+        template = await _receipt(session_maker, old, kind, message=transient, code=131000, version=2)
+        await _more_envelopes(session_maker, template, repeats - 1)
+    async with session_maker() as db:
+        envelopes = await db.scalar(
+            select(func.count())
+            .select_from(WhatsAppEvent)
+            .where(text(keys.SIGNED_PROCESSED), text("wa_status_id_keys_v1(payload) && ARRAY[md5(:id)]")),
+            {"id": transient},
+        )
+    assert envelopes == repeats
+
+    reads = []
+    checked = historical_primary_failures.verified_primary_failures
+
+    async def counted(*args):
+        loaded = []
+
+        def record_load(obj, context):
+            loaded.append(obj.id)
+
+        event.listen(WhatsAppEvent, "load", record_load)
+        try:
+            return await checked(*args)
+        finally:
+            event.remove(WhatsAppEvent, "load", record_load)
+            reads.append(loaded)
+
+    monkeypatch.setattr(scheduled_failures, "verified_primary_failures", counted)
+    await _next(session_maker, PERMANENT, ui_client, monkeypatch)
+    assert reads
+    for loaded in reads:
+        assert stamp in loaded
+        assert len(loaded) == len(set(loaded)) <= historical_primary_failures.MAX_HISTORICAL_FACTS

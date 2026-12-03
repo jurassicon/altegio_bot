@@ -20,7 +20,7 @@ from altegio_bot.campaigns.easyweek_voucher_delivery import delivery
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import VoucherDeliveryClient
 from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, schedule_cooldown
 from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch as scheduler
-from altegio_bot.campaigns.easyweek_voucher_followup.schedule import stop_schedule
+from altegio_bot.campaigns.easyweek_voucher_followup.schedule import KARLSRUHE_ZONE, stop_schedule
 from altegio_bot.easyweek_client import EasyWeekClient
 from altegio_bot.models.models import EasyWeekVoucherFollowupPause as Pause
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
@@ -701,3 +701,117 @@ async def test_cancellation_after_the_status_line_keeps_the_known_answer(
     (reported,) = schedule["rows"]
     assert (reported["status"], reported["attempts"]) == ("attempted", 1)
     assert schedule["attempts"] == 1
+
+
+@pytest.mark.parametrize(
+    ("answered", "delay"),
+    [("200_incomplete", None), ("503_no_delay", None), ("503_short_delay", 2), ("before_headers", None)],
+)
+async def test_the_response_time_is_the_moment_the_status_line_arrived(
+    session_maker, monkeypatch, ui_client, answered, delay
+):
+    """Seventeen seconds between the status line and everything that follows it.
+
+    Reading the body, the cancellation that interrupts it, closing the client
+    and writing the row all happen later, and none of them is when the provider
+    answered. The ledger, Ops and the pause a Retry-After is measured from take
+    the moment the transport read the status line; an answer that never arrived
+    has no moment to keep, and no short delay is pushed out by the wait.
+    """
+    batch, carrier, _ = await authorize(session_maker)
+    clock, late = [NOW], NOW + timedelta(seconds=17)
+    answered_headers, reading, stalled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    requests = []
+    body = b'{"messages":[{"id":"wamid.timed"}]}'
+
+    def after_the_status_line():
+        # The client has timed the answer by now. The body, the cleanup and the
+        # accounting write all belong to a later instant than the answer does.
+        clock[0] = late
+
+    iterate = delivery._BodyWithDeferredClose.__aiter__
+
+    def observed(self):
+        after_the_status_line()
+        reading.set()
+        return iterate(self)
+
+    parse = delivery._parse_retry_after
+
+    def parsed(value):
+        after_the_status_line()
+        return parse(value)
+
+    monkeypatch.setattr(delivery._BodyWithDeferredClose, "__aiter__", observed)
+    monkeypatch.setattr(delivery, "_parse_retry_after", parsed)
+
+    async def respond(reader, writer):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode("ascii").split("\r\n")
+        headers = dict(line.lower().split(": ", 1) for line in head[1:] if line)
+        await reader.readexactly(int(headers["content-length"]))
+        requests.append(head[0].split()[0])
+        if answered != "before_headers":
+            status = "200 OK" if answered == "200_incomplete" else "503 Service Unavailable"
+            throttle = f"Retry-After: {delay}\r\n" if delay else ""
+            writer.write(
+                f"HTTP/1.1 {status}\r\n{throttle}Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + body[:10]
+            )
+            await writer.drain()
+        answered_headers.set()
+        await stalled.wait()
+        writer.close()
+
+    async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
+        endpoint = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        carrier.sender = lambda: VoucherDeliveryClient(access_token="test", graph_url=endpoint, api_version="v19.0")
+        with respx.mock() as router:
+            router.post(url__startswith=endpoint + "/").pass_through()
+            task = asyncio.create_task(scheduler.run_due_once(session_maker, transports=carrier, now=lambda: clock[0]))
+            try:
+                async with asyncio.timeout(20):
+                    if delay:
+                        # A throttled answer is complete at its status line.
+                        assert await task
+                    else:
+                        await (answered_headers if answered == "before_headers" else reading).wait()
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await task
+            finally:
+                stalled.set()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    assert requests == ["POST"]
+    known = None if answered == "before_headers" else int(answered.split("_")[0])
+    async with session_maker() as db:
+        row = (await db.execute(select(Send))).scalar_one()
+    assert (row.http_status, row.attempt_count, row.provider_message_id) == (known, 1, None)
+    assert row.answered_at == (None if known is None else NOW)
+    if known is None:
+        assert row.status == "claimed"
+        await scheduler.recover_stale_claims(session_maker, now=late + timedelta(minutes=11))
+
+    # Nothing repeats the POST, and the deadline is measured from the answer.
+    assert not await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: late + timedelta(minutes=11))
+    assert requests == ["POST"]
+    async with session_maker() as db:
+        row = (await db.execute(select(Send))).scalar_one()
+        pause = await db.scalar(select(func.max(Pause.cooldown_until)))
+        schedule_pause = await db.scalar(select(func.max(Schedule.cooldown_until)))
+    assert (row.status, row.http_status, row.attempt_count) == ("unknown", known, 1)
+    assert row.answered_at == (None if known is None else NOW)
+    expected = NOW + timedelta(seconds=delay) if delay else None
+    assert pause == schedule_pause == expected
+
+    monkeypatch.setattr(followup_ops, "SessionLocal", session_maker)
+    response = await ui_client.get(
+        f"/ops/voucher-mailings/{batch}/followup/status", headers={"X-Ops-Schedule-View": "1"}
+    )
+    assert response.is_success
+    (schedule,) = response.json()["schedules"]
+    (reported,) = schedule["rows"]
+    assert (reported["status"], reported["attempts"], reported["http_status"]) == ("attempted", 1, known)
+    assert reported["http_response_at"] == (None if known is None else NOW.astimezone(KARLSRUHE_ZONE).isoformat())

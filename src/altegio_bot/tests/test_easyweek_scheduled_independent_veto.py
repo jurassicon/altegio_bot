@@ -3,10 +3,12 @@
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert
 
 from altegio_bot.campaigns.easyweek_voucher_followup import historical_primary_failures, scheduled_dispatch
 from altegio_bot.campaigns.easyweek_voucher_production import delivery_evidence
+from altegio_bot.models import whatsapp_status_keys_v1 as keys
 from altegio_bot.models.models import EasyWeekVoucherProductionDeliveryFailure as Failure
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import (
     NOW,
@@ -18,7 +20,7 @@ from altegio_bot.tests.easyweek_voucher_followup_fixtures import (
 from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import accepted
 from altegio_bot.tests.test_easyweek_scheduled_execution import authorize
 from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as synthetic
-from altegio_bot.tests.test_easyweek_scheduled_history_completeness import _receipt
+from altegio_bot.tests.test_easyweek_scheduled_history_completeness import _more_envelopes, _receipt
 from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import (
     MESSAGE,
     PERMANENT,
@@ -203,3 +205,55 @@ async def test_a_neutral_status_is_recognised_as_the_handler_normalises_it(
         for extra in ("sent", spelling):
             await _spelled(session_maker, old, [(b, extra, None, None)])
     await _next(session_maker, PERMANENT, ui_client, monkeypatch)
+
+
+@pytest.mark.parametrize("mention", ["deleted", "sent"])
+async def test_the_overflow_size_of_a_history_counts_only_handled_statuses(
+    session_maker, monkeypatch, ui_client, mention
+):
+    """A budget's worth of envelopes that say nothing the handler reads.
+
+    Each of them reports a status for A that the webhook handler never
+    processes, beside a neutral note about B. None of them belongs to A's
+    history, and A's own history is one exact signed repeat of its permanent
+    failure. The size query counted them anyway, by the hashed identifier key
+    alone — which carries every status identifier a payload mentions, whatever
+    status stood beside it — and declared that one-envelope history too large
+    to read. A real ``sent`` for A does belong to A's history and still counts.
+    """
+    budget = historical_primary_failures.MAX_HISTORICAL_FACTS
+    await _previous_followup(session_maker, True)
+    a, b = MESSAGE, "wamid.separate.transient"
+    prior = await _older_batch(session_maker, offset=2, state="delivered")
+    _, carrier, sender = await authorize(session_maker, batch_id=prior)
+    sender.answers = [accepted(b)]
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+
+    with monkeypatch.context() as old:
+        _pre_upgrade_inbox(old)
+        for message, code in ((a, 131026), (b, 131000)):
+            await _receipt(session_maker, old, "failed", message=message, signed=False, code=code)
+        # A's whole own history is this one exact signed repeat of its failure.
+        await _receipt(session_maker, old, "failed", message=a, code=131026, version=2)
+        mixed = await _spelled(session_maker, old, [(a, mention, None, None), (b, "sent", None, None)])
+        await _more_envelopes(session_maker, mixed, budget - 1)
+        # B's own neutral traffic is what makes the shared journal read overflow.
+        neutral = await _receipt(session_maker, old, "sent", message=b, version=3)
+        await _more_envelopes(session_maker, neutral, budget)
+    async with session_maker() as db:
+        mentions = dict(
+            (
+                await db.execute(
+                    text(
+                        "SELECT m, (SELECT count(*) FROM whatsapp_events WHERE "
+                        + keys.SIGNED_PROCESSED
+                        + " AND wa_status_id_keys_v1(payload) && ARRAY[md5(m)]) "
+                        "FROM unnest(CAST(:ids AS text[])) AS m"
+                    ),
+                    {"ids": [a, b]},
+                )
+            ).all()
+        )
+    # What the hashed key counts: every envelope that so much as names them.
+    assert [mentions[a], mentions[b]] == [budget + 1, 2 * budget + 1]
+    await _next(session_maker, PERMANENT if mention == "deleted" else UNCERTAIN, ui_client, monkeypatch)

@@ -685,17 +685,32 @@ Each historical lookup can fetch up to 256 full projection rows and up to
 budget covers the WHOLE check: the journal lookup and the proof of which
 callback stamped a delivered or read counter share it, and each envelope is
 read at most once. Counted apart they together exceeded it and fetched the same
-envelope twice. A retention after an envelope has been read does not unprove
-what was read. On overflow, it uses compact event identifiers to select
-complete histories, giving priority to evidence of a permanent failure.
-Whether a history is complete is asked of the whole budget rather than of an
-equal share of it, in one bounded compact statement, and each readable history
-is then sampled on its own — a single shared sample is truncated at its own
-bound as soon as two histories are large, and a truncated sample can cost none
-of them. When the budget cannot hold every readable history, the one a retained
-signed envelope can actually speak for is read, because a permanent code in a
-stored projection proves nothing by itself; so the verdict does not depend on
-identifier order. The full projections are then fetched by the identifiers that
+envelope twice. That budget is also ALLOCATED across the whole check: a failure
+the projection already carries signed needs no journal read of its own, and the
+single envelope that proves what stamped its delivered or read counter is
+charged before the journal lookup selects anything. Allocated the other way
+round, 256 signed repeats of a temporary error on another message left no read
+at all for a veto that needed nothing else, and the position waited on a
+failure it had already proven. A retention after an envelope has been read does
+not unprove what was read. On overflow, it uses compact event identifiers to
+select complete histories, giving priority to evidence of a permanent failure.
+The overflow begins where the budget does and not at twice it: between 257 and
+512 stored rows the transfer already cannot hold every history, so which of
+them is worth reading is decided there too, on evidence rather than on
+identifier order. Whether a history is complete is asked of the whole budget
+rather than of an equal share of it, in one bounded compact statement, and each
+readable history is then sampled on its own — a single shared sample is
+truncated at its own bound as soon as two histories are large, and a truncated
+sample can cost none of them. The journal's second read follows the same rule:
+one bounded statement per readable history rather than one shared statement,
+which was truncated at exactly the bound that had truncated the first read, so
+three histories of 171 envelopes lost all three while three of 170 were read in
+full. When the budget cannot hold every readable history, the one a retained
+signed envelope can actually speak for is read — an envelope that reports a
+FAILURE for that exact message, because a permanent code in a stored projection
+proves nothing by itself and a signed `sent`, on that message or on another one
+sharing the envelope, proves no failure at all; so the verdict does not depend
+on identifier order. The full projections are then fetched by the identifiers that
 compact sample chose, which is what keeps a projection another transaction
 stores between the two reads from discarding a history that was independently
 provable when it was sampled, and means no extra full row is read to discover
@@ -705,6 +720,10 @@ the same way on both sides of that boundary. An envelope shared by several messa
 fetched once. An envelope reporting only `sent` for the message under review
 still counts toward the size of that message's history. Its identifier suffices
 to check retention on overflow, even if it reports delivery for a different ID.
+The size of a history counts only what the handler would handle: an entry whose
+status it does not process belongs to no message's history, and neither does an
+entry about another message, even though the hashed identifier key carries both.
+The key is a prefilter; the exact identifier and the normalised status decide.
 When the budget leaves an essential history incomplete, the position waits
 unless another message independently proves a permanent failure.
 The final claim reads the journal in READ COMMITTED. If an envelope disappears
@@ -790,6 +809,12 @@ create a pause after a complete acceptance. Removing the closed reservation row
 is optional: a delete that cannot be written leaves a row that holds nobody
 back and the next reservation sweeps it, while closing the reservation and
 publishing a received deadline still stop the pass if they cannot be written.
+The response time of an attempt is the moment the transport read the status
+line. Reading the body, closing the client, waiting for an accounting pool and
+writing the row all happen after it, and none of them may be recorded as when
+the provider answered — not in the ledger, not in the Ops response time, and
+not as the start of the pause a Retry-After is measured from. An answer nobody
+timed, because none arrived, keeps no response time at all.
 A cancellation that arrives while the shared pause is being saved does not
 discard the rest of the answer: the deadline, the observed HTTP status, its
 response time and the one attempt are all durable before the cancellation
