@@ -36,8 +36,9 @@ from altegio_bot.tests.test_easyweek_scheduled_history_completeness import (
     _receipt,
     _two_earlier_vouchers,
 )
-from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import PERMANENT, _next
-from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _process
+from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import PERMANENT, SENT, UNCERTAIN, _next
+from altegio_bot.tests.test_easyweek_scheduled_status_backlog import payload
+from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _ingest, _process
 
 
 async def prior_message(session_maker, monkeypatch):
@@ -373,3 +374,136 @@ async def test_the_read_budget_covers_the_proof_of_a_delivered_counter(
     for loaded in reads:
         assert stamp in loaded
         assert len(loaded) == len(set(loaded)) <= historical_primary_failures.MAX_HISTORICAL_FACTS
+
+
+async def _stamp_and_mention(db, patch, *, stamped, mentioned, version):
+    """One signed envelope: two counters set from somebody else's address, and a note.
+
+    Both of the stamped message's counters come from this one callback, and it
+    also mentions another message neutrally — so it belongs to that message's
+    history as well. It is one payload either way, and one read.
+    """
+    foreign = person(2)["phone"]
+    envelope = payload(stamped, "delivered", recipient=foreign)
+    records = envelope["entry"][0]["changes"][0]["value"]["statuses"]
+    for message, kind, recipient in ((stamped, "read", foreign), (mentioned, "sent", None)):
+        records.append(payload(message, kind, recipient=recipient)["entry"][0]["changes"][0]["value"]["statuses"][0])
+    for record in records:
+        record["timestamp"] = str(int(NOW.timestamp()))
+        record["pricing"] = {"envelope_version": version}
+    reply = await _ingest(db, envelope, signed=True, monkeypatch=patch)
+    assert reply.status_code == 200 and not reply.json()["ignored"]
+    event_id = reply.json()["id"]
+    await _process(db, CaptureProvider(), event_id)
+    return event_id
+
+
+def _counting_check(monkeypatch, reads):
+    checked = historical_primary_failures.verified_primary_failures
+
+    async def counted(*args):
+        loaded = []
+
+        def record_load(obj, context):
+            loaded.append(obj.id)
+
+        event.listen(WhatsAppEvent, "load", record_load)
+        try:
+            return await checked(*args)
+        finally:
+            event.remove(WhatsAppEvent, "load", record_load)
+            reads.append(loaded)
+
+    monkeypatch.setattr(scheduled_failures, "verified_primary_failures", counted)
+
+
+async def _signed_history(sessions, message):
+    async with sessions() as db:
+        return await db.scalar(
+            select(func.count())
+            .select_from(WhatsAppEvent)
+            .where(text(keys.SIGNED_PROCESSED), text("wa_status_id_keys_v1(payload) && ARRAY[md5(:id)]")),
+            {"id": message},
+        )
+
+
+@pytest.mark.parametrize(
+    ("history", "code", "expected"),
+    [
+        (255, 131000, SENT),
+        (256, 131000, SENT),
+        (257, 131000, UNCERTAIN),
+        (255, 131026, PERMANENT),
+        (256, 131026, PERMANENT),
+        (257, 131026, PERMANENT),
+    ],
+    ids=["255_transient", "256_transient", "257_transient", "255_permanent", "256_permanent", "257_permanent"],
+)
+async def test_the_budget_is_allocated_over_the_unique_events_a_decision_needs(
+    session_maker, monkeypatch, ui_client, history, code, expected
+):
+    """Two hundred and fifty six reads, counted over DISTINCT envelopes.
+
+    A's failure is signed in its own projection and both of its counters were
+    stamped by one signed callback to another address, which a single read
+    settles; that same envelope mentions B neutrally, so it is also one of the
+    envelopes in B's history. Reserving the read and then charging its
+    identifier to the journal as well counted it twice, and a history that
+    exactly filled the limit became unreadable because one of its own envelopes
+    had already been fetched — leaving a fully explained transient failure
+    waiting on nothing. One envelope too many still waits.
+    """
+    budget = historical_primary_failures.MAX_HISTORICAL_FACTS
+    veto, quiet = await _two_earlier_vouchers(session_maker, "primary")
+    await _receipt(session_maker, monkeypatch, "failed", message=veto, code=code)
+    stamp = await _stamp_and_mention(session_maker, monkeypatch, stamped=veto, mentioned=quiet, version=900)
+    with monkeypatch.context() as old:
+        _old_primary_inbox(old)
+        await _receipt(session_maker, old, "failed", message=quiet, signed=False, code=131000)
+        neutral = await _receipt(session_maker, old, "sent", message=quiet, version=2)
+        await _more_envelopes(session_maker, neutral, history - 2)
+    assert await _signed_history(session_maker, quiet) == history
+
+    reads = []
+    _counting_check(monkeypatch, reads)
+    await _next(session_maker, expected, ui_client, monkeypatch)
+    assert reads
+    for loaded in reads:
+        # The proof of a counter and the history that shares that envelope are
+        # the same payload, read once and charged once.
+        assert stamp in loaded
+        assert len(loaded) == len(set(loaded)) <= budget
+
+
+@pytest.mark.parametrize(("history", "expected"), [(255, PERMANENT), (256, UNCERTAIN)], ids=["fits", "one_over"])
+async def test_an_unsigned_failure_pays_for_its_repeat_and_for_its_counter_source(
+    session_maker, monkeypatch, ui_client, history, expected
+):
+    """An old unsigned failure needs two different envelopes, and both are charged.
+
+    Its signed repeat comes from the journal, and the unverified callback that
+    stamped its delivered counter is not in that journal at all — so proving
+    what the counter was costs a read of its own. Both come out of the one
+    budget of 256 payloads: the decision is reached when they fit together, and
+    the position waits when the journal alone fills the limit.
+    """
+    budget = historical_primary_failures.MAX_HISTORICAL_FACTS
+    batch, carrier, sender = await authorize(session_maker)
+    message_id = await prior_primary(session_maker, monkeypatch, 131026)
+    # An unverified delivery stamped the counter. It is not a signed journal
+    # envelope, and reading it is what tells this check it was not a receipt.
+    await _receipt(session_maker, monkeypatch, "delivered", message=message_id, signed=False, version=800)
+    with monkeypatch.context() as old:
+        _old_primary_inbox(old)
+        neutral = await _receipt(session_maker, old, "sent", message=message_id, version=2)
+        await _more_envelopes(session_maker, neutral, history - 2)
+    assert await _signed_history(session_maker, message_id) == history
+
+    reads = []
+    _counting_check(monkeypatch, reads)
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+    await assert_report(session_maker, monkeypatch, ui_client, batch, sender, *expected)
+    assert reads
+    for loaded in reads:
+        assert len(loaded) == len(set(loaded)) <= budget
+    assert max(len(loaded) for loaded in reads) == (history + 1 if expected == PERMANENT else history)

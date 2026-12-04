@@ -691,7 +691,14 @@ single envelope that proves what stamped its delivered or read counter is
 charged before the journal lookup selects anything. Allocated the other way
 round, 256 signed repeats of a temporary error on another message left no read
 at all for a veto that needed nothing else, and the position waited on a
-failure it had already proven. A retention after an envelope has been read does
+failure it had already proven. What the budget counts is DISTINCT envelopes:
+one this check has already read is free to every history that shares it, and
+subtracting those reads from the budget while still charging their identifiers
+counted the same envelope twice, so a history that exactly filled the limit
+became unreadable because one of its own envelopes had already been fetched. An
+old unsigned failure that needs both a signed repeat from the journal and the
+unverified callback that stamped its counter is charged for both, because they
+are two envelopes. A retention after an envelope has been read does
 not unprove what was read. On overflow, it uses compact event identifiers to
 select complete histories, giving priority to evidence of a permanent failure.
 The overflow begins where the budget does and not at twice it: between 257 and
@@ -707,16 +714,28 @@ which was truncated at exactly the bound that had truncated the first read, so
 three histories of 171 envelopes lost all three while three of 170 were read in
 full. When the budget cannot hold every readable history, the one a retained
 signed envelope can actually speak for is read — an envelope that reports a
-FAILURE for that exact message, because a permanent code in a stored projection
-proves nothing by itself and a signed `sent`, on that message or on another one
-sharing the envelope, proves no failure at all; so the verdict does not depend
-on identifier order. The full projections are then fetched by the identifiers that
+FAILURE for that exact message, with that message's own stored code, on that
+message's own route, because a permanent code in a stored projection proves
+nothing by itself, a signed `sent` or `delivered`, on that message or on
+another one sharing the envelope, proves no failure at all, and a failure Meta
+reported for somebody else's address can never account for this one; so the
+verdict does not depend on identifier order. The journal lookup chooses the
+same way: 129 signed confirmations of one failure and 129 signed deliveries on
+another both claim a permanent code and together overflow the budget, and only
+the first could confirm anything. Only the route and code of each signed
+failure are compared to make that choice, never a payload, and the final
+verdict still requires the exact message, route, code and time. The full projections are then fetched by the identifiers that
 compact sample chose, which is what keeps a projection another transaction
 stores between the two reads from discarding a history that was independently
 provable when it was sampled, and means no extra full row is read to discover
 an overflow. A status is compared as the webhook handler normalises it, trimmed
 and lowercased against the handler's own handled set, so the same bytes decide
-the same way on both sides of that boundary. An envelope shared by several messages is
+the same way on both sides of that boundary. The entries themselves are
+expanded as the handler expands them: `entry`, `changes` and `statuses` are
+read only where each is a JSON array, because arrays are what the handler
+reads. Lax JSON path matching unwrapped a bare `statuses` object into a
+one-entry array, so an envelope carrying a proper array for one message and a
+bare object for another counted for both here and for only one of them there. An envelope shared by several messages is
 fetched once. An envelope reporting only `sent` for the message under review
 still counts toward the size of that message's history. Its identifier suffices
 to check retention on overflow, even if it reports delivery for a different ID.
@@ -728,7 +747,13 @@ When the budget leaves an essential history incomplete, the position waits
 unless another message independently proves a permanent failure.
 The final claim reads the journal in READ COMMITTED. If an envelope disappears
 between selecting its ID and loading it, each message it covered loses that
-evidence. Other messages retain their own evidence.
+evidence. Other messages retain their own evidence. A per-history read still
+names every message of the lookup that envelope reports on, so one read of a
+shared envelope serves them all: asked only about the history it was being read
+for, it came back stripped of the others, and a second message it spoke for
+could neither charge it nor notice that it had been retained away before its
+own turn came — that message was then decided on a history which had silently
+lost its only proof.
 
 For an earlier follow-up, a recorded failure must be accounted for by a
 classifiable fact. Ordering a temporary failure also requires evidence for
@@ -740,8 +765,13 @@ for the same customer and route still excludes it.
 For an early signed follow-up callback with no Meta time, the original
 callback can account for the projection written when the POST answer supplied
 the message ID. This requires the stored pending-binding evidence, the same
-message and proven route, and agreement between the binding update, POST
-answer time and projected timestamp. Ordering two different receipts still
+message and proven route, and that the projected timestamp is the binding
+update's own instant. That instant is a LOCAL write and the answer it bound is
+the provider's: it cannot precede the answer, nor precede the arrival of the
+event it was written about. Recording the provider's moment as the local write
+stamped a row as of before its own event had reached the inbox. Rows an older
+release left, where the two instants were one, still identify their binding,
+and nothing rewrites them. Ordering two different receipts still
 requires their provider timestamps. On a historical lookup overflow, messages
 whose complete evidence can be read within the shared budget are evaluated
 separately. An incomplete history remains uncertain.
@@ -809,6 +839,13 @@ create a pause after a complete acceptance. Removing the closed reservation row
 is optional: a delete that cannot be written leaves a row that holds nobody
 back and the next reservation sweeps it, while closing the reservation and
 publishing a received deadline still stop the pass if they cannot be written.
+A `Retry-After` is honoured as the moment the provider named, not as a delay
+from whenever the header was read. Both of its forms are resolved on the SAME
+reading of the clock that records the response time, because an HTTP-date is an
+absolute instant: resolved against a later reading and then counted from the
+answer, a minute became forty-three seconds and the next position went back to
+a throttled key before the deadline. A date already in the past still names no
+moment.
 The response time of an attempt is the moment the transport read the status
 line. Reading the body, closing the client, waiting for an accounting pool and
 writing the row all happen after it, and none of them may be recorded as when

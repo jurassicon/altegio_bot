@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from email.utils import format_datetime
 
 import httpx
@@ -35,9 +35,9 @@ async def test_post_rate_limit_is_durable_but_does_not_extend_the_second_window(
 
     def limited(request):
         requests.append((request.method, request.url.path))
-        delay = (
-            format_datetime(datetime.now(UTC) + timedelta(hours=1), usegmt=True) if header == "http-date" else header
-        )
+        # An HTTP-date names an instant, and the instant it names is read on
+        # this run's own clock — the same reading that records the answer.
+        delay = format_datetime(NOW + timedelta(hours=1), usegmt=True) if header == "http-date" else header
         return httpx.Response(429, headers={"Retry-After": delay})
 
     async with VoucherDeliveryClient(

@@ -1,5 +1,6 @@
 """A busy message's history budget cannot hide another message's permanent veto."""
 
+from copy import deepcopy
 from datetime import timedelta
 
 import pytest
@@ -257,3 +258,78 @@ async def test_the_overflow_size_of_a_history_counts_only_handled_statuses(
     # What the hashed key counts: every envelope that so much as names them.
     assert [mentions[a], mentions[b]] == [budget + 1, 2 * budget + 1]
     await _next(session_maker, PERMANENT if mention == "deleted" else UNCERTAIN, ui_client, monkeypatch)
+
+
+async def _loose_statuses(db, patch, *, loose, array, version, bare):
+    """One signed envelope: a bare ``statuses`` object, and a proper array.
+
+    Meta's documented shape is an array, and :func:`extract_statuses` walks
+    arrays and ignores anything else. A bare object is not one.
+    """
+    envelope = payload(array, "sent")
+    change = envelope["entry"][0]["changes"][0]
+    change["value"]["statuses"][0]["timestamp"] = str(int(NOW.timestamp()))
+    change["value"]["statuses"][0]["pricing"] = {"envelope_version": version}
+    alone = deepcopy(payload(loose, "failed")["entry"][0]["changes"][0])
+    status = alone["value"]["statuses"][0]
+    status["timestamp"] = str(int(NOW.timestamp()))
+    status["pricing"] = {"envelope_version": version}
+    status["errors"] = [{"code": 131026, "title": "Recipient unavailable"}]
+    alone["value"]["statuses"] = status if bare else [status]
+    envelope["entry"][0]["changes"].insert(0, alone)
+    reply = await _ingest(db, envelope, signed=True, monkeypatch=patch)
+    assert reply.status_code == 200 and not reply.json()["ignored"]
+    event_id = reply.json()["id"]
+    await _process(db, CaptureProvider(), event_id)
+    return event_id
+
+
+@pytest.mark.parametrize("shape", ["bare_object", "array"])
+async def test_a_history_counts_only_the_statuses_the_handler_can_read(session_maker, monkeypatch, ui_client, shape):
+    """A budget's worth of envelopes whose statuses are not in a list.
+
+    Each of them carries a bare ``statuses`` object naming A beside a proper
+    array naming B. The handler reads arrays, so none of these envelopes
+    belongs to A's history or can speak for anything about it; A's own history
+    is one exact signed repeat of its permanent failure. Lax JSON path matching
+    unwrapped the bare object anyway, in both the size query and the evidence
+    probe, and declared that one-envelope history too large to read. The same
+    statuses in a proper array do belong to A's history and still count.
+    """
+    budget = historical_primary_failures.MAX_HISTORICAL_FACTS
+    await _previous_followup(session_maker, True)
+    a, b = MESSAGE, "wamid.separate.shaped"
+    prior = await _older_batch(session_maker, offset=2, state="delivered")
+    _, carrier, sender = await authorize(session_maker, batch_id=prior)
+    sender.answers = [accepted(b)]
+    assert await scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW)
+
+    with monkeypatch.context() as old:
+        _pre_upgrade_inbox(old)
+        for message, code in ((a, 131026), (b, 131000)):
+            await _receipt(session_maker, old, "failed", message=message, signed=False, code=code)
+        # A's whole own history is this one exact signed repeat of its failure.
+        await _receipt(session_maker, old, "failed", message=a, code=131026, version=2)
+        shaped = await _loose_statuses(session_maker, old, loose=a, array=b, version=4, bare=shape == "bare_object")
+        await _more_envelopes(session_maker, shaped, budget - 1)
+        # B's own neutral traffic is what makes the shared journal read overflow.
+        neutral = await _receipt(session_maker, old, "sent", message=b, version=3)
+        await _more_envelopes(session_maker, neutral, budget)
+    async with session_maker() as db:
+        mentions = dict(
+            (
+                await db.execute(
+                    text(
+                        "SELECT m, (SELECT count(*) FROM whatsapp_events WHERE "
+                        + keys.SIGNED_PROCESSED
+                        + " AND wa_status_id_keys_v1(payload) && ARRAY[md5(m)]) "
+                        "FROM unnest(CAST(:ids AS text[])) AS m"
+                    ),
+                    {"ids": [a, b]},
+                )
+            ).all()
+        )
+    # The hashed key counts every envelope that so much as names them, however
+    # the status beside the identifier was written.
+    assert [mentions[a], mentions[b]] == [budget + 1, 2 * budget + 1]
+    await _next(session_maker, PERMANENT if shape == "bare_object" else UNCERTAIN, ui_client, monkeypatch)

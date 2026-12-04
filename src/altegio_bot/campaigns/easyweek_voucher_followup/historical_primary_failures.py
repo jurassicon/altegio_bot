@@ -6,8 +6,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import NamedTuple
 
-from sqlalchemy import Select, Text, cast, func, literal, or_, select, text
-from sqlalchemy.dialects.postgresql import ARRAY, JSONPATH, array
+from sqlalchemy import Integer, Select, Text, case, cast, func, literal, or_, select, text, true
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, array
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -117,7 +117,50 @@ def _candidate_messages(message_ids: set[str]):
     return select(func.unnest(cast(sorted(message_ids), ARRAY(Text))).label("message_id")).subquery()
 
 
-_STATUS_PATH = "$.entry[*].changes[*].value.statuses[*]"
+def _json_array(value: ColumnElement) -> ColumnElement:
+    """The value itself when it is a JSON array, and an empty array otherwise."""
+    return case((func.jsonb_typeof(value) == "array", value), else_=cast(literal("[]"), JSONB))
+
+
+def _status_rows():
+    """The statuses of this envelope, expanded as the handler expands them.
+
+    Returns the FROM clause, the status entry and the change that carried it.
+
+    :func:`extract_statuses` walks three JSON arrays and ignores anything that
+    is not one. ``jsonb_path_query`` in its default lax mode does the opposite:
+    ``statuses[*]`` wraps a bare object into a one-element array, so SQL read a
+    status the handler never parses. One signed envelope carrying a proper
+    array for one message and a bare object for another then counted for both
+    here and for only one of them there, and a few hundred such envelopes could
+    bury a decision on evidence the handler never saw.
+    """
+    entries = (
+        func.jsonb_array_elements(_json_array(WhatsAppEvent.payload.op("->")("entry")))
+        .table_valued("entry")
+        .render_derived()
+    )
+    changes = (
+        func.jsonb_array_elements(_json_array(entries.c.entry.op("->")("changes")))
+        .table_valued("change")
+        .render_derived()
+        .lateral()
+    )
+    statuses = (
+        func.jsonb_array_elements(_json_array(changes.c.change.op("->")("value").op("->")("statuses")))
+        .table_valued("st")
+        .render_derived()
+        .lateral()
+    )
+    return entries.join(changes, true()).join(statuses, true()), statuses.c.st, changes.c.change
+
+
+def _names(entry: ColumnElement, message: ColumnElement) -> ColumnElement:
+    return func.btrim(entry.op("->>")("id"), keys.WHITESPACE) == message
+
+
+def _normalised(entry: ColumnElement) -> ColumnElement:
+    return func.btrim(func.lower(entry.op("->>")("status")), keys.WHITESPACE)
 
 
 def _reports(message: ColumnElement, statuses: Collection[str], *outer) -> ColumnElement:
@@ -133,19 +176,14 @@ def _reports(message: ColumnElement, statuses: Collection[str], *outer) -> Colum
     for one message and a delivery for another made the first message's history
     look unreadable, and a signed ``sent`` passed for proof of a failure.
     """
-    entries = (
-        func.jsonb_path_query(WhatsAppEvent.payload, cast(literal(_STATUS_PATH), JSONPATH))
-        .table_valued("entry")
-        .render_derived()
-    )
-    entry = entries.c.entry
+    rows, st, _ = _status_rows()
     return (
         select(literal(1))
-        .select_from(entries)
+        .select_from(rows)
         .where(
-            func.jsonb_typeof(entry.op("->")("id")) == "string",
-            func.btrim(entry.op("->>")("id"), keys.WHITESPACE) == message,
-            func.btrim(func.lower(entry.op("->>")("status")), keys.WHITESPACE).in_(sorted(statuses)),
+            func.jsonb_typeof(st.op("->")("id")) == "string",
+            _names(st, message),
+            _normalised(st).in_(sorted(statuses)),
         )
         .correlate(WhatsAppEvent, *outer)
         .exists()
@@ -173,44 +211,94 @@ async def _probe_histories(
     return set(await session.scalars(select(message).where(~overflow)))
 
 
-async def _provable_messages(session: AsyncSession, message_ids: set[str]) -> set[str]:
-    """Which of these messages a retained signed envelope could speak for.
+def _permanent_identities(facts) -> dict[str, set[tuple[str | None, str | None, int | None]]]:
+    """Per message, the identity of every stored fact that claims a permanent code."""
+    wanted: dict[str, set[tuple[str | None, str | None, int | None]]] = defaultdict(set)
+    for message, sender, recipient, code in facts:
+        if code in DELIVERY_PERMANENT_ERROR_CODES:
+            wanted[message].add((sender, recipient, code))
+    return wanted
+
+
+async def _provable_failures(session: AsyncSession, wanted: dict) -> set[str]:
+    """Which of these permanent facts a retained signed envelope could confirm.
 
     A permanent code in a stored projection is only a hint: nothing is proven
-    without a signed envelope that reports a FAILURE for that exact message. A
-    signed ``sent`` — on this message or on another one that shares the
-    envelope — proves no failure at all, so it cannot win this comparison.
-    When the budget cannot hold every readable history, this is what makes the
-    choice about evidence rather than about identifier order. Which fact the
-    envelope then turns out to account for is still decided by an exact match.
+    without a signed envelope that reports a FAILURE for that exact message,
+    with that code, on that message's own route. A signed ``sent`` or
+    ``delivered`` — on this message or on another one that shares the envelope —
+    proves no failure at all, and a failure Meta reported for somebody else's
+    address can never account for this one. The final verdict compares message,
+    route, code and time; a preference that asked only whether SOME failure was
+    reported for the identifier handed the budget to whichever identifier
+    sorted first instead.
+
+    Only each signed failure's route and code cross the boundary, never a
+    payload, and the digests are computed here by the same functions that wrote
+    the stored ones.
     """
-    if not message_ids:
+    if not wanted:
         return set()
-    candidates = _candidate_messages(message_ids)
+    candidates = _candidate_messages(set(wanted))
     message = candidates.c.message_id
-    signed = (
-        select(literal(1))
-        .select_from(WhatsAppEvent)
+    rows, st, change = _status_rows()
+    metadata = change.op("->")("value").op("->")("metadata")
+    errors = st.op("->")("errors")
+    first = case((func.jsonb_typeof(errors) == "array", errors.op("->")(cast(literal(0), Integer))))
+    keyed = func.wa_status_id_keys_v1(WhatsAppEvent.payload).op("&&")(array([func.md5(message)]))
+    query = (
+        select(
+            message,
+            case(
+                (
+                    func.jsonb_typeof(metadata.op("->")("phone_number_id")) == "string",
+                    metadata.op("->>")("phone_number_id"),
+                )
+            ),
+            st.op("->>")("recipient_id"),
+            first.op("->>")("code"),
+        )
+        .select_from(candidates.join(WhatsAppEvent, keyed).join(rows, true()))
         .where(
             text(keys.SIGNED_PROCESSED),
-            func.wa_status_id_keys_v1(WhatsAppEvent.payload).op("&&")(array([func.md5(message)])),
-            _reports(message, (FOLLOWUP_CALLBACK_FAILED,), candidates),
+            func.jsonb_typeof(st.op("->")("id")) == "string",
+            _names(st, message),
+            _normalised(st) == FOLLOWUP_CALLBACK_FAILED,
         )
-        .correlate(candidates)
-        .exists()
+        .distinct()
+        .limit(MAX_HISTORICAL_FACTS + 1)
     )
-    return set(await session.scalars(select(message).where(signed)))
+    found = (await session.execute(query)).all()
+    if len(found) > MAX_HISTORICAL_FACTS:
+        # More distinct routes and codes than the whole budget. Nothing is
+        # preferred rather than an arbitrary prefix of them.
+        return set()
+    provable = set()
+    for candidate, phone_number_id, recipient, code in found:
+        identity = (
+            sender_route_digest(phone_number_id),
+            recipient_route_digest(recipient),
+            parse_meta_error_code(code),
+        )
+        if identity in wanted.get(candidate, ()):
+            provable.add(candidate)
+    return provable
 
 
-def _within_budget(costs: dict[str, set[int]], preferred: set[str], budget: int | None = None) -> set[str]:
+def _within_budget(
+    costs: dict[str, set[int]], preferred: set[str], budget: int | None = None, used: Collection[int] = ()
+) -> set[str]:
     """Select whole histories. Shared envelopes cost one payload across all messages.
 
-    ``budget`` is what is LEFT of the limit, not the limit: a check that has
-    already spent reads proving the provenance of a delivered or read counter
-    cannot also select a history it can no longer pay for.
+    ``budget`` is the WHOLE limit and ``used`` the identifiers it has already
+    been spent on, so an envelope this check has read once is free to every
+    history that shares it. Subtracting those reads from the budget while still
+    charging their identifiers counted the same envelope twice, and a history
+    that exactly filled the limit became unreadable because one of its own
+    envelopes had already been fetched.
     """
     budget = MAX_HISTORICAL_FACTS if budget is None else budget
-    selected, used = set(), set()
+    selected, used = set(), set(used)
     for message in sorted(costs, key=lambda m: (m not in preferred, len(costs[m]), m)):
         required = costs[message] - used
         if len(required) <= budget - len(used):
@@ -220,20 +308,30 @@ def _within_budget(costs: dict[str, set[int]], preferred: set[str], budget: int 
 
 
 async def _preferred_messages(session: AsyncSession, sample: list, *, probe_evidence: bool) -> set[str]:
-    hinted = {m for m, _, code in sample if code in DELIVERY_PERMANENT_ERROR_CODES}
+    wanted = _permanent_identities((m, sender, recipient, code) for m, _, code, sender, recipient in sample)
+    hinted = set(wanted)
     if not probe_evidence or len(hinted) < 2:
         return hinted
     # Several histories claim a permanent failure and the budget cannot hold
-    # them all. Only one a signed envelope can speak for could change the
+    # them all. Only one a signed envelope could confirm could change the
     # decision, so that is the one worth reading.
-    return await _provable_messages(session, hinted) or hinted
+    return await _provable_failures(session, wanted) or hinted
 
 
 async def _projection_rows(session: AsyncSession, query: Select, table, sources: Select) -> tuple[list, bool]:
-    # Only compact identifiers and a hint about potential vetoes are sampled.
+    # Only compact identifiers and a hint about potential vetoes are sampled:
+    # which route and code each candidate fact claims is what decides whether a
+    # signed envelope could confirm it at all.
     # Fetch full projections once, across all selected messages together.
     message = table.provider_message_id
-    probe = query.with_only_columns(message, table.id, table.meta_error_code, maintain_column_froms=True)
+    probe = query.with_only_columns(
+        message,
+        table.id,
+        table.meta_error_code,
+        table.observed_sender_digest,
+        table.observed_recipient_digest,
+        maintain_column_froms=True,
+    )
     # The budget is the threshold, not twice it. Above it the transfer already
     # cannot hold every history, so which of them is worth reading has to be
     # decided on evidence; waiting for twice the budget left the 257-to-512 row
@@ -261,8 +359,8 @@ async def _projection_rows(session: AsyncSession, query: Select, table, sources:
         if not sample:
             return [], False
     costs = defaultdict(set)
-    for m, row_id, _ in sample:
-        costs[m].add(row_id)
+    for row in sample:
+        costs[row[0]].add(row[1])
     preferred = await _preferred_messages(session, sample, probe_evidence=large)
     selected = _within_budget(costs, preferred)
     if not selected:
@@ -285,9 +383,15 @@ async def _projection_rows(session: AsyncSession, query: Select, table, sources:
 # reads, and then only the messages that event spoke for become unprovable.
 # Treating the whole lookup as unprovable discarded evidence that was still
 # there, and the message whose own proof vanished is the one that must wait.
-# A status is normalised exactly as the webhook handler normalises it, and the
-# handled set is the handler's own: the two must agree about which envelope
-# proves what, or the same bytes decide differently depending on who read them.
+# ``:own`` bounds the rows to the history being read, while ``:ids`` keeps the
+# aggregation over every message of the lookup: a shared envelope read for one
+# history still has to name the others it reports on, or a second message it
+# spoke for can neither charge it nor notice that it was retained away before
+# its own turn came.
+# Entries are expanded as :func:`extract_statuses` expands them and a status is
+# normalised exactly as the webhook handler normalises it, with the handler's
+# own handled set: the two must agree about which envelope proves what, or the
+# same bytes decide differently depending on who read them.
 _SIGNED_HITS = f"""
     SELECT id, owners.messages, owners.relevant
     FROM whatsapp_events
@@ -299,14 +403,22 @@ _SIGNED_HITS = f"""
         FROM (
             SELECT btrim(st->>'id', :whitespace) AS message_id,
                    btrim(lower(st->>'status'), :whitespace) AS kind
-            FROM jsonb_path_query(payload, '$.entry[*].changes[*].value.statuses[*]') AS st
+            FROM jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(payload->'entry') = 'array'
+                          THEN payload->'entry' ELSE '[]'::jsonb END) AS e
+            CROSS JOIN LATERAL jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(e->'changes') = 'array'
+                          THEN e->'changes' ELSE '[]'::jsonb END) AS c
+            CROSS JOIN LATERAL jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(c->'value'->'statuses') = 'array'
+                          THEN c->'value'->'statuses' ELSE '[]'::jsonb END) AS st
             WHERE jsonb_typeof(st->'id') = 'string'
         ) AS statuses
         WHERE message_id = ANY(CAST(:ids AS text[]))
     ) AS owners
     WHERE {keys.SIGNED_PROCESSED} AND wa_status_id_keys_v1(payload) &&
-          ARRAY(SELECT md5(m) FROM unnest(CAST(:ids AS text[])) AS m)
-          AND owners.messages IS NOT NULL
+          ARRAY(SELECT md5(m) FROM unnest(CAST(:own AS text[])) AS m)
+          AND owners.messages && CAST(:own AS text[])
     LIMIT :limit
 """
 
@@ -331,9 +443,10 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt], pay
     signed = select(WhatsAppEvent.id).where(text(keys.SIGNED_PROCESSED))
     message_keys = func.wa_status_id_keys_v1(WhatsAppEvent.payload)
     limit = 2 * MAX_HISTORICAL_FACTS + 1
-    hits = text(_SIGNED_HITS).bindparams(limit=limit, whitespace=keys.WHITESPACE, handled=sorted(HANDLED_STATUSES))
-    found = (await session.execute(hits, {"ids": sorted(message_ids)})).all()
-    preferred = {f.message_id for f in facts if f.code in DELIVERY_PERMANENT_ERROR_CODES}
+    binds = {"whitespace": keys.WHITESPACE, "handled": sorted(HANDLED_STATUSES)}
+    hits = text(_SIGNED_HITS).bindparams(limit=limit, **binds)
+    everything = sorted(message_ids)
+    found = (await session.execute(hits, {"ids": everything, "own": everything})).all()
     if len(found) == limit:
         readable = await _probe_histories(
             session,
@@ -355,30 +468,45 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt], pay
         # three instead of keeping the one that carried the proof. Merging the
         # per-history rows back together keeps an envelope shared by several
         # messages one payload, which is what its cost has to be.
-        own = text(_SIGNED_HITS).bindparams(
-            limit=MAX_HISTORICAL_FACTS + 1, whitespace=keys.WHITESPACE, handled=sorted(HANDLED_STATUSES)
-        )
+        own = text(_SIGNED_HITS).bindparams(limit=MAX_HISTORICAL_FACTS + 1, **binds)
+        order = sorted(readable)
         merged: dict[int, tuple[set[str], set[str]]] = {}
-        for message in sorted(readable):
-            history = (await session.execute(own, {"ids": [message]})).all()
+        seen: dict[str, set[int]] = {}
+        claimed = defaultdict(set)
+        for message in order:
+            history = (await session.execute(own, {"ids": order, "own": [message]})).all()
             if len(history) > MAX_HISTORICAL_FACTS:
                 result.incomplete_messages.add(message)
                 continue
-            # An envelope sampled a moment ago can be retained away before it
-            # is read again. Only the messages it spoke for lose that evidence.
-            if sampled[message] - {row.id for row in history}:
-                result.incomplete_messages.add(message)
-                continue
+            seen[message] = {row.id for row in history}
             for row in history:
                 owners, relevant = merged.setdefault(row.id, (set(), set()))
-                owners.add(message)
-                if message in set(row.relevant or ()):
-                    relevant.add(message)
+                reported = set(row.messages or ()) & readable
+                owners.update(reported)
+                relevant.update(set(row.relevant or ()) & readable)
+                for owner in reported:
+                    claimed[owner].add(row.id)
+        for message in order:
+            # An envelope sampled a moment ago, or seen while another history
+            # was being read, can be retained away before this one's own turn.
+            # Only the messages it spoke for lose that evidence.
+            if message in seen and (sampled[message] | claimed[message]) - seen[message]:
+                result.incomplete_messages.add(message)
         found = [
             Hit(event_id, tuple(sorted(owners)), tuple(sorted(relevant)))
             for event_id, (owners, relevant) in sorted(merged.items())
         ]
 
+    wanted = _permanent_identities((f.message_id, f.sender, f.recipient, f.code) for f in facts)
+    preferred = set(wanted)
+    if len(preferred) > 1:
+        # The same evidence question the projection lookup asks. A hundred and
+        # twenty nine signed deliveries on one identifier and as many signed
+        # confirmations of the failure on another both claim a permanent code
+        # and together overflow the budget, and only the second could confirm
+        # anything. Preferring every hinted identifier equally left that tie to
+        # whichever of them sorted first.
+        preferred = await _provable_failures(session, wanted) or preferred
     costs = defaultdict(set)
     counts = Counter()
     compact = len(found) > MAX_HISTORICAL_FACTS
@@ -393,7 +521,10 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt], pay
                 needed.add(row.id)
     result.incomplete_messages.update(m for m, n in counts.items() if n > MAX_HISTORICAL_FACTS)
     readable_costs = {m: ids for m, ids in costs.items() if m not in result.incomplete_messages}
-    selected = _within_budget(readable_costs, preferred, MAX_HISTORICAL_FACTS - len(payloads.read_ids))
+    # The whole budget, minus the envelopes it has already been spent on: an
+    # envelope read to prove what stamped a counter is the same envelope here,
+    # and charging it a second time cost a history that exactly fitted.
+    selected = _within_budget(readable_costs, preferred, MAX_HISTORICAL_FACTS, payloads.read_ids)
     result.incomplete_messages.update(readable_costs.keys() - selected)
     event_ids = set().union(*(costs[m] for m in selected))
     batch = [row for row in found if row.id in event_ids]

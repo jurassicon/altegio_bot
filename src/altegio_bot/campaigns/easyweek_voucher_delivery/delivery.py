@@ -149,6 +149,23 @@ async def _complete_message_body(response: httpx.Response) -> bytes | None:
     return body
 
 
+def _retry_after(response: httpx.Response, answered: datetime | None) -> float | None:
+    """The absolute moment the provider named, resolved on ONE clock reading.
+
+    ``Retry-After`` has two forms and only one of them is a delay. An HTTP-date
+    is an absolute instant, and :func:`_parse_retry_after` turns it into the
+    seconds still to wait from whichever reading of the clock it is given. The
+    attempt's response time is the moment the status line was read, so a
+    deadline measured from a LATER reading — after the body, after a cancelled
+    read, after the header was even parsed — and then counted from the earlier
+    one silently shortened the pause by the gap between the two. The same
+    reading answers both questions here.
+    """
+    return _parse_retry_after(
+        response.headers.get("Retry-After"), now=answered.timestamp() if answered is not None else None
+    )
+
+
 @dataclass(frozen=True)
 class DeliveryOutcome:
     """What one send attempt established, and nothing more.
@@ -299,11 +316,7 @@ class VoucherDeliveryClient:
                 response = await self._client.send(request, stream=True)
                 status = response.status_code
                 answered = self.clock()
-                delay = (
-                    _parse_retry_after(response.headers.get("Retry-After"))
-                    if status == 429 or 500 <= status < 600
-                    else None
-                )
+                delay = _retry_after(response, answered) if status == 429 or 500 <= status < 600 else None
                 if status == 429 or (500 <= status < 600 and delay is not None and delay > 0):
                     # The scheduled ledger commits this answer before client cleanup.
                     # Waiting for the body or even closing the stream can lose it.
@@ -406,7 +419,7 @@ class VoucherDeliveryClient:
                 reason=REASON_RATE_LIMITED,
                 http_status=status,
                 answered_at=answered,
-                retry_after_seconds=_parse_retry_after(response.headers.get("Retry-After")),
+                retry_after_seconds=_retry_after(response, answered),
             )
         if status == 409:
             return DeliveryOutcome(
@@ -418,7 +431,7 @@ class VoucherDeliveryClient:
                 reason=REASON_SERVER_ERROR,
                 http_status=status,
                 answered_at=answered,
-                retry_after_seconds=_parse_retry_after(response.headers.get("Retry-After")),
+                retry_after_seconds=_retry_after(response, answered),
             )
 
         if status in _PROVEN_REJECTION_STATUSES and _carries_meta_error(response):

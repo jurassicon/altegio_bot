@@ -2215,7 +2215,11 @@ completed before the stop retains its reason and time.
 
 A positive Retry-After from EasyWeek or the Meta template list pauses
 subsequent Karlsruhe checks and claims. This includes a Meta 503 with that
-header. Received throttling headers establish the pause even when reading the
+header. The pause ends at the moment the provider named: a header giving an
+HTTP-date is an absolute instant, resolved on the same reading of the clock
+that records the response time, so a minute stays a minute however long the
+body, the cleanup or the accounting write takes. A date already in the past
+names no moment and leaves the ordinary recheck. Received throttling headers establish the pause even when reading the
 response body fails. A message POST records its answer before closing the HTTP
 client, including a successful response without a pause. After a transient
 database error or connection pool timeout the executor retries the local
@@ -2268,7 +2272,8 @@ one spent attempt with that HTTP status after recovery. A request that produced
 no answer records no status and no deadline, and its outcome stays unknown.
 The schedule's **Ответ Meta** column shows the recorded HTTP status and the time
 of the response in Karlsruhe. That time is the moment the transport read the
-status line. Reading the body, an interrupted or cancelled read, closing the
+status line, while the position's own last-update time is when this worker
+wrote the row, which is never earlier. Reading the body, an interrupted or cancelled read, closing the
 client and waiting for the accounting pool all come after it and do not move
 it, and the shared pause of a `Retry-After` is measured from the same moment.
 After a timeout without a response, the status JSON returns null for both
@@ -2344,9 +2349,14 @@ and its retention can be checked by ID. Delivery for a different message in
 the same webhook is considered only for that message. A status the handler does
 not process, or one about another message, is part of no history even though
 the hashed identifier key carries it; that key only preselects webhooks to
-inspect. The one payload limit
+inspect. Statuses are read where the webhook puts them in a list, as the
+handler reads them: a bare `statuses` object beside a proper list for another
+message belongs to no history either. The one payload limit
 also covers the proof of which callback stamped a delivered or read counter,
 and each webhook is read once; retention after it was read does not unprove it.
+The limit counts distinct webhooks, so one already read for another mark costs
+nothing more, while an old unsigned failure needing both a signed repeat and
+the unverified callback that stamped its counter is charged for two.
 That limit is divided across the whole check: a failure already stored with a
 verified signature needs no journal read, so the single webhook proving what
 stamped its counter is reserved before the journal lookup selects histories.
@@ -2355,9 +2365,13 @@ history fits the whole limit rather than an equal share of it, sampling each
 readable history on its own and re-reading each of them in its own statement.
 The overflow starts at the limit itself, not at twice it. When the limit cannot
 hold all of them, it reads the one a retained signed webhook can speak for: a
-webhook reporting a failure for that exact message, because a permanent code in
-a stored projection is only a hint, and a signed `sent` — on that message or on
-another one in the same webhook — proves no failure. The decision therefore
+webhook reporting a failure for that exact message, with that message's own
+code and on its own route, because a permanent code in a stored projection is
+only a hint, a signed `sent` or `delivered` — on that message or on another one
+in the same webhook — proves no failure, and a failure Meta reported for
+another address cannot account for this one. The journal read chooses the same
+way, so a history of signed deliveries does not take the transfer a history of
+signed confirmations needed. The decision therefore
 does not depend on which identifier sorts first. Full projections are fetched
 by the identifiers the compact sample chose, so a fact
 another transaction stores between the two reads neither discards another
@@ -2366,13 +2380,17 @@ compared as the webhook handler normalises them, so case and ordinary or
 Unicode spacing cannot change a decision.
 When the remaining budget cannot establish an outcome, Ops reports an uncertain
 failure unless another message supplies a proven veto.
-If an inbox envelope is retained away between selecting the journal IDs and
-reading their contents, only the messages that envelope accounted for become
-uncertain; a surviving exact signed permanent failure on another message still
-excludes the position. For an early signed callback
+Each history is re-read on its own, and a webhook read for one of them still
+names every message of the lookup it reports on. If an inbox envelope is
+retained away between selecting the journal IDs and reading their contents,
+only the messages that envelope accounted for become uncertain — including one
+whose own turn to read it had not yet come; a surviving exact signed permanent
+failure on another message still excludes the position. For an early signed callback
 without a Meta timestamp, the response and binding records can identify which
-callback wrote the stored timestamp. Binding time cannot establish whether a
-read preceded the failure.
+callback wrote the stored timestamp. That binding time is a local write: never
+earlier than the provider's answer, nor earlier than the arrival of the event
+it records, and on rows an older release wrote the two instants are the same
+one. Binding time cannot establish whether a read preceded the failure.
 Complete the upgrade of the primary voucher and follow-up executors before
 enabling automatic follow-up. Both participate in the same route-level
 ordering. For an older failure with a subsequent signed success, compare

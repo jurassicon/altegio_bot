@@ -114,8 +114,11 @@ async def _more_envelopes(db, template, count):
         }
         for index in range(count):
             envelope = deepcopy(row.payload)
-            for record in envelope["entry"][0]["changes"][0]["value"]["statuses"]:
-                record["pricing"] = {"envelope_version": f"copy-{template}-{index}"}
+            for change in envelope["entry"][0]["changes"]:
+                statuses = change["value"]["statuses"]
+                # A webhook's statuses need not be a list for this to copy it.
+                for record in statuses if isinstance(statuses, list) else [statuses]:
+                    record["pricing"] = {"envelope_version": f"copy-{template}-{index}"}
             session.add(WhatsAppEvent(**fields, dedupe_key=f"copy-{template}-{index}", payload=envelope))
 
 
@@ -160,7 +163,9 @@ async def test_early_failure_without_meta_time_is_identified_by_its_binding(
         assert fact.match_state == "confirmed" and fact.route_proven
         assert fact.event_at is None and fact.observed_at == NOW
         assert fact.evidence["awaiting_binding"] is True
-        assert send.failed_at == fact.updated_at == send.answered_at
+        # The binding identifies the fact by a LOCAL write, which cannot
+        # precede the provider's answer it bound.
+        assert send.failed_at == fact.updated_at >= send.answered_at
         assert send.failed_at != fact.observed_at
         if history == "without_binding_marker":
             fact.evidence = {"source": "status_callback"}
@@ -605,8 +610,8 @@ async def test_a_projection_stored_between_the_two_reads_cannot_discard_another_
     assert landed.is_set() and stored.is_set() == (arrives == "between_the_reads")
 
 
-async def _three_previous_followups(sessions, ids):
-    """Three prior follow-ups of the same customer, with exactly these message IDs."""
+async def _previous_followups(sessions, ids):
+    """Prior follow-ups of the same customer, with exactly these message IDs."""
     await _ready(sessions, slots=[{"state": "delivered"}])
     for offset, message in enumerate(ids, start=2):
         batch, _ = await seed_source_batch(
@@ -638,7 +643,7 @@ async def test_the_readable_history_of_a_provable_veto_is_chosen_whichever_id_it
     veto = "wamid.a.veto" if veto_first else "wamid.z.veto"
     decoy = "wamid.z.decoy" if veto_first else "wamid.a.decoy"
     large = "wamid.m.large"
-    await _three_previous_followups(session_maker, (veto, decoy, large))
+    await _previous_followups(session_maker, (veto, decoy, large))
     with monkeypatch.context() as patch:
         _pre_upgrade_inbox(patch)
         if records == "projection":
@@ -715,7 +720,7 @@ async def test_an_overflowing_projection_reads_the_history_a_signed_failure_spea
     veto = "wamid.a.veto" if veto_first else "wamid.z.veto"
     decoy = "wamid.z.decoy" if veto_first else "wamid.a.decoy"
     quiet = "wamid.m.quiet"
-    await _three_previous_followups(session_maker, (veto, decoy, quiet))
+    await _previous_followups(session_maker, (veto, decoy, quiet))
     with monkeypatch.context() as patch:
         _pre_upgrade_inbox(patch)
         for message, code in ((veto, 131026), (decoy, 131026), (quiet, 131000)):
@@ -770,7 +775,7 @@ async def test_an_overflowing_journal_is_re_read_one_history_at_a_time(
     messages = ("wamid.m.veto", "wamid.m.second", "wamid.m.third")
     veto = messages[0]
     proof = None
-    await _three_previous_followups(session_maker, messages)
+    await _previous_followups(session_maker, messages)
 
     async def history_lands():
         nonlocal proof
@@ -824,3 +829,215 @@ async def test_an_overflowing_journal_is_re_read_one_history_at_a_time(
     assert landed.is_set() == retires and retired.is_set() == retires
     async with session_maker() as db:
         assert (await db.get(WhatsAppEvent, proof) is None) == retires
+
+
+@pytest.mark.parametrize("competitor", ["a_transient_code", "a_permanent_code_on_a_foreign_address"])
+@pytest.mark.parametrize("veto_first", [True, False])
+async def test_a_full_projection_is_read_for_the_failure_its_envelope_can_confirm(
+    session_maker, monkeypatch, ui_client, competitor, veto_first
+):
+    """Three prior vouchers of 150 stored projections each, and room for one.
+
+    Two of them claim a permanent code, and only one of those has a retained
+    signed envelope that could confirm its own fact: the decoy's signed failure
+    names the exact message, with the same code, for somebody else's address,
+    and the exact match the verdict needs compares the route as well. Asking
+    only whether SOME failure was reported for the identifier made both of them
+    equally worth reading, so the transfer went to whichever identifier sorted
+    first and the provable veto was left unread.
+    """
+    budget = historical_primary_failures.MAX_HISTORICAL_FACTS
+    each = 150
+    veto = "wamid.a.veto" if veto_first else "wamid.z.veto"
+    decoy = "wamid.z.decoy" if veto_first else "wamid.a.decoy"
+    quiet = "wamid.m.quiet"
+    foreign = person(2)["phone"]
+    code = 131000 if competitor == "a_transient_code" else 131026
+    await _previous_followups(session_maker, (veto, decoy, quiet))
+    with monkeypatch.context() as patch:
+        _pre_upgrade_inbox(patch)
+        for message, stored in ((veto, 131026), (decoy, code), (quiet, 131000)):
+            await _receipt(
+                session_maker,
+                patch,
+                "failed",
+                message=message,
+                signed=False,
+                code=stored,
+                at=NOW - timedelta(seconds=1),
+            )
+            await _more_projections(session_maker, Callback, message, each - 1)
+        # One exact signed repeat, on the oldest of the veto's own facts.
+        await _receipt(
+            session_maker, patch, "failed", message=veto, code=131026, at=NOW - timedelta(seconds=1), version=500
+        )
+        # The decoy's own signed envelope reports its failure to another address.
+        await _receipt(
+            session_maker,
+            patch,
+            "failed",
+            message=decoy,
+            code=code,
+            at=NOW - timedelta(seconds=1),
+            recipient=foreign,
+            version=501,
+        )
+    async with session_maker() as db:
+        facts = dict(
+            (
+                await db.execute(
+                    select(Callback.provider_message_id, func.count())
+                    .where(Callback.authenticity == "unverified")
+                    .group_by(Callback.provider_message_id)
+                )
+            ).all()
+        )
+    assert [facts[m] for m in (veto, decoy, quiet)] == [each] * 3
+    assert each <= budget < 2 * each
+    await _next(session_maker, PERMANENT, ui_client, monkeypatch)
+
+
+@pytest.mark.parametrize("proof_first", [True, False])
+async def test_a_journal_history_is_read_for_the_failure_its_envelopes_confirm(
+    session_maker, monkeypatch, ui_client, proof_first
+):
+    """Two prior vouchers whose journals do not both fit the shared budget.
+
+    Both carry an old unsigned fact with the same permanent code. One of them
+    has 129 signed envelopes that confirm that exact failure; the other has 129
+    signed deliveries, which confirm no failure at all. Preferring every
+    identifier that merely claims a permanent code left the choice between the
+    two to whichever of them sorted first, and the provable veto was dropped
+    with no attempt and no proof.
+    """
+    budget = historical_primary_failures.MAX_HISTORICAL_FACTS
+    each = 129
+    proved = "wamid.a.proved" if proof_first else "wamid.z.proved"
+    positive = "wamid.z.positive" if proof_first else "wamid.a.positive"
+    await _previous_followups(session_maker, (proved, positive))
+    with monkeypatch.context() as patch:
+        _pre_upgrade_inbox(patch)
+        for message in (proved, positive):
+            await _receipt(session_maker, patch, "failed", message=message, signed=False, code=131026)
+        confirmation = await _receipt(session_maker, patch, "failed", message=proved, code=131026, version=2)
+        await _more_envelopes(session_maker, confirmation, each - 1)
+        delivery = await _receipt(session_maker, patch, "delivered", message=positive, version=2)
+        await _more_envelopes(session_maker, delivery, each - 1)
+    async with session_maker() as db:
+        journals = dict(
+            (
+                await db.execute(
+                    text(
+                        "SELECT m, (SELECT count(*) FROM whatsapp_events WHERE "
+                        + keys.SIGNED_PROCESSED
+                        + " AND wa_status_id_keys_v1(payload) && ARRAY[md5(m)]) "
+                        "FROM unnest(CAST(:ids AS text[])) AS m"
+                    ),
+                    {"ids": [proved, positive]},
+                )
+            ).all()
+        )
+    assert [journals[m] for m in (proved, positive)] == [each, each]
+    assert each <= budget < 2 * each
+    await _next(session_maker, PERMANENT, ui_client, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("retires", "elsewhere", "expected"),
+    [
+        ("beyond_the_first_sample", False, UNCERTAIN),
+        ("inside_the_first_sample", False, UNCERTAIN),
+        ("nothing", False, PERMANENT),
+        ("beyond_the_first_sample", True, PERMANENT),
+    ],
+    ids=["beyond_the_first_sample", "inside_the_first_sample", "nothing_retired", "an_independent_veto_survives"],
+)
+async def test_a_shared_envelope_read_for_one_history_speaks_for_the_others_too(
+    session_maker, monkeypatch, ui_client, retires, elsewhere, expected
+):
+    """The claim re-reads each history on its own, in READ COMMITTED.
+
+    One envelope reports a neutral status for A and the permanent failure of B,
+    and the shared compact sample that precedes those reads was already full
+    before it. Asked only about the history it was being read for, the envelope
+    came back stripped of every other message it reports on — so when it was
+    retained away after A's read and before B's, B was decided on a history
+    that had silently lost its only proof, and the row actually held was the
+    one the envelope had said nothing about. A vanished envelope must hold the
+    messages whose decision depended on it, and a separately proven permanent
+    failure on another message still excludes the position.
+    """
+    budget = historical_primary_failures.MAX_HISTORICAL_FACTS
+    seen, proved, filler, veto = "wamid.a.seen", "wamid.b.proved", "wamid.c.filler", "wamid.d.veto"
+    messages = (seen, proved, filler) + ((veto,) if elsewhere else ())
+    late = retires != "inside_the_first_sample"
+    await _previous_followups(session_maker, messages)
+    shared, sizes = None, {}
+
+    async def history_lands():
+        # Retention has to be observed by the claim, which reads in READ
+        # COMMITTED, so this history is only stored once the claim is waiting.
+        nonlocal shared
+
+        async def shared_envelope(patch):
+            return await _mixed_receipt(session_maker, patch, [(proved, "failed"), (seen, "sent")], 7)
+
+        with monkeypatch.context() as patch:
+            _pre_upgrade_inbox(patch)
+            for message in messages:
+                await _receipt(session_maker, patch, "failed", message=message, signed=False, code=131026)
+            if elsewhere:
+                await _receipt(session_maker, patch, "failed", message=veto, code=131026, version=2)
+            if not late:
+                shared = await shared_envelope(patch)
+            for message, size in ((seen, 200), (proved, 200), (filler, 113)):
+                neutral = await _receipt(session_maker, patch, "sent", message=message, version=600)
+                await _more_envelopes(session_maker, neutral, size - 1)
+            if late:
+                shared = await shared_envelope(patch)
+        keyed = text(
+            keys.SIGNED_PROCESSED
+            + " AND wa_status_id_keys_v1(payload) && ARRAY(SELECT md5(m) FROM unnest(CAST(:ids AS text[])) AS m)"
+        )
+        async with session_maker() as db:
+            counted = select(func.count()).select_from(WhatsAppEvent).where(keyed)
+            sizes["total"] = await db.scalar(counted, {"ids": list(messages)})
+            sizes["before"] = await db.scalar(counted.where(WhatsAppEvent.id < shared), {"ids": list(messages)})
+
+    held, reads, landed, claiming, retired = [], [0], asyncio.Event(), asyncio.Event(), asyncio.Event()
+    inner = historical_primary_failures._signed_repeats
+
+    async def recorded(*args):
+        reads[0] = 0
+        result = await inner(*args)
+        held.append(set(result.incomplete_messages))
+        return result
+
+    def around_the_claim(connection, cursor, statement, params, context, many):
+        if "pg_advisory_xact_lock" in statement and not claiming.is_set():
+            claiming.set()
+            connection.connection.dbapi_connection.run_async(lambda driver: history_lands())
+            landed.set()
+        if retires == "nothing" or many or not landed.is_set() or "CROSS JOIN LATERAL" not in statement:
+            return
+        reads[0] += 1
+        # The first journal statement of a lookup is the shared compact sample;
+        # the second is the first history read on its own.
+        if reads[0] == 2 and not retired.is_set():
+            retired.set()
+            connection.connection.dbapi_connection.run_async(lambda driver: _forget_envelope(session_maker, shared))
+
+    monkeypatch.setattr(historical_primary_failures, "_signed_repeats", recorded)
+    event.listen(Engine, "after_cursor_execute", around_the_claim)
+    try:
+        await _next(session_maker, expected, ui_client, monkeypatch)
+    finally:
+        event.remove(Engine, "after_cursor_execute", around_the_claim)
+    # The shared read is bounded at twice the budget plus one, and every one of
+    # these histories fits the budget on its own.
+    assert landed.is_set() and sizes["total"] > 2 * budget + 1
+    assert (sizes["before"] >= 2 * budget + 1) == late
+    assert retired.is_set() == (retires != "nothing")
+    assert (proved in set().union(*held)) == (retires != "nothing")
+    async with session_maker() as db:
+        assert (await db.get(WhatsAppEvent, shared) is None) == (retires != "nothing")

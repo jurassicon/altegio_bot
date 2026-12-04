@@ -3,25 +3,29 @@
 import asyncio
 import contextlib
 import gzip
+import time
 import zlib
 from contextlib import AsyncExitStack
 from datetime import timedelta
+from email.utils import format_datetime
 
 import httpx
 import pytest
 import respx
-from sqlalchemy import event, func, select, text
+from sqlalchemy import event, func, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from altegio_bot import easyweek_client
 from altegio_bot.campaigns.easyweek_voucher_delivery import delivery
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import VoucherDeliveryClient
 from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, schedule_cooldown
 from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch as scheduler
 from altegio_bot.campaigns.easyweek_voucher_followup.schedule import KARLSRUHE_ZONE, stop_schedule
 from altegio_bot.easyweek_client import EasyWeekClient
+from altegio_bot.models.models import EasyWeekVoucherFollowupCallback as Callback
 from altegio_bot.models.models import EasyWeekVoucherFollowupPause as Pause
 from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule as Schedule
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
@@ -29,7 +33,7 @@ from altegio_bot.ops import voucher_followup as followup_ops
 from altegio_bot.ops import voucher_followup as ops
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW
 from altegio_bot.tests.test_easyweek_scheduled_evidence_order import enqueue
-from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, authorize_next_voucher
+from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, authorize_next_voucher, reports
 from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as synthetic
 from altegio_bot.tests.test_easyweek_scheduled_read_admission import template_client
 from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _process
@@ -738,9 +742,9 @@ async def test_the_response_time_is_the_moment_the_status_line_arrived(
 
     parse = delivery._parse_retry_after
 
-    def parsed(value):
+    def parsed(value, **resolution):
         after_the_status_line()
-        return parse(value)
+        return parse(value, **resolution)
 
     monkeypatch.setattr(delivery._BodyWithDeferredClose, "__aiter__", observed)
     monkeypatch.setattr(delivery, "_parse_retry_after", parsed)
@@ -815,3 +819,176 @@ async def test_the_response_time_is_the_moment_the_status_line_arrived(
     (reported,) = schedule["rows"]
     assert (reported["status"], reported["attempts"], reported["http_status"]) == ("attempted", 1, known)
     assert reported["http_response_at"] == (None if known is None else NOW.astimezone(KARLSRUHE_ZONE).isoformat())
+
+
+class _ParseClock:
+    """``_parse_retry_after``'s own fallback clock, under the test's control."""
+
+    def __init__(self, reading):
+        self._reading = reading
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def time(self):
+        return self._reading().timestamp()
+
+
+@pytest.mark.parametrize(
+    ("status", "header"),
+    [(429, "http_date"), (429, "delta_seconds"), (503, "http_date"), (429, "past_http_date")],
+    ids=["429_http_date", "429_delta_seconds", "503_with_a_delay", "429_expired_date"],
+)
+async def test_the_pause_keeps_the_absolute_moment_the_header_named(
+    session_maker, monkeypatch, ui_client, status, header
+):
+    """A ``Retry-After`` date is an instant, not a delay from whenever it is read.
+
+    The status line arrives at 10:00:00 and the header is parsed seventeen
+    seconds later. Resolved against that later reading and then counted from
+    the answer, the minute the provider named became forty-three seconds, and
+    the next position went back to a throttled key at 10:00:50. One reading of
+    the clock answers both questions, so the pause ends at the moment the
+    provider actually named — exclusively, and a date already past still names
+    no moment at all.
+    """
+    _, carrier, _ = await authorize(session_maker)
+    clock = [NOW]
+    deadline = NOW + timedelta(seconds=60)
+    blocked = header != "past_http_date"
+    requests = []
+    parse = delivery._parse_retry_after
+
+    def parsed(value, **resolution):
+        # Everything after the status line happens at the later instant.
+        clock[0] = NOW + timedelta(seconds=17)
+        return parse(value, **resolution)
+
+    monkeypatch.setattr(easyweek_client, "time", _ParseClock(lambda: clock[0]))
+    monkeypatch.setattr(delivery, "_parse_retry_after", parsed)
+    sent = {
+        "http_date": format_datetime(deadline, usegmt=True),
+        "delta_seconds": "60",
+        "past_http_date": format_datetime(NOW - timedelta(seconds=60), usegmt=True),
+    }[header]
+
+    async def throttled(request):
+        requests.append(request.method)
+        return httpx.Response(status, headers={"Retry-After": sent})
+
+    carrier.sender = lambda: meta_sender(throttled)
+    assert await scheduler.run_due_once(session_maker, transports=carrier, now=lambda: clock[0])
+    async with session_maker() as db:
+        row = (await db.execute(select(Send))).scalar_one()
+        pause = await db.scalar(select(func.max(Pause.cooldown_until)))
+        schedule_pause = await db.scalar(select(func.max(Schedule.cooldown_until)))
+    assert (row.http_status, row.attempt_count, row.answered_at) == (status, 1, NOW)
+    assert pause == schedule_pause == (deadline if blocked else NOW)
+
+    # The next position is held to that moment, and released by it.
+    _, subsequent, _ = await authorize_next_voucher(session_maker)
+
+    async def answers(request):
+        requests.append(request.method)
+        return httpx.Response(200, json={"messages": [{"id": "wamid.after.the.pause"}]})
+
+    subsequent.sender = lambda: meta_sender(answers)
+    clock[0] = NOW + timedelta(seconds=50)
+    assert await scheduler.run_due_once(session_maker, transports=subsequent, now=lambda: clock[0])
+    assert requests == (["POST"] if blocked else ["POST", "POST"])
+    if blocked:
+        clock[0] = deadline
+        assert await scheduler.run_due_once(session_maker, transports=subsequent, now=lambda: clock[0])
+    assert requests == ["POST", "POST"]
+    async with session_maker() as db:
+        assert sorted(await db.scalars(select(Send.status))) == ["accepted", "unknown"]
+
+
+@pytest.mark.parametrize("answered", ["complete", "legacy_rows", "after_the_headers", "before_the_headers"])
+async def test_a_local_binding_is_stamped_after_the_event_it_binds(session_maker, monkeypatch, ui_client, answered):
+    """The answer is the provider's moment; the binding is this process's own.
+
+    The status line arrives at 10:00:00, a signed ``failed`` with no Meta time
+    reaches the inbox at 10:00:17, and the body that finally supplies the
+    message ID follows it. The ledger and Ops keep 10:00:00 as the response
+    time, while the projection written when that ID arrived is stamped when it
+    was written: a local write cannot precede the event it is about. Rows an
+    older release left, where the two instants were the same one, still
+    identify their own binding, and nothing rewrites them.
+    """
+    batch, carrier, _ = await authorize(session_maker)
+    message_id = "wamid.bound.late"
+    clock, late = [NOW], NOW + timedelta(seconds=17)
+    content = b'{"messages":[{"id":"wamid.bound.late"}]}'
+    monkeypatch.setattr(callbacks, "utcnow", lambda: clock[0])
+    arrived = []
+
+    class BodyAfterTheCallback(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            # In order: the clock moves past the status line, the signed
+            # callback lands, and only then does the body arrive.
+            clock[0] = late
+            event_id = await enqueue(session_maker, monkeypatch, message_id, "failed", event_at=None)
+            await _process(session_maker, CaptureProvider(), event_id)
+            arrived.append(event_id)
+            if answered == "after_the_headers":
+                raise asyncio.CancelledError
+            yield content
+
+        async def aclose(self):
+            return None
+
+    async def reply(request):
+        if answered == "before_the_headers":
+            raise asyncio.CancelledError
+        return httpx.Response(200, headers={"Content-Length": str(len(content))}, stream=BodyAfterTheCallback())
+
+    carrier.sender = lambda: meta_sender(reply)
+    run = scheduler.run_due_once(session_maker, transports=carrier, now=lambda: clock[0])
+    if answered in ("before_the_headers", "after_the_headers"):
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        assert await run
+
+    known = None if answered == "before_the_headers" else 200
+    bound = answered in ("complete", "legacy_rows")
+    async with session_maker() as db:
+        row = (await db.execute(select(Send))).scalar_one()
+        fact = await db.scalar(select(Callback).where(Callback.provider_message_id == message_id))
+    assert (row.http_status, row.attempt_count) == (known, 1)
+    assert row.answered_at == (None if known is None else NOW)
+    if known is None:
+        assert not arrived and row.status == "claimed" and fact is None
+        await scheduler.recover_stale_claims(session_maker, now=late + timedelta(minutes=11))
+    else:
+        # The local write belongs to this process's clock, never the provider's.
+        assert arrived and row.updated_at >= late
+    if bound:
+        assert (row.provider_message_id, row.status) == (message_id, "failed")
+        assert fact.event_at is None and fact.observed_at == late
+        assert fact.match_state == "confirmed" and fact.evidence["awaiting_binding"] is True
+        assert fact.updated_at == row.failed_at >= fact.observed_at
+    elif known is not None:
+        assert fact.match_state == "unmatched" and row.provider_message_id is None
+
+    monkeypatch.setattr(followup_ops, "SessionLocal", session_maker)
+    response = await ui_client.get(
+        f"/ops/voucher-mailings/{batch}/followup/status", headers={"X-Ops-Schedule-View": "1"}
+    )
+    assert response.is_success
+    (reported,) = response.json()["schedules"][0]["rows"]
+    assert reported["http_status"] == known
+    assert reported["http_response_at"] == (None if known is None else NOW.astimezone(KARLSRUHE_ZONE).isoformat())
+    if not bound:
+        return
+
+    if answered == "legacy_rows":
+        # An older release stamped the answer and the binding with one instant.
+        async with session_maker.begin() as db:
+            await db.execute(update(Send).where(Send.id == row.id).values(answered_at=row.failed_at))
+    _, subsequent, sender = await authorize_next_voucher(session_maker)
+    assert await scheduler.run_due_once(session_maker, transports=subsequent, now=lambda: late + timedelta(seconds=1))
+    assert sender.count == 0
+    states, _ = await reports(session_maker)
+    assert states[-1] == ("excluded", "followup_serious_delivery_failure")

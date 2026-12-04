@@ -1717,7 +1717,16 @@ async def record_send_outcome(
     from altegio_bot.campaigns.easyweek_voucher_followup import callbacks as callbacks_module
     from altegio_bot.campaigns.easyweek_voucher_followup import late_receipts
 
-    moment = received_at or (now() if callable(now) else now or utcnow())
+    # Two different facts, and conflating them stamped a local row as of a
+    # moment before the event it was written about had even arrived.
+    # ``answered`` is the provider's answer — when the transport read the status
+    # line — and it belongs to the ledger and to the Ops response time.
+    # ``local`` is when THIS process writes, and every local projection,
+    # binding and reconciliation is stamped with that: a signed callback can
+    # reach the inbox between the status line and the body that finally
+    # supplies the message ID.
+    local = now() if callable(now) else now or utcnow()
+    answered = received_at or local
     async with session_maker() as session:
         async with session.begin():
             if scheduled_cooldown_until is not None:
@@ -1763,7 +1772,7 @@ async def record_send_outcome(
                 and scheduled_post_started
                 and row.schedule_item_id is not None
                 and row.claimed_at is not None
-                and (now() if callable(now) else moment) >= row.claimed_at + ids.SCHEDULED_RECEIPT_GRACE
+                and local >= row.claimed_at + ids.SCHEDULED_RECEIPT_GRACE
             )
             if check_journal:
                 row.evidence = {**row.evidence, ids.SCHEDULED_RECEIPT_RECHECK: True}
@@ -1771,8 +1780,8 @@ async def record_send_outcome(
             row.reason_code = reason_code
             row.provider_message_id = provider_message_id
             row.http_status = http_status
-            row.answered_at = moment
-            row.updated_at = moment
+            row.answered_at = answered
+            row.updated_at = local
             await session.flush()
             if provider_message_id:
                 # §46.3's early-callback binding, under the identifier lock this
@@ -1782,10 +1791,10 @@ async def record_send_outcome(
                     session,
                     send_row=row,
                     provider_message_id=str(provider_message_id),
-                    now=moment,
+                    now=local,
                 )
     if check_journal:
-        await late_receipts.reconcile(session_maker, now=moment, send_id=send_id)
+        await late_receipts.reconcile(session_maker, now=local, send_id=send_id)
     return "recorded"
 
 

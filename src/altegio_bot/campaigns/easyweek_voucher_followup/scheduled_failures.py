@@ -77,8 +77,15 @@ def _accounts_for_stamp(fact, projected_at, answered_at):
             fact.match_state == DELIVERY_FAILURE_MATCH_CONFIRMED,
             fact.route_proven.is_(True),
             fact.evidence.contains({"source": "status_callback", "awaiting_binding": True}),
+            # The binding is a LOCAL write and the answer it bound is the
+            # provider's own moment: the first cannot precede the second, nor
+            # precede the arrival of the event it wrote about. On rows an older
+            # release left, the two instants were the same one, which this
+            # still accepts.
             fact.updated_at == projected_at,
-            answered_at == projected_at,
+            answered_at.is_not(None),
+            projected_at >= answered_at,
+            fact.observed_at <= projected_at,
         ),
     )
 
