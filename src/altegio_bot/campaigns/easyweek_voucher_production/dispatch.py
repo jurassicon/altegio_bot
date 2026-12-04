@@ -44,6 +44,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from altegio_bot.campaigns.easyweek_preview_history import history_check_view
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import VoucherDeliveryClient
+from altegio_bot.campaigns.easyweek_voucher_followup import schedule_authorisation as scheduling
 from altegio_bot.campaigns.easyweek_voucher_production import composition as composition_module
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
 from altegio_bot.campaigns.easyweek_voucher_production import operations as operations_module
@@ -980,6 +981,7 @@ async def offer_stage(
     expected_recipient_count: int | None = None,
     approved_exposure_minor: int | None = None,
     staffer_uuid_from_client: str | None = None,
+    schedule: scheduling.ScheduleSelection | None = None,
     transports: Transports | None = None,
 ) -> StageOffer:
     """Build one stage plan live and, if it is ready, store it as an approval.
@@ -992,6 +994,11 @@ async def offer_stage(
     refusal with its own reason code rather than a silently ignored field —
     silence would leave the next reader unsure whether it was honoured.
     """
+    if schedule is not None:
+        if stage != STAGE_DELIVER:
+            return _refused_offer(stage, (scheduling.INVALID_SOURCE,))
+        if not scheduling.enabled():
+            return _refused_offer(stage, (scheduling.DISABLED,))
     if staffer_uuid_from_client:
         return _refused_offer(stage, (ISSUER_SUPPLIED_BY_CLIENT,))
     if stage not in PRODUCTION_STAGES:
@@ -1083,28 +1090,32 @@ async def offer_stage(
         if snapshot.exists and snapshot.batch_id is not None
         else 0
     )
-    stored = await operations_module.store_approval(
-        session_maker,
-        principal=principal,
-        stage=stage,
-        campaign_run_id=preview_run_id,
-        batch_id=snapshot.batch_id if snapshot.exists else None,
-        targets=targets,
-        plan_digest=plan.digest,
-        plan_issued_at=plan.issued_at,
-        # Unchanged from §42, and measured from when the plan was ISSUED.
-        ttl=PLAN_MAX_AGE,
-        campaign_period_start=period_start,
-        campaign_period_end=period_end,
-        issuer_pinned=bool(safe_plan.get("snapshot", {}).get("issuer_pinned")),
-        issuer_membership_proven=bool(safe_plan.get("snapshot", {}).get("issuer_membership_proven")),
-        runtime_identity_bound=bool(safe_plan.get("snapshot", {}).get("runtime_identity_matches_frozen")),
-        baseline_version=str((safe_plan.get("snapshot", {}).get("baseline") or {}).get("baseline_version") or ""),
-        frozen_digest=snapshot.frozen_digest if snapshot.exists else composition.composition_digest(),
-        stop_generation_at_plan=generation,
-        request_schema_version=request.schema_version,
-        product_contract_version=production_contract(request.schema_version).version,
-    )
+    try:
+        stored = await operations_module.store_approval(
+            session_maker,
+            schedule=schedule,
+            principal=principal,
+            stage=stage,
+            campaign_run_id=preview_run_id,
+            batch_id=snapshot.batch_id if snapshot.exists else None,
+            targets=targets,
+            plan_digest=plan.digest,
+            plan_issued_at=plan.issued_at,
+            # Unchanged from §42, and measured from when the plan was ISSUED.
+            ttl=PLAN_MAX_AGE,
+            campaign_period_start=period_start,
+            campaign_period_end=period_end,
+            issuer_pinned=bool(safe_plan.get("snapshot", {}).get("issuer_pinned")),
+            issuer_membership_proven=bool(safe_plan.get("snapshot", {}).get("issuer_membership_proven")),
+            runtime_identity_bound=bool(safe_plan.get("snapshot", {}).get("runtime_identity_matches_frozen")),
+            baseline_version=str((safe_plan.get("snapshot", {}).get("baseline") or {}).get("baseline_version") or ""),
+            frozen_digest=snapshot.frozen_digest if snapshot.exists else composition.composition_digest(),
+            stop_generation_at_plan=generation,
+            request_schema_version=request.schema_version,
+            product_contract_version=production_contract(request.schema_version).version,
+        )
+    except scheduling.ScheduleRefused as exc:
+        return _refused_offer(stage, (str(exc),))
     await operations_module.record_audit(
         session_maker,
         principal=principal,
@@ -1134,6 +1145,7 @@ async def confirm_stage(
     confirmed_count: int | None,
     confirmed_amount_minor: int | None,
     executor_available: Callable[[], bool] | None = None,
+    confirmed_followup_digest: str | None = None,
 ) -> operations_module.ConfirmOutcome:
     """Spend one approval and queue one durable operation.
 
@@ -1163,6 +1175,7 @@ async def confirm_stage(
         principal=principal,
         confirmed_count=confirmed_count,
         confirmed_amount_minor=confirmed_amount_minor,
+        confirmed_followup_digest=confirmed_followup_digest,
     )
     await operations_module.record_audit(
         session_maker,
@@ -1537,7 +1550,12 @@ async def execute_operation(
                 elif approval.stage == STAGE_DELIVER:
                     async with carrier.sender() as sender:
                         report = await runner_module.run_deliver(
-                            session, session_maker, sender=sender, honour_stop=True, **common
+                            session,
+                            session_maker,
+                            sender=sender,
+                            honour_stop=True,
+                            production_approval_id=approval.id,
+                            **common,
                         )
                 elif approval.stage == STAGE_CREATE:
                     async with carrier.mutator() as mutator:

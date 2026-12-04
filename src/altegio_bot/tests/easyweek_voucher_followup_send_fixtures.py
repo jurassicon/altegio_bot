@@ -43,10 +43,12 @@ from altegio_bot.campaigns.easyweek_voucher_production.operations import OpsPrin
 from altegio_bot.models.models import (
     FOLLOWUP_GROUP_DELIVERED,
     EasyWeekVoucherFollowupSend,
+    WhatsAppEvent,
 )
 from altegio_bot.settings import settings
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import (
     NOW,
+    PHONE_NUMBER_ID,
     TemplateReader,
     seed_sender_and_template,
     seed_source_batch,
@@ -323,6 +325,51 @@ async def all_sends(session_maker: async_sessionmaker[AsyncSession]) -> list[Eas
         )
 
 
+async def seed_customer_reply(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    text: str = "Danke für den Gutschein",
+    pending: bool = False,
+    index: int = 1,
+    now: datetime = NOW,
+    phone: str | None = None,
+    sender_id: str = PHONE_NUMBER_ID,
+) -> int:
+    """Store a synthetic inbound message using the normal receipt and consent paths."""
+    from altegio_bot.whatsapp_consent import apply_inbound_consent, record_inbound_receipts
+
+    message_id = f"wamid.test.{uuid_module.uuid4().hex}"
+    message = {
+        "from": phone or person_phone(index),
+        "id": message_id,
+        "timestamp": str(int(now.timestamp())),
+        "type": "text",
+        "text": {"body": text},
+    }
+    value = {"metadata": {"phone_number_id": sender_id}, "messages": [message]}
+    payload = {"entry": [{"changes": [{"field": "messages", "value": value}]}]}
+    async with session_maker.begin() as session:
+        event = WhatsAppEvent(dedupe_key=message_id, payload=payload, received_at=now)
+        session.add(event)
+        await session.flush()
+        event_id = int(event.id)
+        assert (
+            await record_inbound_receipts(
+                session,
+                dedupe_key=message_id,
+                event_id=event_id,
+                payload=payload,
+                signature_verified=True,
+                observed_at=now,
+                allowed_phone_number_ids=[sender_id],
+            )
+            == 1
+        )
+    if not pending:
+        await apply_inbound_consent(session_maker, event_id=event_id)
+    return event_id
+
+
 def status_payload(
     *,
     provider_message_id: str,
@@ -381,6 +428,7 @@ __all__ = [
     "principal",
     "rejected",
     "rows_of",
+    "seed_customer_reply",
     "seed_ready_batch",
     "send_fence",
     "status_payload",

@@ -1001,6 +1001,9 @@ class Settings(BaseSettings):
     # still refuses.
     easyweek_voucher_followup_executor_enabled: bool = False
 
+    # A confirmed primary mailing schedules nothing unless explicitly enabled.
+    easyweek_voucher_followup_scheduler_enabled: bool = False
+
     # How long that executor sleeps when the run queue is empty. Bounded in the
     # validator below, like every other worker interval.
     easyweek_voucher_followup_executor_poll_sec: float = 2.0

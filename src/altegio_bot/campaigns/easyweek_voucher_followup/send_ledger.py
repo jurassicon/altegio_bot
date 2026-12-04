@@ -81,11 +81,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from altegio_bot.campaigns.easyweek_voucher_followup import preview as preview_module
+from altegio_bot.campaigns.easyweek_voucher_followup import schedule_cooldown
 from altegio_bot.campaigns.easyweek_voucher_followup import send_identity as ids
+from altegio_bot.campaigns.easyweek_voucher_followup.schedule import source_schedule_stopped_at
 from altegio_bot.campaigns.easyweek_voucher_followup.send_eligibility import SendContract
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as production_ledger
 from altegio_bot.campaigns.easyweek_voucher_production.operations import (
@@ -102,6 +104,7 @@ from altegio_bot.models.models import (
     FOLLOWUP_RUN_RUNNING,
     FOLLOWUP_RUN_STOPPED,
     FOLLOWUP_RUN_TERMINAL,
+    FOLLOWUP_SEND_BLOCKING_STATUSES,
     FOLLOWUP_SEND_CLAIMED,
     FOLLOWUP_SEND_PLANNED,
     FOLLOWUP_SEND_SKIPPED,
@@ -110,6 +113,8 @@ from altegio_bot.models.models import (
     EasyWeekVoucherFollowupApproval,
     EasyWeekVoucherFollowupPreviewRow,
     EasyWeekVoucherFollowupRun,
+    EasyWeekVoucherFollowupSchedule,
+    EasyWeekVoucherFollowupScheduleItem,
     EasyWeekVoucherFollowupSend,
     EasyWeekVoucherProductionBatch,
 )
@@ -583,6 +588,18 @@ async def unsendable_source_items(
         # spent attempt of another row of the same person.
         if found.get(int(item_id)) != ids.TERMINALLY_STOPPED:
             found[int(item_id)] = reason
+    stopped = await session.scalars(
+        select(EasyWeekVoucherFollowupScheduleItem.source_item_id)
+        .join(
+            EasyWeekVoucherFollowupSchedule,
+            EasyWeekVoucherFollowupSchedule.id == EasyWeekVoucherFollowupScheduleItem.schedule_id,
+        )
+        .where(
+            EasyWeekVoucherFollowupSchedule.source_batch_id == int(source_batch_id),
+            EasyWeekVoucherFollowupSchedule.stopped_at.is_not(None),
+        )
+    )
+    found.update((int(item_id), ids.TERMINALLY_STOPPED) for item_id in stopped)
     return found
 
 
@@ -1457,6 +1474,8 @@ class GuardVerdict:
 
     eligible: bool
     reason: str | None = None
+    group_code: str | None = None
+    unknown: bool = False
 
 
 @dataclass(frozen=True)
@@ -1470,6 +1489,59 @@ class ClaimOutcome:
     # True when the refusal is the run's terminal stop, which the executor reads
     # as "stop the whole run" rather than "skip this row".
     stopped: bool = False
+    unknown: bool = False
+
+
+async def occupied_reason(session: AsyncSession, row: EasyWeekVoucherFollowupSend) -> str | None:
+    """Check all three one-attempt keys under the source batch lock."""
+    status = await session.scalar(
+        select(EasyWeekVoucherFollowupSend.status)
+        .where(
+            EasyWeekVoucherFollowupSend.status.in_(FOLLOWUP_SEND_BLOCKING_STATUSES),
+            or_(
+                and_(
+                    EasyWeekVoucherFollowupSend.source_batch_id == row.source_batch_id,
+                    or_(
+                        EasyWeekVoucherFollowupSend.source_slot == row.source_slot,
+                        EasyWeekVoucherFollowupSend.easyweek_customer_uuid == row.easyweek_customer_uuid,
+                    ),
+                ),
+                EasyWeekVoucherFollowupSend.source_entitlement_digest == row.source_entitlement_digest,
+            ),
+        )
+        .limit(1)
+    )
+    if status is None:
+        return None
+    return ids.TERMINALLY_STOPPED if status == FOLLOWUP_SEND_STOPPED else ids.ATTEMPT_ALREADY_USED
+
+
+async def spend_attempt(
+    session: AsyncSession,
+    row: EasyWeekVoucherFollowupSend,
+    *,
+    moment: datetime,
+    sender_digest: str,
+    recipient_digest: str,
+    consent_fingerprint: str,
+) -> ClaimOutcome:
+    """Shared durable attempt boundary. Caller owns header, consent and authorization locks."""
+    reason = await occupied_reason(session, row)
+    if reason:
+        return ClaimOutcome(False, reason)
+    intent = uuid_module.uuid4()
+    row.status = FOLLOWUP_SEND_CLAIMED
+    row.attempt_count = 1
+    row.intent_uuid = intent
+    row.claimed_at = moment
+    row.reason_code = None
+    row.sender_digest = sender_digest
+    row.recipient_digest = recipient_digest
+    row.consent_fingerprint = consent_fingerprint
+    row.updated_at = moment
+    session.add(row)
+    await session.flush()
+    return ClaimOutcome(True, None, send_id=int(row.id), intent_uuid=str(intent))
 
 
 async def claim_send(
@@ -1572,7 +1644,7 @@ async def claim_send(
                     .execution_options(populate_existing=True)
                 )
             ).scalar_one_or_none()
-            if row is None or int(row.run_id) != int(run_id):
+            if row is None or row.run_id != int(run_id):
                 return ClaimOutcome(False, ids.APPROVAL_UNKNOWN)
             if row.status != FOLLOWUP_SEND_PLANNED:
                 # Somebody else already accounted for this attempt: another
@@ -1601,18 +1673,16 @@ async def claim_send(
                 if not verdict.eligible:
                     return ClaimOutcome(False, verdict.reason or ids.CONSENT_MOVED)
 
-            intent = uuid_module.uuid4()
-            row.status = FOLLOWUP_SEND_CLAIMED
-            row.attempt_count = 1
-            row.intent_uuid = intent
-            row.claimed_at = moment
-            row.reason_code = None
-            row.sender_digest = str(sender_digest)
-            row.recipient_digest = str(recipient_digest)
-            row.consent_fingerprint = guard.fingerprint
-            row.updated_at = moment
-            await session.flush()
-            return ClaimOutcome(True, None, send_id=int(row.id), intent_uuid=str(intent))
+            if await source_schedule_stopped_at(session, source_item_id=row.source_item_id) is not None:
+                return ClaimOutcome(False, ids.TERMINALLY_STOPPED)
+            return await spend_attempt(
+                session,
+                row,
+                moment=moment,
+                sender_digest=str(sender_digest),
+                recipient_digest=str(recipient_digest),
+                consent_fingerprint=guard.fingerprint,
+            )
 
 
 async def record_send_outcome(
@@ -1623,7 +1693,10 @@ async def record_send_outcome(
     reason_code: str | None,
     provider_message_id: str | None = None,
     http_status: int | None = None,
-    now: datetime | None = None,
+    scheduled_cooldown_until: datetime | None = None,
+    scheduled_post_started: bool = False,
+    received_at: datetime | None = None,
+    now: datetime | Callable[[], datetime] | None = None,
 ) -> str:
     """Write down what the one external request turned out to be.
 
@@ -1642,10 +1715,31 @@ async def record_send_outcome(
     receipt, and §46.3's precedence is that a success is not rolled back.
     """
     from altegio_bot.campaigns.easyweek_voucher_followup import callbacks as callbacks_module
+    from altegio_bot.campaigns.easyweek_voucher_followup import late_receipts
 
-    moment = now or utcnow()
+    def reading() -> datetime:
+        return now() if callable(now) else now or utcnow()
+
+    # Two different facts, and conflating them stamped a local row as of a
+    # moment before the event it was written about had even arrived.
+    # ``answered`` is the provider's answer — when the transport read the status
+    # line — and it belongs to the ledger and to the Ops response time.
+    answered = received_at or reading()
     async with session_maker() as session:
         async with session.begin():
+            if scheduled_cooldown_until is not None:
+                schedule_id = await session.scalar(
+                    select(EasyWeekVoucherFollowupScheduleItem.schedule_id)
+                    .join(
+                        EasyWeekVoucherFollowupSend,
+                        EasyWeekVoucherFollowupSend.schedule_item_id == EasyWeekVoucherFollowupScheduleItem.id,
+                    )
+                    .where(EasyWeekVoucherFollowupSend.id == send_id)
+                )
+                if schedule_id is not None:
+                    # Persist the instruction even if a callback or a recovery
+                    # already superseded the outcome of this individual POST.
+                    await schedule_cooldown.extend(session, schedule_id, scheduled_cooldown_until)
             if provider_message_id:
                 await callbacks_module.lock_followup_message(session, str(provider_message_id))
             row = (
@@ -1657,16 +1751,47 @@ async def record_send_outcome(
             ).scalar_one_or_none()
             if row is None:
                 return "missing"
-            if row.status != FOLLOWUP_SEND_CLAIMED:
-                # A callback already moved it, or a sweep already called it
-                # unknown. Either is a later or stronger statement than this.
+            # ``local`` is when THIS process actually writes, and every local
+            # projection, binding and reconciliation is stamped with it: a
+            # signed callback can reach the inbox between the status line and
+            # the body that finally supplies the message ID. It is read HERE,
+            # after the pool has handed over a connection and after the locks
+            # this transaction waited on, because the receipt grace below is a
+            # statement about the write and not about the moment accounting
+            # began. Read before the wait, a write that landed two seconds past
+            # the grace decided the journal recheck as if it were still inside
+            # it, and a signed failure that arrived meanwhile was never looked
+            # for at all.
+            local = reading()
+            # Recovery can run while this very call is awaiting its answer.
+            # Only a handoff this row actually granted can complete that
+            # recovered attempt. Never reinterpret historical unknowns, replace
+            # a previous response, overwrite another ID or demote a receipt.
+            recovered_in_flight = (
+                scheduled_post_started
+                and row.schedule_item_id is not None
+                and row.status == FOLLOWUP_SEND_UNKNOWN
+                and row.answered_at is None
+                and row.provider_message_id is None
+                and row.evidence.get(ids.SCHEDULED_POST_ADMITTED) is True
+            )
+            if row.status != FOLLOWUP_SEND_CLAIMED and not recovered_in_flight:
                 return "superseded"
+            check_journal = (
+                provider_message_id is not None
+                and scheduled_post_started
+                and row.schedule_item_id is not None
+                and row.claimed_at is not None
+                and local >= row.claimed_at + ids.SCHEDULED_RECEIPT_GRACE
+            )
+            if check_journal:
+                row.evidence = {**row.evidence, ids.SCHEDULED_RECEIPT_RECHECK: True}
             row.status = status
             row.reason_code = reason_code
             row.provider_message_id = provider_message_id
             row.http_status = http_status
-            row.answered_at = moment
-            row.updated_at = moment
+            row.answered_at = answered
+            row.updated_at = local
             await session.flush()
             if provider_message_id:
                 # §46.3's early-callback binding, under the identifier lock this
@@ -1676,9 +1801,11 @@ async def record_send_outcome(
                     session,
                     send_row=row,
                     provider_message_id=str(provider_message_id),
-                    now=moment,
+                    now=local,
                 )
-            return "recorded"
+    if check_journal:
+        await late_receipts.reconcile(session_maker, now=local, send_id=send_id)
+    return "recorded"
 
 
 async def run_counters(

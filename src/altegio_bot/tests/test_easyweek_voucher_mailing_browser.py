@@ -4765,3 +4765,125 @@ async def test_followup_unknown_confirmation_without_a_run_does_not_enable_anoth
     await page.wait_for_selector("#followup-prepare", timeout=WAIT_MS)
     assert requests == ["POST"]
     assert_no_page_errors(page)
+
+
+async def test_scheduled_deliver_requires_opt_in_and_displays_the_exact_authorized_rule(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, monkeypatch
+):
+    from altegio_bot.models.models import EasyWeekVoucherFollowupSchedule
+    from altegio_bot.ops import voucher_followup as followup_ops
+    from altegio_bot.settings import settings
+    from altegio_bot.tests.easyweek_voucher_followup_fixtures import TemplateReader
+    from altegio_bot.tests.test_easyweek_voucher_schedule_authorisation import prepare_delivery
+
+    source = await prepare_delivery(session_maker, transports, monkeypatch, count=1)
+    await page.goto(f"/ops/voucher-mailings/{source['batch_id']}")
+    assert not await page.is_checked("#schedule-enabled")
+    await page.wait_for_selector("#btn-stage-deliver:not([disabled])")
+    await page.check("#schedule-enabled")
+    await page.select_option("#schedule-mode", "delivered_unread")
+    await page.fill("#schedule-start", "7")
+    await page.fill("#schedule-end", "10")
+    await page.click("#btn-stage-deliver")
+    await page.wait_for_selector("#confirm-panel:not(.d-none)")
+    summary = await page.inner_text("#confirm-summary")
+    assert "Доставлено, прочтение не подтверждено" in summary
+    assert "от 7 до 10 суток" in summary
+    assert "до 1 повторных сообщений" in summary
+    assert "antworten Sie mit STOP." in summary
+    await page.fill("#schedule-end", "9")
+    assert not await page.is_visible("#btn-confirm")
+    await page.click("#btn-stage-deliver")
+    await page.wait_for_selector("#confirm-panel:not(.d-none)")
+    assert "от 7 до 9 суток" in await page.inner_text("#confirm-summary")
+    await _press_confirm(page)
+    async with session_maker() as db:
+        schedule = (await db.scalars(select(EasyWeekVoucherFollowupSchedule))).one()
+        assert (schedule.start_days, schedule.end_days) == (7, 9)
+    await page.wait_for_selector("#schedule-controls", state="hidden")
+    monkeypatch.setattr(settings, "easyweek_voucher_followup_scheduler_enabled", False)
+    original_proof = followup_ops.preview_module.prove_meta_followup_template
+
+    async def prove_with_test_template():
+        return await original_proof(TemplateReader())
+
+    monkeypatch.setattr(followup_ops.preview_module, "prove_meta_followup_template", prove_with_test_template)
+    await page.goto(f"/ops/voucher-mailings/{source['batch_id']}/followup")
+    await page.get_by_text("Автоматическая отправка отключена в текущих настройках.").wait_for()
+    page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+    await page.get_by_role("button", name="Остановить расписание").click()
+    await page.get_by_text("Расписание остановлено", exact=True).wait_for()
+    async with session_maker() as db:
+        report = await followup_ops.schedule_module.schedule_reports(db, batch_id=source["batch_id"])
+        assert report[0]["attempts"] == 0
+        assert report[0]["counters"] == {"stopped": 1}
+    assert_no_page_errors(page)
+
+
+async def test_scheduled_status_refreshes_after_an_error_until_the_last_post_settles(page, session_maker, monkeypatch):
+    from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch
+    from altegio_bot.ops import voucher_followup as followup_ops
+    from altegio_bot.settings import settings
+    from altegio_bot.tests.easyweek_voucher_followup_fixtures import NOW, TemplateReader, location_map
+    from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import CountingSender, unknown
+    from altegio_bot.tests.test_easyweek_scheduled_execution import authorize
+
+    monkeypatch.setattr(settings, "easyweek_voucher_delivery_hmac_key", SecretStr("k" * 48))
+    monkeypatch.setattr(settings, "easyweek_voucher_delivery_hmac_key_id", "test-key-1")
+    monkeypatch.setattr(settings, "easyweek_location_map", location_map())
+    for name in ("send", "executor", "scheduler"):
+        monkeypatch.setattr(settings, f"easyweek_voucher_followup_{name}_enabled", True)
+    batch, carrier, _ = await authorize(session_maker)
+    proof = followup_ops.preview_module.prove_meta_followup_template
+
+    async def template_proof(reader=None):
+        return await proof(reader or TemplateReader())
+
+    monkeypatch.setattr(followup_ops.preview_module, "prove_meta_followup_template", template_proof)
+    requests = []
+
+    async def fail_second_status(route):
+        requests.append(route.request.method)
+        if len(requests) == 2:
+            await route.fulfill(status=503, json={"detail": "test database unavailable"})
+        else:
+            await route.continue_()
+
+    await page.clock.install()
+    await page.route("**/followup/status", fail_second_status)
+    async with page.expect_response(lambda response: response.url.endswith("/followup/status")):
+        await page.goto(f"/ops/voucher-mailings/{batch}/followup")
+    schedule = page.locator("section.card").filter(has_text="Автоматический follow-up")
+    assert "Попыток: 0" in await schedule.inner_text()
+    await page.evaluate("window.reviewPageInstance = 'original'")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class WaitingSender(CountingSender):
+        async def send_voucher_template(self, **kwargs):
+            result = await super().send_voucher_template(**kwargs)
+            entered.set()
+            await release.wait()
+            return result
+
+    carrier.sender_obj = sender = WaitingSender(answers=[unknown()])
+    worker = asyncio.create_task(scheduled_dispatch.run_due_once(session_maker, transports=carrier, now=lambda: NOW))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await page.get_by_text("Показаны последние полученные данные расписания.", exact=False).wait_for(timeout=6000)
+        assert "Попыток: 0" in await schedule.inner_text()
+        await schedule.get_by_text("попытка начата", exact=True).wait_for(timeout=6000)
+        assert "Попыток: 1" in await schedule.inner_text()
+    finally:
+        release.set()
+        await worker
+    await schedule.get_by_text("результат неизвестен", exact=True).wait_for(timeout=6000)
+    assert sender.count == 1 and await page.evaluate("window.reviewPageInstance") == "original"
+    assert not await page.get_by_text("Показаны последние полученные данные расписания.", exact=False).is_visible()
+
+    # After the final result, further browser time must not cause a new status request.
+    reads = len(requests)
+    await page.clock.fast_forward(8000)
+    status = await page.evaluate("() => fetch(location.pathname + '/status').then(r => r.json())")
+    assert status["run"] is None and status["schedules"][0]["rows"][0]["outcome"] == "unknown"
+    assert len(requests) == reads + 1
+    assert_no_page_errors(page)

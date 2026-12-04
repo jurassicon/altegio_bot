@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from altegio_bot.campaigns.easyweek_voucher_followup.pending_statuses import fence_ingress
 from altegio_bot.db import SessionLocal
 from altegio_bot.models.models import (
     INBOUND_AUTHENTICITY_SIGNED,
@@ -228,6 +229,10 @@ async def whatsapp_ingest(request: Request) -> Response:
                     observed_at=utcnow(),
                     allowed_phone_number_ids=allowed,
                 )
+                if not ignored:
+                    # Both paths take consent locks before status locks. Hold
+                    # these through commit, including for a mixed delivery.
+                    await fence_ingress(session, payload)
 
             # phone_number_id сознательно НЕ возвращается: значение приходит из
             # тела и может быть некодируемым (непарный суррогат) — тогда

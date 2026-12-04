@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
+import shutil
 import subprocess
 import uuid as uuid_module
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -3546,3 +3549,560 @@ async def test_a_sender_disabled_during_the_claim_wait_is_excluded_without_spend
     assert rows[1].status == "skipped"
     assert rows[1].reason_code == "followup_sender_unproven"
     assert int(rows[1].attempt_count) == 0
+
+
+async def test_scheduling_upgrade_preserves_old_source_attempt_without_authorizing_it(disposable_database: str):
+    from altegio_bot.tests.test_easyweek_voucher_production_migration import _fetch
+
+    upgraded = _alembic(disposable_database, "upgrade", "d4a1c6b87e03")
+    assert upgraded.returncode == 0, upgraded.stderr
+    batch, item = await _seed_one_attempt(disposable_database)
+    upgraded = _alembic(disposable_database, "upgrade", "head")
+    assert upgraded.returncode == 0, upgraded.stderr
+    assert await _fetch(
+        disposable_database,
+        "SELECT batch_id, item_id, production_approval_id FROM easyweek_voucher_production_batch_attempts",
+    ) == [(batch, item, None)]
+    assert await _fetch(disposable_database, "SELECT count(*) FROM easyweek_voucher_followup_schedules") == [(0,)]
+    assert await _fetch(disposable_database, "SELECT count(*) FROM easyweek_voucher_followup_schedule_items") == [(0,)]
+    downgraded = _alembic(disposable_database, "downgrade", "d4a1c6b87e03")
+    assert downgraded.returncode == 0, downgraded.stderr
+    assert await _fetch(disposable_database, "SELECT item_id FROM easyweek_voucher_production_batch_attempts") == [
+        (item,)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("before", "direction", "target", "voucher_table"),
+    [
+        ("d4a1c6b87e03", "upgrade", "head", "easyweek_voucher_production_batch_attempts"),
+        ("head", "downgrade", "d4a1c6b87e03", "easyweek_voucher_production_approvals"),
+    ],
+)
+async def test_pending_status_migration_allows_ingress_while_waiting_for_voucher_reader(
+    disposable_database, before, direction, target, voucher_table
+):
+    import asyncpg
+
+    previous = await asyncio.to_thread(_alembic, disposable_database, "upgrade", before)
+    assert previous.returncode == 0, previous.stderr
+    dsn = disposable_database.replace("postgresql+asyncpg://", "postgresql://", 1)
+    reader = await asyncpg.connect(dsn)
+    webhook = await asyncpg.connect(dsn)
+    migration = None
+    try:
+        async with reader.transaction():
+            await reader.fetch(f"SELECT id FROM {voucher_table} LIMIT 1")
+            migration = asyncio.create_task(asyncio.to_thread(_alembic, disposable_database, direction, target))
+            async with asyncio.timeout(30):
+                while not await webhook.fetchval(
+                    """
+                    SELECT EXISTS (SELECT FROM pg_locks
+                     WHERE relation = to_regclass($1)
+                       AND mode = 'AccessExclusiveLock' AND NOT granted)
+                """,
+                    voucher_table,
+                ):
+                    await asyncio.sleep(0.05)
+            # A real INSERT through another connection must commit even while
+            # the target ALTER on an unrelated voucher table is still waiting.
+            await webhook.execute("SET lock_timeout = '1s'")
+            await webhook.execute("""
+                INSERT INTO whatsapp_events (dedupe_key, status, query, headers, payload)
+                VALUES ('during-migration', 'received', '{}', '{}', '{}')
+            """)
+    finally:
+        await reader.close()
+        await webhook.close()
+        if migration is not None:
+            result = await migration
+            assert result.returncode == 0, result.stderr
+
+
+async def test_pending_status_index_recovers_invalid_build_and_reuses_completed_build(disposable_database):
+    import asyncpg
+
+    async def migrate(*command):
+        result = await asyncio.to_thread(_alembic, disposable_database, *command)
+        assert result.returncode == 0, result.stderr
+
+    await migrate("upgrade", "e5b249c8130f")
+    connection = await asyncpg.connect(disposable_database.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        # An installation on the first published version can already have
+        # the old index and webhook events written by legacy ingress.
+        await connection.execute("""
+            CREATE INDEX IF NOT EXISTS ix_wa_pending_delivery_status ON whatsapp_events (id)
+            WHERE status NOT IN ('processed','ignored') AND
+                  jsonb_path_exists(payload,'$.entry[*].changes[*].value.statuses[*]')
+        """)
+        await connection.execute("""
+            INSERT INTO whatsapp_events (dedupe_key, status, query, headers, payload)
+            SELECT key, 'failed', '{}', '{}',
+              '{"entry":[{"changes":[{"value":{"statuses":[{"id":" old.id ","status":"read"}]}}]}]}'
+            FROM unnest(ARRAY['one','two']) key
+        """)
+        # A concurrent build that fails after registration leaves an invalid
+        # index. Exercise the actual recovery path without writing pg_catalog.
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await connection.execute(
+                "CREATE UNIQUE INDEX CONCURRENTLY ix_wa_pending_status_message_keys ON whatsapp_events (status)"
+            )
+        index_info = """
+            SELECT i.indexrelid, i.indisvalid, am.amname
+            FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN pg_am am ON am.oid = c.relam
+            WHERE i.indexrelid = to_regclass('ix_wa_pending_status_message_keys')
+        """
+        assert not (await connection.fetchrow(index_info))["indisvalid"]
+        await migrate("upgrade", "f6b3c19d275a")
+        index = await connection.fetchrow(index_info)
+        assert index["indisvalid"] and index["amname"] == "gin"
+        assert await connection.fetchval("SELECT to_regclass('ix_wa_pending_delivery_status') IS NULL")
+        assert (
+            await connection.fetchval("""
+            SELECT count(*) FROM whatsapp_events WHERE wa_status_id_keys_v1(payload) && ARRAY[md5('old.id')]
+        """)
+            == 2
+        )
+        # Simulate interruption between completion of the concurrent build
+        # and Alembic's revision stamp. Do not rebuild an already valid index.
+        await migrate("stamp", "e5b249c8130f")
+        await migrate("upgrade", "f6b3c19d275a")
+        assert await connection.fetchrow(index_info) == index
+        await migrate("downgrade", "e5b249c8130f")
+        assert await connection.fetchval("SELECT to_regclass('ix_wa_pending_status_message_keys') IS NULL")
+        assert await connection.fetchval("SELECT to_regprocedure('wa_status_id_keys_v1(jsonb)') IS NULL")
+        # This is the published e5 schema: its pending-status reader used
+        # this partial btree and its downgrade drops the index by name.
+        definition = await connection.fetchval("SELECT pg_get_indexdef(to_regclass('ix_wa_pending_delivery_status'))")
+        assert definition and "USING btree (id)" in definition and "jsonb_path_exists" in definition
+    finally:
+        await connection.close()
+
+
+async def _interrupt_c7_after_index_build(database_url, connection):
+    database = await connection.fetchval("SELECT quote_ident(current_database())")
+    await connection.execute(f"ALTER DATABASE {database} SET lock_timeout TO '800ms'")
+    try:
+        async with connection.transaction():
+            # Hold the voucher relation only. A registered snapshot can also
+            # delay CREATE INDEX CONCURRENTLY, before the c7 DDL under test.
+            await connection.execute("LOCK TABLE easyweek_voucher_followup_schedule_items IN ACCESS SHARE MODE")
+            result = await asyncio.to_thread(_alembic, database_url, "upgrade", "c7de1084af92")
+            assert result.returncode != 0 and "lock timeout" in result.stderr and "c7de1084af92" in result.stderr
+    finally:
+        await connection.execute(f"ALTER DATABASE {database} RESET lock_timeout")
+
+
+@pytest.mark.parametrize("recovery", ["upgrade", "downgrade"])
+async def test_recover_from_failed_c7_after_concurrent_inbox_build(disposable_database, recovery):
+    import asyncpg
+
+    initial = await asyncio.to_thread(_alembic, disposable_database, "upgrade", "e5b249c8130f")
+    assert initial.returncode == 0, initial.stderr
+    dsn = disposable_database.replace("postgresql+asyncpg://", "postgresql://", 1)
+    connection = await asyncpg.connect(dsn)
+    try:
+        await _interrupt_c7_after_index_build(disposable_database, connection)
+        assert await connection.fetchval("SELECT version_num FROM alembic_version") == "e5b249c8130f"
+        valid_index = """SELECT indexrelid::oid FROM pg_index
+                         WHERE indexrelid=to_regclass('ix_wa_pending_status_message_keys') AND indisvalid"""
+        built = await connection.fetchval(valid_index)
+        assert built and await connection.fetchval("SELECT to_regprocedure('wa_status_id_keys_v1(jsonb)') IS NOT NULL")
+        target = "c7de1084af92" if recovery == "upgrade" else "d4a1c6b87e03"
+        result = await asyncio.to_thread(_alembic, disposable_database, recovery, target)
+        assert result.returncode == 0, result.stderr
+        assert await connection.fetchval("SELECT version_num FROM alembic_version") == target
+        if recovery == "upgrade":
+            assert await connection.fetchval(valid_index) == built
+        else:
+            assert await connection.fetchval("""
+                SELECT to_regclass('ix_wa_pending_status_message_keys') IS NULL
+                   AND to_regclass('ix_wa_pending_delivery_status') IS NULL
+                   AND to_regprocedure('wa_status_id_keys_v1(jsonb)') IS NULL
+            """)
+    finally:
+        await connection.close()
+
+
+async def test_documented_repair_of_partial_e5_accepts_the_published_migration(disposable_database, tmp_path):
+    import asyncpg
+
+    # Run the published e5 upgrade and downgrade even in a shallow CI checkout.
+    # Only the e5 revision changed the schema exercised by the older binary here.
+    root = Path(_repo_root())
+    shutil.copyfile(root / "alembic.ini", tmp_path / "alembic.ini")
+    shutil.copytree(root / "alembic", tmp_path / "alembic", ignore=shutil.ignore_patterns("__pycache__"))
+    original = Path(__file__).parent / "fixtures" / "c4ab47a" / "e5b249c8130f_scheduled_voucher_followup.py"
+    shutil.copyfile(original, tmp_path / "alembic" / "versions" / original.name)
+    legacy_config = ("-c", str(tmp_path / "alembic.ini"))
+
+    async def migrate(*args):
+        result = await asyncio.to_thread(_alembic, disposable_database, *args)
+        assert result.returncode == 0, result.stderr
+
+    e5, d4 = "e5b249c8130f", "d4a1c6b87e03"
+    await migrate(*legacy_config, "upgrade", e5)
+    connection = await asyncpg.connect(disposable_database.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        original_index = await connection.fetchval("SELECT pg_get_indexdef('ix_wa_pending_delivery_status'::regclass)")
+        await _interrupt_c7_after_index_build(disposable_database, connection)
+        await migrate("downgrade", e5)  # succeeds without running any DDL
+        old_rollback = await asyncio.to_thread(_alembic, disposable_database, *legacy_config, "downgrade", d4)
+        assert old_rollback.returncode != 0
+        assert 'index "ix_wa_pending_delivery_status" does not exist' in old_rollback.stderr, old_rollback.stderr
+
+        section = Path(RUNBOOK).read_text(encoding="utf-8").split("### 19.1 Recovering a partial e5 upgrade", 1)[1]
+        diagnostics = section.split("```sql\n", 1)[1].split("\n```", 1)[0]
+        commands = section.split("```bash\n", 1)[1].split("\n```", 1)[0]
+        async with connection.transaction(readonly=True):
+            partial = await connection.fetchrow(diagnostics)
+        assert partial["version_num"] == e5 and partial["legacy_index"] is None
+        assert partial["keys_index_valid"] and "USING gin" in partial["keys_index"] and partial["has_keys_function"]
+        for command in commands.split("&&"):
+            executable, run, alembic, direction, target = shlex.split(command)
+            assert (executable, run, alembic) == ("uv", "run", "alembic")
+            await migrate(direction, target)
+        async with connection.transaction(readonly=True):
+            repaired = await connection.fetchrow(diagnostics)
+        assert repaired["version_num"] == e5 and repaired["legacy_index_valid"]
+        assert repaired["legacy_index"] == original_index
+        assert repaired["keys_index"] is None and not repaired["has_keys_function"]
+
+        await migrate(*legacy_config, "downgrade", d4)
+        assert await connection.fetchval("SELECT version_num FROM alembic_version") == d4
+    finally:
+        await connection.close()
+
+
+async def test_pause_migration_preserves_longest_deadline_and_stopped_permissions(
+    disposable_database, binding_key, monkeypatch
+):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from altegio_bot.settings import settings
+    from altegio_bot.tests.test_easyweek_scheduled_execution import authorize, authorize_next_voucher
+
+    parent, revision = "23dc1f9e7a64", "78602abed419"
+    monkeypatch.setattr(settings, "easyweek_voucher_followup_scheduler_enabled", True)
+    monkeypatch.setattr(settings, "easyweek_voucher_followup_send_enabled", True)
+    monkeypatch.setattr(settings, "easyweek_voucher_followup_executor_enabled", True)
+
+    async def migrate(direction, target):
+        result = await asyncio.to_thread(_alembic, disposable_database, direction, target)
+        assert result.returncode == 0, result.stderr
+
+    await migrate("upgrade", parent)
+    engine = create_async_engine(disposable_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    moment = utcnow()
+    first_deadline, later_deadline = moment + timedelta(minutes=20), moment + timedelta(minutes=40)
+    try:
+        await authorize(sessions)
+        await authorize_next_voucher(sessions)
+        async with sessions.begin() as db:
+            first, second = list(
+                await db.scalars(text("SELECT id FROM easyweek_voucher_followup_schedules ORDER BY id"))
+            )
+            await db.execute(
+                text(
+                    "UPDATE easyweek_voucher_followup_schedules SET stopped_at=:now, stopped_by='operator' WHERE id=:id"
+                ),
+                {"now": moment, "id": first},
+            )
+            await db.execute(
+                text("UPDATE easyweek_voucher_followup_schedules SET cooldown_until=:until WHERE id=:id"),
+                {"until": later_deadline, "id": second},
+            )
+        await migrate("upgrade", revision)
+        async with sessions.begin() as db:
+            await db.execute(
+                text(
+                    "INSERT INTO easyweek_voucher_followup_pauses (id, source_schedule_id, cooldown_until) "
+                    "VALUES (:token, :id, :until)"
+                ),
+                [
+                    {"token": uuid_module.uuid4(), "id": schedule, "until": deadline}
+                    for schedule, deadline in (
+                        (first, None),
+                        (first, moment),
+                        (first, first_deadline),
+                        (second, first_deadline),
+                    )
+                ],
+            )
+        # Exercise the publisher format of this specific schema revision.
+        # A real, pinned backend must keep the old downgrade guard closed.
+        token = uuid_module.uuid4()
+        async with engine.connect() as publisher:
+            await publisher.execute(
+                text(
+                    "INSERT INTO easyweek_voucher_followup_pauses "
+                    "(id, source_schedule_id, publisher_pid, publisher_started) "
+                    "SELECT :id, :schedule, pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()"
+                ),
+                {"id": token, "schedule": first},
+            )
+            await publisher.commit()
+            refused = await asyncio.to_thread(_alembic, disposable_database, "downgrade", parent)
+            assert refused.returncode != 0 and "Stop active scheduled follow-up publishers" in refused.stderr
+            async with sessions() as db:
+                assert await db.scalar(text("SELECT version_num FROM alembic_version")) == revision
+            await publisher.execute(text("DELETE FROM easyweek_voucher_followup_pauses WHERE id = :id"), {"id": token})
+            await publisher.commit()
+        await migrate("downgrade", parent)
+        async with sessions() as db:
+            assert await db.scalar(text("SELECT to_regclass('easyweek_voucher_followup_pauses')")) is None
+            restored = (
+                await db.execute(
+                    text("SELECT id, cooldown_until, stopped_at FROM easyweek_voucher_followup_schedules ORDER BY id")
+                )
+            ).all()
+            assert restored == [(first, first_deadline, moment), (second, later_deadline, None)]
+        await migrate("upgrade", revision)
+        async with sessions() as db:
+            assert await db.scalar(text("SELECT count(*) FROM easyweek_voucher_followup_pauses")) == 0
+            assert list(
+                await db.scalars(text("SELECT cooldown_until FROM easyweek_voucher_followup_schedules ORDER BY id"))
+            ) == [first_deadline, later_deadline]
+    finally:
+        await engine.dispose()
+
+
+async def test_pause_recovery_migration_preserves_old_deadlines_and_blocks_pending_downgrade(disposable_database):
+    import asyncpg
+
+    old, new = "78602abed419", "b39fa5e682d1"
+
+    async def migrate(direction, target):
+        return await asyncio.to_thread(_alembic, disposable_database, direction, target)
+
+    result = await migrate("upgrade", old)
+    assert result.returncode == 0, result.stderr
+    conn = await asyncpg.connect(disposable_database.replace("postgresql+asyncpg://", "postgresql://"))
+    token, until = uuid_module.uuid4(), utcnow() + timedelta(hours=1)
+    try:
+        await conn.execute(
+            "INSERT INTO easyweek_voucher_followup_pauses "
+            "(id, source_schedule_id, cooldown_until, publisher_pid, publisher_started) "
+            "VALUES ($1, 123, $2, 2147483647, now())",
+            token,
+            until,
+        )
+        result = await migrate("upgrade", new)
+        assert result.returncode == 0, result.stderr
+        assert tuple(
+            await conn.fetchrow(
+                "SELECT cooldown_until, recover_after, recovery_seen_at, recovery_server_started "
+                "FROM easyweek_voucher_followup_pauses WHERE id=$1",
+                token,
+            )
+        ) == (until, None, None, None)
+        result = await migrate("downgrade", old)
+        assert result.returncode != 0 and "Resolve pending scheduled follow-up responses" in result.stderr
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == new
+        await conn.execute(
+            "UPDATE easyweek_voucher_followup_pauses SET publisher_pid=NULL, publisher_started=NULL WHERE id=$1",
+            token,
+        )
+        result = await migrate("downgrade", old)
+        assert result.returncode == 0, result.stderr
+        assert not await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema='public' AND table_name='easyweek_voucher_followup_pauses' "
+            "AND column_name IN ('recover_after', 'recovery_seen_at', 'recovery_server_started'))"
+        )
+        assert (
+            await conn.fetchval("SELECT cooldown_until FROM easyweek_voucher_followup_pauses WHERE id=$1", token)
+            == until
+        )
+    finally:
+        await conn.close()
+
+
+async def test_reauthorizing_unused_slot_keeps_old_migration_history_on_upgrade_and_refuses_lossy_downgrade(
+    disposable_database, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
+):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from altegio_bot.campaigns.easyweek_voucher_followup.schedule import schedule_reports
+    from altegio_bot.ops import voucher_mailing
+    from altegio_bot.tests.test_easyweek_voucher_schedule_authorisation import (
+        _expire_primary,
+        confirm_delivery,
+        prepare_delivery,
+    )
+
+    # The old revision's UNIQUE(source_item_id) and the already obtained
+    # permission are both real here; metadata.create_all would skip the upgrade.
+    parent = "f6b3c19d275a"
+    upgraded = _alembic(disposable_database, "upgrade", parent)
+    assert upgraded.returncode == 0, upgraded.stderr
+    engine = create_async_engine(disposable_database)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(voucher_mailing, "SessionLocal", sessions)
+    try:
+        payload = await prepare_delivery(sessions, transports, monkeypatch, count=1)
+        payload["schedule"] = {"audience_mode": "delivered_unread", "start_days": 2, "end_days": 4}
+        await confirm_delivery(ui_client, payload)
+        await _expire_primary(sessions, transports)
+        async with sessions() as db:
+            before = await schedule_reports(db, batch_id=payload["batch_id"])
+        upgraded = _alembic(disposable_database, "upgrade", "head")
+        assert upgraded.returncode == 0, upgraded.stderr
+        async with sessions() as db:
+            head_before_downgrade = await db.scalar(text("SELECT version_num FROM alembic_version"))
+        # With a single permission c7 can roll back, but the e5 guard refuses
+        # to erase it. Neither the revision nor the head index may change.
+        refused = _alembic(disposable_database, "downgrade", "d4a1c6b87e03")
+        assert refused.returncode != 0 and "Cannot remove scheduled follow-up authorisations" in refused.stderr
+        async with sessions() as db:
+            assert await schedule_reports(db, batch_id=payload["batch_id"]) == before
+            assert await db.scalar(
+                text("""
+                SELECT version_num = :original_head
+                   AND to_regclass('ix_wa_signed_processed_status_message_keys') IS NOT NULL
+                   AND to_regclass('ix_wa_pending_status_message_keys') IS NOT NULL
+                   AND to_regclass('ix_wa_pending_delivery_status') IS NULL
+                FROM alembic_version
+            """),
+                {"original_head": head_before_downgrade},
+            )
+        await confirm_delivery(ui_client, payload)
+        async with sessions() as db:
+            after = await schedule_reports(db, batch_id=payload["batch_id"])
+        assert len(after) == 2 and after[0]["rows"][0]["reason_code"] == "followup_primary_not_attempted"
+        refused = _alembic(disposable_database, "downgrade", parent)
+        assert refused.returncode != 0 and "Cannot remove the history of reauthorized follow-up slots" in refused.stderr
+        async with sessions() as db:
+            assert await schedule_reports(db, batch_id=payload["batch_id"]) == after
+    finally:
+        await engine.dispose()
+
+
+async def test_signed_status_history_index_upgrades_existing_inbox_and_rolls_back(disposable_database):
+    import asyncpg
+
+    from altegio_bot.models import whatsapp_status_keys_v1 as keys
+
+    async def migrate(*args):
+        result = await asyncio.to_thread(_alembic, disposable_database, *args)
+        assert result.returncode == 0, result.stderr
+
+    parent, revision = "c7de1084af92", "23dc1f9e7a64"
+    await migrate("upgrade", parent)
+    conn = await asyncpg.connect(disposable_database.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await conn.execute("""
+            INSERT INTO whatsapp_events (dedupe_key, status, inbound_authenticity, payload, query, headers)
+            SELECT s, 'processed', s,
+                '{"entry":[{"changes":[{"value":{"statuses":[{"id":" abc ","status":"failed"}]}}]}]}', '{}', '{}'
+            FROM unnest(ARRAY['signature_verified', 'unverified']) AS s
+        """)
+        # A real cancelled/failed concurrent build may have registered an
+        # invalid index before the revision can be stamped.
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await conn.execute(f"CREATE UNIQUE INDEX CONCURRENTLY {keys.SIGNED_INDEX_NAME} ON whatsapp_events (status)")
+        await migrate("upgrade", revision)
+        oid = await conn.fetchval("SELECT to_regclass($1)::oid", keys.SIGNED_INDEX_NAME)
+        await conn.execute("""
+            INSERT INTO whatsapp_events (dedupe_key, status, inbound_authenticity, payload, query, headers)
+            SELECT 'other-' || n, 'processed', 'signature_verified',
+                   jsonb_build_object('entry', jsonb_build_array(jsonb_build_object('changes', jsonb_build_array(
+                       jsonb_build_object('value', jsonb_build_object('statuses', jsonb_build_array(
+                           jsonb_build_object('id', 'unrelated-' || n, 'status', 'delivered')))))))),
+                   '{}', '{}'
+              FROM generate_series(1, 2000) AS n
+        """)
+        await conn.execute("ANALYZE whatsapp_events")
+        query = f"""SELECT dedupe_key FROM whatsapp_events WHERE {keys.SIGNED_PROCESSED}
+                    AND wa_status_id_keys_v1(payload) && ARRAY[md5('abc')]"""
+        assert await conn.fetchval(query) == "signature_verified"
+        assert keys.SIGNED_INDEX_NAME in "\n".join(row[0] for row in await conn.fetch("EXPLAIN " + query))
+        # A completed build that lost its revision stamp is already usable.
+        await migrate("stamp", parent)
+        await migrate("upgrade", revision)
+        assert await conn.fetchval("SELECT to_regclass($1)::oid", keys.SIGNED_INDEX_NAME) == oid
+        await migrate("downgrade", parent)
+        assert await conn.fetchval("SELECT to_regclass($1) IS NULL", keys.SIGNED_INDEX_NAME)
+        assert await conn.fetchval("SELECT count(*) FROM whatsapp_events") == 2002
+    finally:
+        await conn.close()
+
+
+async def test_ordinary_passes_release_a_dead_publication_before_the_rollback(disposable_database):
+    """A rollback is blocked by an outstanding response and only by one.
+
+    A publisher that still holds its two sessions is unfinished business, and
+    the schema says so. One whose process died is not: the executor's ordinary
+    passes finish its recovery with no provider request, and the rollback that
+    was impossible until then succeeds.
+    """
+    from contextlib import AsyncExitStack
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch
+
+    head, without_pauses = "b39fa5e682d1", "23dc1f9e7a64"
+    applied = await asyncio.to_thread(_alembic, disposable_database, "upgrade", head)
+    assert applied.returncode == 0, applied.stderr
+
+    engine = create_async_engine(disposable_database, poolclass=NullPool)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    token, start = uuid_module.uuid4(), utcnow()
+
+    async def registrations() -> int:
+        async with sessions() as db:
+            return await db.scalar(text("SELECT count(*) FROM easyweek_voucher_followup_pauses"))
+
+    try:
+        async with AsyncExitStack() as held:
+            backends = []
+            for _ in range(2):
+                conn = await held.enter_async_context(engine.connect())
+                backends.append(
+                    (
+                        await conn.execute(
+                            text("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()")
+                        )
+                    ).one()
+                )
+            async with sessions.begin() as db:
+                await db.execute(
+                    text(
+                        "INSERT INTO easyweek_voucher_followup_pauses (id, source_schedule_id, publisher_pid, "
+                        "publisher_started, witness_pid, witness_started) VALUES (:id, 321, :p, :ps, :w, :ws)"
+                    ),
+                    {
+                        "id": token,
+                        "p": backends[0][0],
+                        "ps": backends[0][1],
+                        "w": backends[1][0],
+                        "ws": backends[1][1],
+                    },
+                )
+            refused = await asyncio.to_thread(_alembic, disposable_database, "downgrade", without_pauses)
+            assert refused.returncode != 0 and "Resolve pending scheduled follow-up responses" in refused.stderr
+            # Nor can an ordinary pass retire a response that is still outstanding.
+            await scheduled_dispatch.recover_stale_claims(sessions, now=start + timedelta(seconds=1))
+            assert await registrations() == 1
+
+        # Both of its sessions are gone, and only continuous observation retires it.
+        for elapsed in (1, 61, 121):
+            await scheduled_dispatch.recover_stale_claims(sessions, now=start + timedelta(seconds=elapsed))
+            assert await registrations() == 1
+        await scheduled_dispatch.recover_stale_claims(sessions, now=start + timedelta(seconds=181))
+        assert await registrations() == 0
+
+        rolled_back = await asyncio.to_thread(_alembic, disposable_database, "downgrade", without_pauses)
+        assert rolled_back.returncode == 0, rolled_back.stderr
+        async with sessions() as db:
+            assert await db.scalar(text("SELECT to_regclass('easyweek_voucher_followup_pauses')")) is None
+        restored = await asyncio.to_thread(_alembic, disposable_database, "upgrade", head)
+        assert restored.returncode == 0, restored.stderr
+        assert await registrations() == 0
+    finally:
+        await engine.dispose()

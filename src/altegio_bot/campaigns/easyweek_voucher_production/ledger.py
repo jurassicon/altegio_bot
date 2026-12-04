@@ -1958,6 +1958,7 @@ async def claim_send(
     sender_phone_number_id: str | None = None,
     destination_phone: str | None = None,
     honour_stop: bool = False,
+    production_approval_id: int | None = None,
 ) -> ClaimOutcome:
     """Reserve the ONE delivery of this slot, and write its intent, before sending.
 
@@ -2005,6 +2006,9 @@ async def claim_send(
             if row.status not in SEND_CLAIMABLE_FROM or int(row.send_attempt_count or 0) != 0:
                 return ClaimOutcome(False, CLAIM_REFUSED_STATE, row.status)
 
+            sender_digest = sender_route_digest(sender_phone_number_id)
+            recipient_digest = recipient_route_digest(destination_phone)
+            await delivery_evidence.lock_primary_attempt_route(session, row, sender_digest, recipient_digest)
             row.deliver_plan_digest = plan_digest
             row.live_guard_reproven_at = live_guard_reproven_at
             row.outbound_intent_uuid = intent
@@ -2018,6 +2022,7 @@ async def claim_send(
             session.add(
                 EasyWeekVoucherProductionBatchAttempt(
                     item_id=row.id,
+                    production_approval_id=production_approval_id,
                     intent_uuid=intent,
                     template_code=template_code,
                     meta_template_name=meta_template_name,
@@ -2028,8 +2033,8 @@ async def claim_send(
                     slot=row.slot,
                     outcome="claimed",
                     claimed_at=now,
-                    sender_phone_number_id_digest=sender_route_digest(sender_phone_number_id),
-                    recipient_digest=recipient_route_digest(destination_phone),
+                    sender_phone_number_id_digest=sender_digest,
+                    recipient_digest=recipient_digest,
                 )
             )
             # As in `_claim`: the claimed slot is unresolved, so the header is
@@ -2211,6 +2216,11 @@ async def record_item_outcome(
                     )
                 ).scalar_one_or_none()
                 if attempt is not None:
+                    if provider_message_id is not None:
+                        # An exact response can arrive even after recovery closed the claim as unknown.
+                        await delivery_evidence.lock_primary_attempt_route(
+                            session, row, attempt.sender_phone_number_id_digest, attempt.recipient_digest
+                        )
                     attempt.outcome = attempt_outcome
                     attempt.reason_code = reason_code
                     attempt.provider_message_id = provider_message_id
@@ -2383,6 +2393,7 @@ def _advance_delivery_status(
     *,
     status: str,
     now: datetime,
+    whatsapp_event_id: int | None = None,
 ) -> bool:
     """Move ONE slot to ``delivered``/``read``, or refuse to walk it backwards.
 
@@ -2406,8 +2417,12 @@ def _advance_delivery_status(
         # Read implies delivered. Recording read without it would leave a row
         # the database itself refuses, so this same callback stamps both.
         row.delivered_at = now
+        if whatsapp_event_id is not None:
+            row.evidence = {**(row.evidence or {}), delivery_evidence.DELIVERED_SOURCE_EVENT: whatsapp_event_id}
     if status == VOUCHER_PRODUCTION_ITEM_READ and row.read_at is None:
         row.read_at = now
+        if whatsapp_event_id is not None:
+            row.evidence = {**(row.evidence or {}), delivery_evidence.READ_SOURCE_EVENT: whatsapp_event_id}
     row.status = status
     row.reconciliation_required = False
     # A delivered or read message means the voucher reached its person: there is
@@ -2425,6 +2440,7 @@ async def _apply_webhook_locked(
     provider_message_id: str,
     status: str,
     now: datetime,
+    whatsapp_event_id: int | None = None,
 ) -> RecordOutcome:
     """Header first, then the one item, then the transition.
 
@@ -2453,7 +2469,7 @@ async def _apply_webhook_locked(
         # The unlocked lookup saw something this transaction does not. Not ours
         # as far as this unit of work is concerned, and nothing is written.
         return RecordOutcome(False, RECORD_MISSING_ROW)
-    if not _advance_delivery_status(row, status=status, now=now):
+    if not _advance_delivery_status(row, status=status, now=now, whatsapp_event_id=whatsapp_event_id):
         # A duplicate, or a callback that arrived out of order. Acceptance is
         # what Meta said and a later webhook cannot unsay it.
         return RecordOutcome(
@@ -2482,6 +2498,7 @@ async def apply_webhook_transition(
     *,
     provider_message_id: str,
     status: str,
+    whatsapp_event_id: int | None = None,
 ) -> RecordOutcome:
     """The webhook transition, inside a transaction the CALLER owns.
 
@@ -2515,6 +2532,7 @@ async def apply_webhook_transition(
         provider_message_id=provider_message_id,
         status=status,
         now=now,
+        whatsapp_event_id=whatsapp_event_id,
     )
 
 

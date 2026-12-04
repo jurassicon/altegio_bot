@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    DDL,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -18,12 +19,15 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PostgresUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from . import whatsapp_status_keys_v1 as status_keys
 
 # ---------------------------------------------------------------------------
 # CRM provider scoping
@@ -1006,6 +1010,20 @@ class ServiceSenderRule(Base):
 
 class WhatsAppEvent(Base):
     __tablename__ = "whatsapp_events"
+    __table_args__ = (
+        Index(
+            status_keys.INDEX_NAME,
+            text("wa_status_id_keys_v1(payload)"),
+            postgresql_using="gin",
+            postgresql_where=text(status_keys.PENDING),
+        ),
+        Index(
+            status_keys.SIGNED_INDEX_NAME,
+            text("wa_status_id_keys_v1(payload)"),
+            postgresql_using="gin",
+            postgresql_where=text(status_keys.SIGNED_PROCESSED),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(
         BigInteger,
@@ -1116,6 +1134,12 @@ class WhatsAppEvent(Base):
         String(24),
         nullable=True,
     )
+
+
+event.listen(
+    WhatsAppEvent.__table__, "before_create", DDL(status_keys.CREATE_FUNCTION).execute_if(dialect="postgresql")
+)
+event.listen(WhatsAppEvent.__table__, "after_drop", DDL(status_keys.DROP_FUNCTION).execute_if(dialect="postgresql"))
 
 
 # ---------------------------------------------------------------------------
@@ -4508,6 +4532,12 @@ class EasyWeekVoucherProductionBatchAttempt(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     item_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # The exact DELIVER operation which crossed the primary send boundary.
+    production_approval_id: Mapped[int | None] = mapped_column(
+        ForeignKey(
+            "easyweek_voucher_production_approvals.id", ondelete="RESTRICT", name="fk_ew_source_deliver_approval"
+        )
+    )
     intent_uuid: Mapped[uuid.UUID] = mapped_column(PostgresUUID(as_uuid=True), nullable=False)
 
     # Enough to audit WHICH approved template was used, and nothing about what
@@ -4790,6 +4820,8 @@ class EasyWeekVoucherProductionApproval(Base):
     stop_generation_at_plan: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
 
     # -- the authorisation itself -------------------------------------------
+    # Only a DELIVER offer can bind an optional future follow-up policy.
+    followup_rule: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     plan_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     plan_issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -6565,6 +6597,98 @@ class EasyWeekVoucherFollowupRun(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class EasyWeekVoucherFollowupPause(Base):
+    """Independent publication of the shared Karlsruhe provider deadline."""
+
+    __tablename__ = "easyweek_voucher_followup_pauses"
+
+    id: Mapped[uuid.UUID] = mapped_column(PostgresUUID(as_uuid=True), primary_key=True)
+    # No FK check may wait for a stopped schedule locked by an operator.
+    source_schedule_id: Mapped[int] = mapped_column(BigInteger)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    publisher_pid: Mapped[int | None] = mapped_column(Integer)
+    publisher_started: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    witness_pid: Mapped[int | None] = mapped_column(Integer)
+    witness_started: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recovery_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recovery_server_started: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recover_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class EasyWeekVoucherFollowupSchedule(Base):
+    """Authority granted with one primary DELIVER for its exact remaining source slots."""
+
+    __tablename__ = "easyweek_voucher_followup_schedules"
+    __table_args__ = (
+        CheckConstraint(
+            "audience_mode IN ('delivered_unread', 'delivered_unread_or_read')", name="ck_ew_schedule_mode"
+        ),
+        CheckConstraint("start_days > 0 AND end_days > start_days AND end_days <= 365", name="ck_ew_schedule_window"),
+        CheckConstraint("authorized_count > 0", name="ck_ew_schedule_count"),
+        CheckConstraint("(stopped_at IS NULL) = (stopped_by IS NULL)", name="ck_ew_schedule_stop"),
+        Index("ix_ew_schedule_batch", "source_batch_id"),
+        Index("ix_ew_schedule_cooldown", "cooldown_until", postgresql_where=text("cooldown_until IS NOT NULL")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    source_batch_id: Mapped[int] = mapped_column(
+        ForeignKey("easyweek_voucher_production_batches.id", ondelete="RESTRICT")
+    )
+    production_approval_id: Mapped[int] = mapped_column(
+        ForeignKey("easyweek_voucher_production_approvals.id", ondelete="RESTRICT"), unique=True
+    )
+    audience_mode: Mapped[str] = mapped_column(String(32))
+    start_days: Mapped[int] = mapped_column(Integer)
+    end_days: Mapped[int] = mapped_column(Integer)
+    authorized_count: Mapped[int] = mapped_column(Integer)
+    principal: Mapped[str] = mapped_column(String(128))
+    sender_digest: Mapped[str] = mapped_column(String(64))
+    template_body_digest: Mapped[str] = mapped_column(String(64))
+    policy_version: Mapped[str] = mapped_column(String(32))
+    source_frozen_digest: Mapped[str] = mapped_column(String(64))
+    authorized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stopped_by: Mapped[str | None] = mapped_column(String(128))
+
+
+class EasyWeekVoucherFollowupScheduleItem(Base):
+    """One frozen position. No attempt is consumed by waiting or checking."""
+
+    __tablename__ = "easyweek_voucher_followup_schedule_items"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('waiting','checking','excluded','unknown','expired','stopped','attempted')",
+            name="ck_ew_schedule_item_status",
+        ),
+        UniqueConstraint("id", "source_item_id", name="uq_ew_schedule_item_source"),
+        UniqueConstraint("source_item_id", "schedule_id", name="uq_ew_schedule_slot_permission"),
+        Index(
+            "uq_ew_schedule_reserved_source",
+            "source_item_id",
+            unique=True,
+            postgresql_where=text(
+                "status <> 'excluded' OR reason_code IS DISTINCT FROM 'followup_primary_not_attempted'"
+            ),
+        ),
+        Index(
+            "ix_ew_schedule_item_due", "next_check_at", "id", postgresql_where=text("status IN ('waiting','checking')")
+        ),
+        Index("ix_ew_schedule_members", "schedule_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    schedule_id: Mapped[int] = mapped_column(ForeignKey("easyweek_voucher_followup_schedules.id", ondelete="RESTRICT"))
+    source_item_id: Mapped[int] = mapped_column(
+        ForeignKey("easyweek_voucher_production_batch_items.id", ondelete="RESTRICT")
+    )
+    status: Mapped[str] = mapped_column(String(16), server_default=text("'waiting'"))
+    reason_code: Mapped[str | None] = mapped_column(String(96))
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(PostgresUUID(as_uuid=True))
+
+
 class EasyWeekVoucherFollowupSend(Base):
     """One original recipient's ONE extra attempt — or the reason there is none.
 
@@ -6591,6 +6715,14 @@ class EasyWeekVoucherFollowupSend(Base):
     __tablename__ = "easyweek_voucher_followup_sends"
 
     __table_args__ = (
+        UniqueConstraint("schedule_item_id", name="uq_ew_followup_send_schedule_item"),
+        ForeignKeyConstraint(
+            ["schedule_item_id", "source_item_id"],
+            ["easyweek_voucher_followup_schedule_items.id", "easyweek_voucher_followup_schedule_items.source_item_id"],
+            name="fk_ew_send_schedule_item",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("(run_id IS NULL) <> (schedule_item_id IS NULL)", name="ck_ew_send_single_authority"),
         UniqueConstraint("run_id", "source_item_id", name="uq_ew_followup_send_run_item"),
         UniqueConstraint("intent_uuid", name="uq_ew_followup_send_intent"),
         UniqueConstraint("provider_message_id", name="uq_ew_followup_send_message"),
@@ -6674,7 +6806,8 @@ class EasyWeekVoucherFollowupSend(Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    run_id: Mapped[int | None] = mapped_column(BigInteger)
+    schedule_item_id: Mapped[int | None] = mapped_column(BigInteger)
 
     # -- the immutable source links, copied from the preview row -----------
     source_batch_id: Mapped[int] = mapped_column(BigInteger, nullable=False)

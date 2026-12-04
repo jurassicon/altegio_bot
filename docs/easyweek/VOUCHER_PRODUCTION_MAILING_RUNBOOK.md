@@ -2057,8 +2057,9 @@ what to do next; nothing retries.
 
 ### 18.7 Limits and rollback
 
-Not in this version: repeating chains, an automatic scheduler, several follow-up
-waves per original recipient, an automatic resend after an error, more branches,
+Section 19 covers the one optional scheduled follow-up. The remaining limits
+apply to repeating chains, several follow-up waves per original recipient,
+automatic resends after an error, more branches,
 any financial operation, any change to Altegio campaigns, a new redemption
 engine, and follow-up attribution in the booking report.
 
@@ -2159,3 +2160,396 @@ The operator-visible corrections are:
   counters and the stop button appear without a reload, and the stop button
   addresses that run. A confirmation whose answer is lost is read back from the
   durable state; it never resends.
+
+## 19. Scheduling one follow-up with a new Karlsruhe voucher mailing
+
+Deploy with `EASYWEEK_VOUCHER_FOLLOWUP_SCHEDULER_ENABLED=false`. Verify the
+effective values separately in the API and the dedicated follow-up executor.
+Editing an env file takes effect when a container is recreated. A later
+deployment can therefore apply a value that is already true on disk. Review the
+historical refusal dry-run, any source gaps, the primary send route and signed
+receipt evidence before enabling this mode. Enabling the scheduler requires
+the separate send permission and a configured dedicated executor as in §18.
+
+In Ops, open the new Karlsruhe batch and prepare DELIVER. To authorise a repeat,
+check the scheduling option, select the audience and enter the opening and
+closing offsets (whole days, 1 ≤ start < end ≤ 365). Review the template, maximum
+recipient count and window before confirming DELIVER. To send only the original
+vouchers, leave the option unchecked. An eligible slot can receive its repeat
+automatically after its own opening time. There is no second confirmation.
+
+If a primary DELIVER operation ends before attempting some of its positions,
+prepare and explicitly confirm a new DELIVER for those still eligible. Its offer
+shows a new follow-up maximum. The prior permission stays in the audit history.
+A spent attempt or a terminal stop still prevents another send.
+
+Open the batch's follow-up page to see the schedule. Slot windows appear once the
+source attempt has a time. Times include the Karlsruhe offset. The page updates
+the schedule while positions await checks or a claimed POST awaits its outcome.
+A failed status read preserves the last displayed counters.
+Reopen the page to see receipts that arrive after execution finishes.
+
+Read the status, reason, spent attempts and provider outcome separately. The
+executor looks up the original number across the full EasyWeek workspace and
+checks the current card for the approved UUID. If that card now has another
+number, the position is excluded. An incomplete lookup holds the position.
+A customer saying “Danke” may still get a follow-up. STOP, a new booking or an
+active future booking blocks it. A closed window stays closed across downtime. Use the schedule
+stop control to cancel the remaining positions, including before a first run.
+The stop control remains available when sending is disabled. Stopping an older
+schedule also stops each still-pending position it shares with a later approval.
+The page and the status endpoint show that decision immediately, even when the
+worker is off or the window has yet to open. If EasyWeek later returns a
+booking for a check that was in progress, Ops keeps the operator's stop,
+its time and the spent-attempt count. The other schedule's independent
+positions keep their own decisions. A terminal stop also closes the covered
+source positions to manual follow-up.
+After an upgrade, compare the time shown for a shared position with the first
+operator stop that covered its original voucher. A later worker check or
+another stop on that position preserves the first decision. Each schedule
+header still shows its own stop time. The executor can release an interrupted
+check on a stopped position while a different recipient's window is still open.
+For an older worker's late exclusion, both the page and its JSON report show
+the earlier operator stop when the position spent zero attempts. A decision
+completed before the stop retains its reason and time.
+
+A positive Retry-After from EasyWeek or the Meta template list pauses
+subsequent Karlsruhe checks and claims. This includes a Meta 503 with that
+header. The pause ends at the moment the provider named: a header giving an
+HTTP-date is an absolute instant, resolved on the same reading of the clock
+that records the response time, so a minute stays a minute however long the
+body, the cleanup or the accounting write takes. A date already in the past
+names no moment and leaves the ordinary recheck. Received throttling headers establish the pause even when reading the
+response body fails. A message POST records its answer before closing the HTTP
+client, including a successful response without a pause. After a transient
+database error or connection pool timeout the executor retries the local
+write using the original response time and deadline. If the shared deadline
+still cannot be committed, the live worker retains it and retries that
+database write with a delay. No repeat provider request is needed. Stopping the
+schedule that received the response preserves the shared pause.
+For each scheduled provider request the executor registers a token and two
+independent database sessions. If one disconnects, other workers defer new
+checks and claims while the response is outstanding. While a response is
+outstanding and no deadline is readable yet, the deferral is not an
+instruction: those positions keep the time they were already due at, so the
+deadline the provider actually sent is honoured from its own moment. A position
+deferred like this can therefore be selected two seconds later if that is what
+the response said. A deadline that has already passed by the time the reader is
+finished with the client behaves the same way: the position is checkable by the
+next pass, inside its original window, whose closing time stays exclusive. A
+delay of zero or a past date names no moment, so those keep the ordinary
+five-minute recheck. A five-minute delay in the check cannot release a GET or POST
+while the provider's deadline is still unknown. When the writer records the
+deadline and closes its registration, a competing worker checks that deadline
+before starting its request. If both sessions disconnect,
+the first observation of their loss starts a three-minute recovery interval.
+A worker that still owns the request can reset the interval with its heartbeat.
+A PostgreSQL restart or a gap of more than 90 seconds between observations
+starts the interval again. Retiring a registration takes that registration's
+own continuous observations: an observation the maintenance could not take,
+because another session held the row, does not let the same maintenance discard
+it a moment later. Following a crash, keep a healthy scheduler polling
+for the full interval so it can release the orphan. A worker cut off from the
+database for that whole interval can also lose its token. The maintenance
+fences the owner too: an executor whose own check retires its registration
+starts no request under it, and Ops shows the spent attempt with its refusal
+reason and no provider call. Ordinary passes carry this recovery forward even
+when no position is due and no claim is stale, so a process that died on the
+last position of all does not leave a registration outstanding. When no
+registration needs recovery, an idle pass leaves the admission locks available
+to the worker checking a due recipient.
+A complete response retires its reservation before the transport closes.
+Removing the closed row is optional: if that delete cannot be written the pass
+continues and a later reservation sweeps it, while a failure to close the
+registration or to publish a received deadline still stops the pass.
+A task cancelled while the shared pause is being written still records the
+deadline, the HTTP status the provider returned, the time it was read and the
+one spent attempt; only that local write may repeat. A cancellation after the
+status line and before the body is complete keeps the same facts, including for
+an interrupted 200 and a 503 with no delay. Without a proven message ID the
+outcome stays unknown, the POST is never repeated, and Ops and its JSON show
+one spent attempt with that HTTP status after recovery. A request that produced
+no answer records no status and no deadline, and its outcome stays unknown.
+The schedule's **Ответ Meta** column shows the recorded HTTP status and the time
+of the response in Karlsruhe. That time is the moment the transport read the
+status line, while the position's own last-update time is when this worker
+wrote the row, which is never earlier and is read where that write happens —
+after the accounting connection and the message lock have been handed over.
+The twenty minute receipt window is measured from that write. A write that
+lands past it makes the executor reread the retained signed journal for this
+exact message and route, which is how a signed permanent failure that arrived
+while the write was waiting still excludes the next voucher for that customer
+with zero POSTs. Inside the window nothing is rechecked, because the ingress
+keeps such a receipt itself. Reading the body, an interrupted or cancelled read, closing the
+client and waiting for the accounting pool all come after it and do not move
+it, and the shared pause of a `Retry-After` is measured from the same moment.
+After a timeout without a response, the status JSON returns null for both
+`http_status` and `http_response_at`.
+The deadline is stored in
+`easyweek_voucher_followup_pauses`. The source schedule's `cooldown_until`
+is updated when its row is available. To determine when work can resume,
+use the latest deadline in either table, including stopped schedules.
+A lock on the source schedule can remain in place past expiry while other
+eligible schedules resume. Apply revision `b39fa5e682d1` and update all
+scheduled executors before enabling scheduled work. Its parent introduced
+the shared pause table. The new revision records recovery observations and
+preserves existing cooldowns. Operators rolling back to `78602abed419`
+must let outstanding requests finish or recover before stopping the workers.
+The downgrade refuses to discard any pending publication. Published deadlines
+survive that downgrade.
+For a rollback to revision `23dc1f9e7a64`, stop
+scheduled executors first. The downgrade refuses to proceed while a registered
+publisher or its witness is still connected. It transfers each schedule's
+longest published deadline to its original column and preserves its stopped state.
+A template GET returning 429
+without a waiting time starts a five-minute pause. Releasing a connection
+after reading a complete Meta 200 preserves the returned message ID. An HTTP
+200 with a damaged gzip header, body or trailer appears as unknown, with one
+spent attempt and no recorded ID. The check covers every member of the
+compressed response. Use receipt reconciliation for spent attempts.
+Workers share the deadline reported by the reader, including
+while the first worker is waiting to retry or after its schedule is stopped.
+A read already in flight can finish. The next page, retry or check waits for
+the pause to end, subject to the position's original closing time. After
+committing permission for its one POST, the worker checks the closing time and
+runtime flags again. If the window has closed, a flag is off or the worker
+observes a shared pause before the POST, Ops shows the spent attempt and its
+refusal reason.
+
+After an interruption, check the spent attempt and its provider outcome.
+Recovery closes the attempt to a worker that has yet to start the POST. If the
+POST was admitted before recovery, its late successful response can still
+supply the exact Meta message ID. For 20 minutes from the claim, the inbox
+can retain early signed receipts on its route until the ID arrives. For a
+later response, recovery can match retained signed webhook events by that
+exact ID. The next voucher for the same customer, sender and recipient waits
+with zero attempts while a primary send, a manual follow-up claim or an
+admitted scheduled POST awaits its result, or while a journal check is pending.
+This includes a concurrent primary claim for the same customer and route.
+A queued signed read or delivery that could change a previous primary or
+follow-up failure holds the next position until the inbox settles the facts.
+The same rule covers failures recovered from signed duplicates in the journal.
+Revision `23dc1f9e7a64` indexes processed signed status events for this
+release's historical failure checks. The upgrade builds the index concurrently.
+Existing delivery facts and stop decisions are read in place. This includes
+previous manual follow-ups where the old ledger retained the unverified first
+copy of a failed, delivered or read status. If an otherwise matching signed
+primary failure has an indeterminate timestamp, the next position waits with
+zero attempts.
+When reviewing a wait, check which receipt established each delivery or read
+on the original voucher. The inbox now records the source event when it
+first sets the timestamp. An unverified event or an explicit foreign route
+cannot contradict a verified failure. A timestamp from an older release can
+still lack a provable source.
+
+For a previous follow-up, check the recorded failure, read and delivery
+individually. A later delivery cannot supply the missing evidence for an
+earlier read. If evidence is missing or the journal limit prevents ordering
+the events, Ops shows an uncertain delivery failure and zero attempts. A
+separately proven permanent refusal on another message for that customer
+and route remains an exclusion.
+The historical lookup shares one limit of 256 full projection rows and one
+limit of 256 full webhook payloads across the messages it checks. A webhook
+covering several messages uses one payload slot. On overflow, a webhook
+reporting only `sent` for the message under review counts toward its history
+and its retention can be checked by ID. Delivery for a different message in
+the same webhook is considered only for that message. A status the handler does
+not process, or one about another message, is part of no history even though
+the hashed identifier key carries it; that key only preselects webhooks to
+inspect. Statuses are read where the webhook puts them in a list, as the
+handler reads them: a bare `statuses` object beside a proper list for another
+message belongs to no history either. The one payload limit
+also covers the proof of which callback stamped a delivered or read counter,
+and each webhook is read once; retention after it was read does not unprove it.
+The limit counts distinct webhooks, so one already read for another mark costs
+nothing more, while an old unsigned failure needing both a signed repeat and
+the unverified callback that stamped its counter is charged for two.
+That limit is divided across the whole check: a failure already stored with a
+verified signature needs no journal read, so the single webhook proving what
+stamped its counter is reserved before the journal lookup selects histories.
+The executor prioritises evidence of a permanent failure, and asks whether a
+history fits the whole limit rather than an equal share of it, sampling each
+readable history on its own and re-reading each of them in its own statement.
+The overflow starts at the limit itself, not at twice it. When the limit cannot
+hold all of them, it reads the one a retained signed webhook can speak for: a
+webhook reporting a failure for that exact message, with that message's own
+code and on its own route, because a permanent code in a stored projection is
+only a hint, a signed `sent` or `delivered` — on that message or on another one
+in the same webhook — proves no failure, and a failure Meta reported for
+another address cannot account for this one. The journal read chooses the same
+way, so a history of signed deliveries does not take the transfer a history of
+signed confirmations needed. A stored failure that recorded no provider time,
+or one its own projection already contradicts with a proven read on the same
+message and route, is not preferred either: nothing a signed webhook reports
+could still confirm it. The compact statement behind this choice asks only
+about the codes in question, so unrelated codes on another message cannot
+crowd it out and reset every preference at once. The decision therefore
+does not depend on which identifier sorts first. Full projections are fetched
+by the identifiers the compact sample chose, so a fact
+another transaction stores between the two reads neither discards another
+message's provable veto nor turns it into an uncertain one. Statuses are
+compared as the webhook handler normalises them, so case and ordinary or
+Unicode spacing cannot change a decision.
+When the remaining budget cannot establish an outcome, Ops reports an uncertain
+failure unless another message supplies a proven veto.
+A webhook that reports nothing but `sent` on a message counts toward the size
+of that message's history and is not read: nothing this check asks can be
+answered from it, and whether it is still retained is checked by its identifier
+alone. A webhook this check has already read counts for every message it names,
+and a later retention does not unprove what was read. For a delivered or read
+counter whose own source webhook is gone, its receipt row still proves the
+signature and route it was addressed to, so a permanent failure already proven
+in its own projection still excludes the recipient; where no such row was left
+either, the position waits.
+Each history is re-read on its own, and a webhook read for one of them still
+names every message of the lookup it reports on. If an inbox envelope is
+retained away between selecting the journal IDs and reading their contents,
+only the messages that envelope accounted for become uncertain — including one
+whose own turn to read it had not yet come; a surviving exact signed permanent
+failure on another message still excludes the position. For an early signed callback
+without a Meta timestamp, the response and binding records can identify which
+callback wrote the stored timestamp. That binding time is a local write: never
+earlier than the provider's answer, nor earlier than the arrival of the event
+it records. Rows an older release wrote are read in their own shape, where one
+instant answered, projected and bound, so the arrival ordering is not asked of
+them; such a row still identifies its binding, nothing rewrites it, and its own
+code then decides — a proven temporary failure lets the next eligible position
+proceed, a permanent one excludes the recipient, and anything less keeps the
+position waiting. Binding time cannot establish whether a read preceded the failure.
+Complete the upgrade of the primary voucher and follow-up executors before
+enabling automatic follow-up. Both participate in the same route-level
+ordering. For an older failure with a subsequent signed success, compare
+the two provider timestamps on the same message and route. A temporary
+failure strictly before the success can clear this particular hold. Missing
+times, contradictory evidence or a historical lookup exceeding its bound
+keep the position waiting.
+After the check succeeds, a confirmed permanent failure excludes the next send. A signed
+failure with a missing part of the route keeps it waiting when the known parts
+match. The check ignores an explicitly foreign route. Delivery and
+read require both route digests. A separately accepted signed webhook can
+confirm a previously unverified failure for either the original voucher or its
+follow-up. A signed failure dated after a signed read remains a contradiction
+when the inbox receives those events in reverse order. For a previous follow-up
+the executor also compares already stored signed facts on the same route, so
+older decisions can be checked without replaying the inbox. If the response is lost, the attempt stays
+spent and its outcome stays unknown.
+
+A pending read receipt or failure for a relevant WhatsApp message can also put a
+position on hold. The executor checks again after the inbox worker has processed
+the event, while the position's window is open. In the narrow audience, a
+confirmed read then excludes the position. In the broader audience, the other
+eligibility checks still apply. One webhook can carry several statuses and
+inbound messages. A failure processing any part keeps the event pending for
+this check, even when the inbox worker has already saved this customer's signed
+receipt. The position may expire while the inbox event awaits resolution.
+
+An authenticated GET to `/ops/voucher-mailings/{batch_id}/followup/status`
+returns the same schedule information. For database diagnostics, run the following
+in a read-only transaction on the intended database. For stopped positions the
+counts are grouped by the effective reason and time, as shown in Ops. The
+query returns counts without
+phones, client or provider message IDs, message contents or credentials.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '5s';
+WITH positions AS (
+    SELECT i.schedule_id, i.status, coalesce(i.reason_code, f.reason_code) AS reason,
+           i.checked_at, coalesce(f.attempt_count, 0) AS attempts, s.stopped_at,
+           min(s.stopped_at) OVER (PARTITION BY i.source_item_id) AS first_stop
+    FROM easyweek_voucher_followup_schedule_items i
+    JOIN easyweek_voucher_followup_schedules s ON s.id = i.schedule_id
+    LEFT JOIN easyweek_voucher_followup_sends f ON f.schedule_item_id = i.id
+), decisions AS (
+    SELECT *, first_stop IS NOT NULL AND attempts = 0 AND (
+        status IN ('waiting', 'checking')
+        OR (status = 'stopped' AND reason = 'schedule_stopped' AND stopped_at > first_stop)
+        OR (status IN ('excluded', 'expired', 'unknown') AND checked_at > first_stop)
+    ) AS inherited_stop
+    FROM positions
+), effective AS (
+    SELECT schedule_id, attempts, CASE WHEN inherited_stop THEN 'stopped' ELSE status END AS status,
+           CASE WHEN inherited_stop THEN 'followup_terminally_stopped'
+                WHEN status = 'stopped' THEN reason END AS stop_reason,
+           CASE WHEN inherited_stop THEN first_stop
+                WHEN status = 'stopped' THEN checked_at END AS position_stopped_at
+    FROM decisions
+)
+SELECT s.id, s.source_batch_id, s.audience_mode, s.start_days, s.end_days,
+       s.authorized_count, s.stopped_at, p.status, p.stop_reason, p.position_stopped_at, count(*) AS positions,
+       sum(p.attempts) AS spent_attempts
+FROM effective p
+JOIN easyweek_voucher_followup_schedules s ON s.id = p.schedule_id
+GROUP BY s.id, p.status, p.stop_reason, p.position_stopped_at
+ORDER BY s.id DESC, p.status, p.position_stopped_at, p.stop_reason;
+ROLLBACK;
+```
+
+To suspend future automatic claims, disable the scheduler flag. To stop a
+specific authorisation permanently, use its stop control. A spent attempt is
+never reset for a retry. The schema downgrade refuses to erase schedules or
+a live primary offer carrying an automatic rule; keep the additive schema
+when disabling the feature after real use.
+
+When testing a permitted rollback on an unused installation, the scheduling
+migrations wait for readers of the voucher tables before taking an inbox index
+lock. A rollback ending at `e5b249c8130f` restores the original pending-status
+index used by that release. Webhook inserts may wait while that index is built.
+Continuing directly to `d4a1c6b87e03` with the current migrator removes the
+scheduling indexes and their helper function on an installation eligible for
+that downgrade.
+
+If the signed-history index build is interrupted at `c7de1084af92`,
+check `pg_index.indisvalid` for `public.ix_wa_signed_processed_status_message_keys`.
+Retrying `upgrade head` with this release's migrator rebuilds an invalid
+index and reuses a valid one. For an approved rollback to c7 after an
+interrupted build, first let the upgrade finish and record `23dc1f9e7a64`,
+then downgrade to c7 with the same migrator. Voucher and inbox rows are
+preserved in both directions.
+
+### 19.1 Recovering a partial e5 upgrade
+
+If the concurrent index build finishes but a later table lock times out,
+Alembic can still report `e5b249c8130f`. Before selecting a release or
+rollback target, run this catalog query in a read-only transaction on the
+intended database.
+
+```sql
+SELECT v.version_num, l.indisvalid AS legacy_index_valid,
+       pg_get_indexdef(l.indexrelid) AS legacy_index,
+       k.indisvalid AS keys_index_valid, pg_get_indexdef(k.indexrelid) AS keys_index,
+       to_regprocedure('public.wa_status_id_keys_v1(jsonb)') IS NOT NULL AS has_keys_function
+FROM public.alembic_version AS v
+LEFT JOIN pg_catalog.pg_index AS l
+  ON l.indexrelid = to_regclass('public.ix_wa_pending_delivery_status')
+LEFT JOIN pg_catalog.pg_index AS k
+  ON k.indexrelid = to_regclass('public.ix_wa_pending_status_message_keys');
+```
+
+The original e5 release expects a valid `ix_wa_pending_delivery_status`
+partial B-tree on the inbox event ID. Its predicate selects pending events
+containing delivery statuses. Both the GIN index and the helper function are
+absent. An e5 stamp with a missing B-tree, valid GIN and present helper
+identifies the interrupted upgrade described here. A bare `downgrade
+e5b249c8130f` at that stamp succeeds without restoring the B-tree. The old
+release would subsequently fail to drop the missing index on downgrade to d4.
+
+For an approved return to the original e5 release, keep the scheduler
+disabled, allow the blocking transaction to finish and run the following
+with the **current release's migrator** against the same database. Use one
+migration process at a time. The upgrade completes f6, which gives Alembic a
+revision from which it can execute the downgrade that restores the B-tree.
+
+```bash
+uv run alembic upgrade f6b3c19d275a &&
+  uv run alembic downgrade e5b249c8130f
+```
+
+Repeat the catalog query. Switch to the original release only when the
+revision and indexes match the original e5 state described above. For any
+other index definition, invalid index or unexpected revision, inspect the
+migration error before switching. A manual stamp cannot repair an index.
+If continuing the upgrade instead, the current migrator can resume with
+`upgrade head` once the lock clears. If the intended target is d4, the
+current migrator can downgrade directly on an unused installation. Existing
+guards protect recorded authorisations and live offers.

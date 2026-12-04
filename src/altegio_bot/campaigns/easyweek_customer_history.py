@@ -21,6 +21,7 @@ from altegio_bot.easyweek_client import (
     count_read_attempts,
 )
 from altegio_bot.easyweek_locations import EasyWeekLocation
+from altegio_bot.easyweek_migration.customer_api import CustomerLookupUndetermined, read_customer_card
 
 MAX_CUSTOMER_HISTORY_PAGES: Final = 50
 
@@ -626,6 +627,7 @@ async def read_customer_bookings(
     customer_uuid: uuid.UUID,
     pause: Callable[[float], Awaitable[None]] | None = None,
     pause_sec: float = 0.0,
+    expected_phone: str | None = None,
     guard: Callable[[], Awaitable[str | None]] | None = None,
 ) -> CustomerBookingSet:
     """Prove one customer card's identity, then read every booking it has.
@@ -691,6 +693,15 @@ async def read_customer_bookings(
         # The card this uuid resolves to belongs to somebody else. Never
         # silently followed: §46.1 forbids substituting the addressee.
         return CustomerBookingSet(complete=False, identity_current=False, reason=CUSTOMER_UUID_MISMATCH)
+
+    if expected_phone is not None:
+        # Use the very card read above to prove the frozen WhatsApp destination.
+        try:
+            card = read_customer_card(customer_payload)
+        except CustomerLookupUndetermined:
+            return CustomerBookingSet(complete=False, identity_current=False, reason=CUSTOMER_RESPONSE_MALFORMED)
+        if card.phone != expected_phone:
+            return CustomerBookingSet(complete=False, identity_current=False, reason=CANDIDATE_CONTACT_NOT_CONFIRMED)
 
     pages = await _collect_customer_history(reader, customer_uuid=customer_uuid, paced=paced, guard=guard)
     if pages.rows is None:

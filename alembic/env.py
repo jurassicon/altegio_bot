@@ -7,7 +7,7 @@ from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
-from altegio_bot.models import Base
+from altegio_bot.models import Base, whatsapp_status_keys_v1
 from altegio_bot.settings import settings
 
 config = context.config
@@ -16,6 +16,24 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata
+
+
+def run_revision_chain() -> None:
+    with context.begin_transaction():
+        context.run_migrations()
+        # The e5/f6 revisions share an inbox index with live webhook ingress.
+        # Finish its transactional DDL only after all requested voucher DDL
+        # and downgrade guards, with the final revision's index definition.
+        # A refused downgrade rolls back before taking inbox locks. Concurrent
+        # index builds in the forward migration keep their own commit boundary.
+        opts = context.get_context().opts
+        pending = opts.get("pending_whatsapp_index_ddl", ())
+        # An interrupted concurrent build may have left its index behind
+        # without stamping its revision. Drop it before its expression function.
+        if opts.get("drop_signed_status_index") or whatsapp_status_keys_v1.DROP_FUNCTION in pending:
+            context.execute(whatsapp_status_keys_v1.DROP_SIGNED_INDEX)
+        for statement in pending:
+            context.execute(statement)
 
 
 def include_object(object_, name, type_, reflected, compare_to):
@@ -39,8 +57,7 @@ def run_migrations_offline() -> None:
         include_object=include_object,
     )
 
-    with context.begin_transaction():
-        context.run_migrations()
+    run_revision_chain()
 
 
 def do_run_migrations(connection) -> None:
@@ -51,8 +68,7 @@ def do_run_migrations(connection) -> None:
         include_object=include_object,
     )
 
-    with context.begin_transaction():
-        context.run_migrations()
+    run_revision_chain()
 
 
 async def run_migrations_online() -> None:

@@ -41,11 +41,13 @@ an honest ``unknown``. There is deliberately no transition back.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from typing import Any, Callable, Final
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -54,9 +56,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from altegio_bot.campaigns.easyweek_voucher_delivery.delivery import (
     DELIVERY_ACCEPTED,
     DELIVERY_REJECTED,
+    DeliveryInterrupted,
     VoucherDeliveryClient,
 )
 from altegio_bot.campaigns.easyweek_voucher_followup import preview as preview_module
+from altegio_bot.campaigns.easyweek_voucher_followup import schedule_cooldown
 from altegio_bot.campaigns.easyweek_voucher_followup import send_eligibility as recheck_module
 from altegio_bot.campaigns.easyweek_voucher_followup import send_identity as ids
 from altegio_bot.campaigns.easyweek_voucher_followup import send_ledger as ledger
@@ -69,6 +73,7 @@ from altegio_bot.campaigns.easyweek_voucher_followup.identity import (
     SENDER_UNPROVEN,
     TEMPLATE_UNPROVEN,
 )
+from altegio_bot.campaigns.easyweek_voucher_followup.schedule_authorisation import enabled as scheduling_enabled
 from altegio_bot.campaigns.easyweek_voucher_production.operations import OpsPrincipal
 from altegio_bot.easyweek_client import EasyWeekClient, EasyWeekConfigError
 from altegio_bot.models.models import (
@@ -803,95 +808,22 @@ async def execute_run(
                 reasons.append(claim.reason or ids.CONSENT_MOVED)
                 continue
 
-            # Past the boundary. This recipient's one extra attempt is spent
-            # whatever happens from here, and nothing may try again.
             attempted += 1
-            # The raw sender id for THIS request, read now rather than cached at
-            # the start of the run: the per-row re-check above just proved the
-            # sender is active and still digests to the frozen route, and this
-            # reads the value that proof was about. ``None`` cannot happen after
-            # that proof; it is handled as an unknown rather than asserted,
-            # because the attempt is already spent.
-            row_sender_id = await _active_sender_id(
+            status, reason, requests = await deliver_claimed(
                 session_maker,
+                carrier=carrier,
                 company_id=run.company_id,
-                expected_digest=contract.sender_digest,
+                contract=contract,
+                verdict=verdict,
+                send_id=send_id,
+                now=now,
             )
-            if row_sender_id is None:
-                await ledger.record_send_outcome(
-                    session_maker,
-                    send_id=send_id,
-                    status=FOLLOWUP_SEND_UNKNOWN,
-                    reason_code=SENDER_UNPROVEN,
-                    now=now(),
-                )
-                unknown += 1
-                reasons.append(SENDER_UNPROVEN)
-                continue
-            params = verdict.params()
-            try:
-                async with carrier.sender() as sender:
-                    meta_requests += 1
-                    answer = await sender.send_voucher_template(
-                        phone_number_id=row_sender_id,
-                        to_e164=verdict.address,
-                        template_name=contract.meta_template_name,
-                        language=contract.template_language,
-                        params=params,
-                    )
-            except Exception:  # noqa: BLE001 - an unknown is the honest outcome
-                # The request may have left this process. Never a retry.
-                logger.exception("followup_send: transport failure for run=%s slot=%s — UNKNOWN", run.id, slot)
-                await ledger.record_send_outcome(
-                    session_maker,
-                    send_id=send_id,
-                    status=FOLLOWUP_SEND_UNKNOWN,
-                    reason_code=ids.META_UNKNOWN,
-                    now=now(),
-                )
-                unknown += 1
-                reasons.append(ids.META_UNKNOWN)
-                continue
-            finally:
-                del params
-
-            if answer.outcome == DELIVERY_ACCEPTED and answer.provider_message_id:
-                await ledger.record_send_outcome(
-                    session_maker,
-                    send_id=send_id,
-                    status=FOLLOWUP_SEND_ACCEPTED,
-                    reason_code=None,
-                    provider_message_id=answer.provider_message_id,
-                    http_status=answer.http_status,
-                    now=now(),
-                )
-                accepted += 1
-            elif answer.outcome == DELIVERY_REJECTED:
-                # Meta refused the request itself. The attempt is still spent:
-                # §46.7 allows one extra message for the lifetime of the row,
-                # and a rejection does not re-open it.
-                await ledger.record_send_outcome(
-                    session_maker,
-                    send_id=send_id,
-                    status=FOLLOWUP_SEND_REJECTED,
-                    reason_code=ids.META_REJECTED,
-                    http_status=answer.http_status,
-                    now=now(),
-                )
-                rejected += 1
-                reasons.append(ids.META_REJECTED)
-            else:
-                await ledger.record_send_outcome(
-                    session_maker,
-                    send_id=send_id,
-                    status=FOLLOWUP_SEND_UNKNOWN,
-                    reason_code=ids.META_UNKNOWN,
-                    provider_message_id=answer.provider_message_id,
-                    http_status=answer.http_status,
-                    now=now(),
-                )
-                unknown += 1
-                reasons.append(ids.META_UNKNOWN)
+            meta_requests += requests
+            accepted += int(status == FOLLOWUP_SEND_ACCEPTED)
+            rejected += int(status == FOLLOWUP_SEND_REJECTED)
+            unknown += int(status == FOLLOWUP_SEND_UNKNOWN)
+            if reason:
+                reasons.append(reason)
 
     outcome = "stopped" if stopped else ("sent" if attempted else "nothing_to_do")
     report = RunReport(
@@ -928,6 +860,192 @@ async def execute_run(
         meta_requests,
     )
     return report
+
+
+async def _pre_post_refusal(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    scheduled: bool,
+    send_id: int,
+    expires_at: datetime | None,
+    now: Callable[[], datetime],
+    publication: schedule_cooldown.ResponsePublication | None = None,
+) -> str | None:
+    if not scheduled:
+        return "followup_expired_before_post" if expires_at is not None and now() >= expires_at else None
+    try:
+        async with session_maker.begin() as session:
+            await schedule_cooldown.lock_admission(session)
+            row = await session.get(EasyWeekVoucherFollowupSend, send_id, with_for_update=True)
+            if row is None or row.status != ids.CLAIMED or row.evidence.get(ids.SCHEDULED_POST_ADMITTED):
+                return ids.CLAIM_LEASE_LOST
+            # The admission read is also this generation's maintenance: it can
+            # retire an orphaned registration, this caller's own included. So
+            # ownership is decided on what the same transaction commits, never
+            # on the state before it.
+            pause = await schedule_cooldown.active_until(session, now())
+            if publication is not None and not await publication.owns_request(session):
+                return "followup_provider_pause_before_post"
+            moment = now()
+            if not scheduling_enabled():
+                return ids.SEND_DISABLED
+            if expires_at is not None and moment >= expires_at:
+                return "followup_expired_before_post"
+            if pause is not None and pause.blocks_at(moment):
+                return "followup_provider_pause_before_post"
+            # Recovery locks the same row. Only the winner can hand the call
+            # to the transport, and no database transaction spans that call.
+            row.evidence = {**row.evidence, ids.SCHEDULED_POST_ADMITTED: True}
+    except (SQLAlchemyError, OSError):
+        return "followup_provider_pause_unavailable_before_post"
+    # Committing the handoff and returning its connection can take time. These
+    # process-local gates run again with no intervening await before the POST.
+    if not scheduling_enabled():
+        return ids.SEND_DISABLED
+    if expires_at is not None and now() >= expires_at:
+        return "followup_expired_before_post"
+    return None
+
+
+async def deliver_claimed(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    carrier: Transports,
+    company_id: int,
+    contract: recheck_module.SendContract,
+    verdict: recheck_module.RowRecheck,
+    send_id: int,
+    now: Callable[[], datetime],
+    expires_at: datetime | None = None,
+    publication: schedule_cooldown.ResponsePublication | None = None,
+) -> tuple[str, str | None, int]:
+    """One non-retrying POST after the durable claim; shared by both authorizations."""
+    sender_id = await _active_sender_id(session_maker, company_id=company_id, expected_digest=contract.sender_digest)
+    status, reason, requests = FOLLOWUP_SEND_UNKNOWN, SENDER_UNPROVEN, 0
+    message_id = http_status = None
+    received_at = cooldown_until = None
+    interrupted: BaseException | None = None
+    sender_context = contextlib.AsyncExitStack()
+    try:
+        if sender_id is not None:
+            reason = ids.META_UNKNOWN
+            answer = None
+            try:
+                sender = await sender_context.enter_async_context(carrier.sender())
+                if isinstance(sender, VoucherDeliveryClient):
+                    sender.defer_throttle_body = contract.scheduled
+                    # Stamp the answer on this run's clock, at the moment the
+                    # transport reads the status line.
+                    sender.clock = now
+                try:
+                    if publication is not None:
+                        await publication.begin_request()
+                except schedule_cooldown.PublicationExpired:
+                    # A retired token proves this process started nothing. Say
+                    # so, rather than reporting an unknown provider outcome.
+                    refusal = "followup_provider_pause_before_post"
+                else:
+                    refusal = await _pre_post_refusal(
+                        session_maker,
+                        scheduled=contract.scheduled,
+                        send_id=send_id,
+                        expires_at=expires_at,
+                        now=now,
+                        publication=publication,
+                    )
+                if refusal == ids.CLAIM_LEASE_LOST:
+                    # The recovery or original caller owns the durable result.
+                    return FOLLOWUP_SEND_UNKNOWN, refusal, 0
+                if refusal:
+                    # No POST began, but the durable claim is irrevocable.
+                    reason = refusal
+                else:
+                    requests = 1
+                    answer = await sender.send_voucher_template(
+                        phone_number_id=sender_id,
+                        to_e164=verdict.address,
+                        template_name=contract.meta_template_name,
+                        language=contract.template_language,
+                        params=verdict.params(),
+                    )
+            except DeliveryInterrupted as stop:
+                # Cancelled while the body was still arriving. The status line
+                # and the moment it was read are facts of the one spent
+                # attempt; the cancellation continues after they are durable.
+                answer, interrupted = stop.outcome, stop.cancellation
+                logger.warning("followup transport was cancelled after answering send=%s", send_id)
+            except Exception:  # noqa: BLE001 - a transport exception may follow transmission
+                logger.warning("followup transport returned no result for send=%s", send_id)
+
+            if answer is not None:
+                # The moment the transport read the status line, whenever there
+                # was one. A cancellation while the body is still arriving, a
+                # slow close or a busy accounting pool all come later, and none
+                # of them is this attempt's response time — not in the ledger,
+                # not in Ops, and not for the pause a Retry-After is measured
+                # from. Only an answer nobody timed falls back to now.
+                received_at = answer.answered_at or now()
+                http_status = answer.http_status
+                message_id = answer.provider_message_id
+                if contract.scheduled:
+                    delay = answer.retry_after_seconds
+                    if http_status == 429 and delay is None:
+                        delay = schedule_cooldown.RECHECK_INTERVAL.total_seconds()
+                    if delay is not None:
+                        cooldown_until = schedule_cooldown.until(received_at, delay)
+                        # The provider-wide deadline must be visible even if this
+                        # worker subsequently waits for its accounting pool.
+                        if publication is not None:
+                            try:
+                                await publication.publish(cooldown_until)
+                            except asyncio.CancelledError as stop:
+                                # Publishing the deadline finished regardless, and
+                                # the answer that carried it is this recipient's
+                                # one spent attempt. Account for it before this
+                                # cancellation leaves, or the row keeps no status,
+                                # no response time and nothing but a later guess.
+                                interrupted = stop
+                            except (SQLAlchemyError, OSError):
+                                # The outcome transaction also writes the same deadline.
+                                logger.warning("could not publish shared pause before recording send=%s", send_id)
+                if answer.outcome == DELIVERY_ACCEPTED and message_id:
+                    status, reason = FOLLOWUP_SEND_ACCEPTED, None
+                elif answer.outcome == DELIVERY_REJECTED:
+                    status, reason, message_id = FOLLOWUP_SEND_REJECTED, ids.META_REJECTED, None
+
+        # Commit the observed answer and shared pause before asynchronous HTTP cleanup.
+        # Only this database operation may repeat; the POST is outside it.
+        save = partial(
+            ledger.record_send_outcome,
+            session_maker,
+            send_id=send_id,
+            status=status,
+            reason_code=reason,
+            provider_message_id=message_id,
+            http_status=http_status,
+            scheduled_cooldown_until=cooldown_until,
+            scheduled_post_started=contract.scheduled and requests == 1,
+            received_at=received_at,
+            now=now,
+        )
+        if publication is not None and http_status is not None:
+            await publication.account_response(save)
+        else:
+            if contract.scheduled and http_status is not None:
+                await schedule_cooldown.persist_response(save)
+            else:
+                await save()
+            if publication is not None:
+                await publication.finish_request()
+    finally:
+        try:
+            await sender_context.aclose()
+        except Exception:  # noqa: BLE001 - closing the transport cannot change an observed response
+            logger.warning("could not close followup transport for send=%s", send_id)
+    if interrupted is not None:
+        # The observed answer is durable now. The cancellation still happened.
+        raise interrupted
+    return status, reason, requests
 
 
 async def _active_sender_id(

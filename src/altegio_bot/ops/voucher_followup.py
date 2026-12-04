@@ -63,6 +63,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from altegio_bot.campaigns.easyweek_voucher_followup import followup_template_contract as message
 from altegio_bot.campaigns.easyweek_voucher_followup import preview as preview_module
+from altegio_bot.campaigns.easyweek_voucher_followup import schedule as schedule_module
 from altegio_bot.campaigns.easyweek_voucher_followup import send_dispatch as send_module
 from altegio_bot.campaigns.easyweek_voucher_followup import send_identity as send_ids
 from altegio_bot.campaigns.easyweek_voucher_followup import send_ledger as send_ledger
@@ -95,6 +96,7 @@ from altegio_bot.ops.auth import (
     resolve_ops_session,
 )
 from altegio_bot.ops.router import _esc, _page
+from altegio_bot.settings import settings
 
 router = APIRouter(
     prefix="/ops/voucher-mailings",
@@ -133,6 +135,27 @@ _GROUP_HINTS: Final[dict[str, str]] = {
 # printed as itself rather than guessed at, which is why this mapping may be
 # incomplete without becoming wrong.
 _REASON_LABELS: Final[dict[str, str]] = {
+    "schedule_stopped": "Оператор остановил это расписание.",
+    "followup_window_expired": "Окно автоматической отправки закончилось.",
+    "followup_expired_before_post": "Окно закончилось после расходования попытки, до запроса в Meta.",
+    "followup_schedule_authorization_unproven": "Исходная отправка не соответствует подтверждённому правилу.",
+    "followup_primary_not_attempted": "Для этой позиции первичная операция завершилась без отправки.",
+    "followup_check_timed_out": "Время проверки истекло.",
+    "followup_source_status_pending": (
+        "Для допуска требуется обработать весь webhook WhatsApp. Статус сообщения мог уже сохраниться, "
+        "пока другие сообщения из этого события ожидают обработки или их обработка завершилась ошибкой."
+    ),
+    "followup_destination_unproven": "EasyWeek не подтвердил, что исходный номер принадлежит тому же клиенту.",
+    "followup_status_scan_limit": "Число записей для сверки статусов превысило предел проверки.",
+    "followup_provider_retry_after": "Провайдер запросил паузу перед следующей проверкой.",
+    "followup_provider_pause_before_post": (
+        "После списания попытки вступила в силу общая пауза провайдера. Запрос отправки в Meta не начинался."
+    ),
+    "followup_provider_pause_unavailable_before_post": (
+        "После списания попытки не удалось проверить общую паузу провайдера. Запрос отправки в Meta не начинался."
+    ),
+    "followup_serious_delivery_failure": "На этом маршруте подтверждён постоянный отказ Meta для адресата.",
+    "followup_delivery_failure_uncertain": "Сведения об ошибке на этом маршруте не позволяют подтвердить допуск.",
     "followup_batch_not_found": "Такой рассылки нет.",
     "followup_batch_schema_unsupported": (
         "Это не рассылка фиксированного продукта 10 €. Исторические рассылки 15 € сюда не переносятся."
@@ -702,22 +725,48 @@ async def api_stop_send(request: Request, batch_id: int, payload: StopRequest) -
     return JSONResponse(content={"accepted": True, **outcome.as_safe_dict()}, headers=_PRIVATE_HEADERS)
 
 
+@router.post("/{batch_id}/followup/schedules/{schedule_id}/stop")
+async def api_stop_schedule(request: Request, batch_id: int, schedule_id: int) -> JSONResponse:
+    principal, refusal = _ops_principal_or_error(request)
+    if refusal is not None:
+        return refusal
+    assert principal is not None
+    try:
+        found = await schedule_module.stop_schedule(
+            SessionLocal, batch_id=batch_id, schedule_id=schedule_id, principal=principal.account
+        )
+    except SQLAlchemyError:
+        return _refusal((DATABASE_UNAVAILABLE,), status_code=503)
+    if not found:
+        return _refusal(("followup_schedule_not_found",), status_code=404)
+    return JSONResponse({"accepted": True}, headers=_PRIVATE_HEADERS)
+
+
 @router.get("/{batch_id}/followup/status")
-async def api_send_status(batch_id: int) -> JSONResponse:
+async def api_send_status(request: Request, batch_id: int) -> JSONResponse:
     """The newest run of this mailing and its rows. A READ; it starts nothing.
 
     What the page polls while a run is in flight. It claims nothing, confirms
     nothing and sends nothing — §46.8 requires a GET to be incapable of
     starting execution, so this one reads two tables and returns labels.
     """
+    async with SessionLocal() as session:
+        schedules = await schedule_module.schedule_reports(session, batch_id=batch_id)
     run = await send_ledger.latest_run_for_batch(SessionLocal, source_batch_id=int(batch_id))
-    if run is None:
-        return JSONResponse(content={"run": None, "rows": [], "counters": {}}, headers=_PRIVATE_HEADERS)
-    rows = await send_ledger.send_rows(SessionLocal, run_id=run.id)
-    counters = await send_ledger.run_counters(SessionLocal, run_id=run.id)
+    rows = await send_ledger.send_rows(SessionLocal, run_id=run.id) if run else ()
+    counters = await send_ledger.run_counters(SessionLocal, run_id=run.id) if run else {}
     return JSONResponse(
         content={
-            "run": run.as_safe_dict(),
+            "schedules": schedules,
+            # Only the Ops page requests the fragment. Render the very same
+            # database snapshot and labels used on the initial page load.
+            **(
+                {"schedules_html": _schedule_block(schedules)}
+                if request.headers.get("X-Ops-Schedule-View") == "1"
+                else {}
+            ),
+            "scheduler_enabled": settings.easyweek_voucher_followup_scheduler_enabled,
+            "run": run.as_safe_dict() if run else None,
             "rows": [row.as_safe_dict() for row in rows],
             "counters": counters,
             "send_enabled": send_module.send_allowed(),
@@ -1107,6 +1156,7 @@ async def page_followup(request: Request, batch_id: int) -> HTMLResponse:
     the last stored proposal if there is one.
     """
     async with SessionLocal() as session:
+        schedules = await schedule_module.schedule_reports(session, batch_id=batch_id)
         gate = await preview_module.batch_gate(session, batch_id=int(batch_id))
         stored = await preview_module.latest_preview(session, batch_id=int(batch_id))
         local_template = bool(gate.company_id) and await preview_module.local_template_row_proven(
@@ -1156,6 +1206,10 @@ async def page_followup(request: Request, batch_id: int) -> HTMLResponse:
         )
 
     body = f"""
+<div id="followup-schedules">{_schedule_block(schedules)}</div>
+<p class="small text-muted" id="followup-schedule-stale" role="status" hidden></p>
+<p class="small text-muted" id="followup-schedule-action" role="status" hidden></p>
+<h2 class="h5" id="followup-manual-heading" {"" if schedules else "hidden"}>Ручной follow-up</h2>
 {_page_banner()}
 {gate_block}
 <h1 class="h4 mb-3">Повторное сообщение: предпросмотр</h1>
@@ -1217,7 +1271,7 @@ async def page_followup(request: Request, batch_id: int) -> HTMLResponse:
   Отсутствие отметки о прочтении не доказывает, что человек не прочитал сообщение.
   Пустая аудитория — это корректный результат, а не повод ослаблять фильтры.
   «Не установлено» — это не разрешение: так помечены позиции, по которым проверку не удалось завершить.
-  Отказы от сообщений, ответы клиента и записи показаны как отдельные причины.
+  В ручном режиме ответы клиента учитываются отдельно. В автоматическом режиме обычный ответ разрешён.
   Отсутствие строк в журнале отписок не является доказательством согласия.
 </div></div>
 <script>
@@ -1443,6 +1497,35 @@ document.getElementById('followup-confirm')?.addEventListener('click', async (ev
   }}
 }});
 
+const scheduleHost = document.getElementById('followup-schedules');
+const scheduleStopsPending = new Set();
+scheduleHost.addEventListener('click', async (event) => {{
+  const button = event.target.closest('[data-schedule-stop]');
+  if (!button || button.disabled || scheduleStopsPending.has(button.dataset.scheduleStop)) return;
+  const prompt = 'Остановить follow-up для позиций расписания? ' +
+    'Ручной повтор по этим позициям также будет закрыт.';
+  if (!window.confirm(prompt)) return;
+  const id = button.dataset.scheduleStop;
+  scheduleStopsPending.add(id);
+  button.disabled = true;
+  const note = document.getElementById('followup-schedule-action');
+  note.hidden = true;
+  try {{
+    const response = await fetch(window.location.pathname + '/schedules/' + id + '/stop', {{
+      method: 'POST', credentials: 'same-origin', headers: {{[HEADER]: CSRF}},
+    }});
+    if (!response.ok || (await response.json()).accepted !== true) throw Error();
+    await followupPoll();
+  }} catch (_) {{
+    note.textContent = 'Результат остановки расписания №' + id + ' неизвестен. Проверьте его состояние.';
+    note.hidden = false;
+  }} finally {{
+    scheduleStopsPending.delete(id);
+    const current = scheduleHost.querySelector('[data-schedule-stop="' + id + '"]');
+    if (current) current.disabled = false;
+  }}
+}});
+
 document.addEventListener('click', async (event) => {{
   const button = event.target.closest('#followup-stop');
   if (button === null) {{ return; }}
@@ -1554,29 +1637,46 @@ function followupRenderRun(data) {{
 }}
 
 let followupPollTimer = null;
+let followupPollSequence = 0;
+let lastScheduleMarkup = null;
 
 async function followupPoll(options) {{
   const keepPolling = !(options && options.once === true);
+  const sequence = ++followupPollSequence;
+  const stale = document.getElementById('followup-schedule-stale');
+  if (keepPolling) {{
+    window.clearTimeout(followupPollTimer);
+    followupPollTimer = null;
+  }}
   try {{
     const response = await fetch(window.location.pathname + '/status', {{
-      method: 'GET', credentials: 'same-origin', cache: 'no-store',
+      method: 'GET', credentials: 'same-origin', cache: 'no-store', headers: {{'X-Ops-Schedule-View': '1'}},
     }});
+    if (!response.ok) throw Error();
     const data = await response.json();
+    if (sequence !== followupPollSequence) return;
+    if (typeof data.schedules_html !== 'string' || !Array.isArray(data.schedules)) throw Error();
+    if (data.schedules_html !== lastScheduleMarkup) {{
+      scheduleHost.innerHTML = data.schedules_html;
+      lastScheduleMarkup = data.schedules_html;
+      scheduleHost.querySelectorAll('[data-schedule-stop]').forEach(button => {{
+        button.disabled = scheduleStopsPending.has(button.dataset.scheduleStop);
+      }});
+    }}
+    document.getElementById('followup-manual-heading').hidden = data.schedules.length === 0;
+    stale.hidden = true;
     // An older run of this mailing cannot settle the current confirmation.
     if (data.run && data.run.approval_id === followupUnknownApproval) {{
       followupUnknownApproval = null;
       followupSyncSendControls();
     }}
     followupRenderRun(data);
-    // Keep asking only while the run can still change. A finished run is
-    // final, and a page that kept asking would suggest otherwise. No reload is
-    // involved either way: the block above is built from the same durable state
-    // a reload would read.
-    if (keepPolling && data.run !== null && !data.run.finished) {{
-      if (followupPollTimer !== null) {{ window.clearTimeout(followupPollTimer); }}
-      followupPollTimer = window.setTimeout(followupPoll, 2000);
-    }}
   }} catch (error) {{
+    if (sequence !== followupPollSequence) return;
+    if (scheduleHost.childElementCount) {{
+      stale.textContent = 'Не удалось обновить статус. Показаны последние полученные данные расписания.';
+      stale.hidden = false;
+    }}
     // A failed poll says nothing about the run, so the page must not say
     // «Отправок по этой рассылке ещё не было» — that is a claim about durable
     // state this request could not read. It says it does not know instead, and
@@ -1591,6 +1691,12 @@ async function followupPoll(options) {{
                && document.getElementById('followup-confirmation-unknown') === null) {{
       host.insertAdjacentHTML('afterbegin', FOLLOWUP_CONFIRMATION_UNKNOWN_NOTE);
     }}
+  }} finally {{
+    const active = scheduleHost.querySelector('[data-schedule-active="true"]') ||
+      document.querySelector('#followup-run-status[data-followup-finished="false"]');
+    if (sequence === followupPollSequence && keepPolling && active) {{
+      followupPollTimer = window.setTimeout(followupPoll, 2000);
+    }}
   }}
 }}
 
@@ -1601,6 +1707,80 @@ followupPoll();
 </script>
 """
     return HTMLResponse(content=_page("Повторное сообщение", body), headers=_PRIVATE_HEADERS)
+
+
+_SCHEDULE_STATES = {
+    "waiting": "Ожидает",
+    "checking": "Идёт проверка",
+    "excluded": "Исключено",
+    "unknown": "Не установлено",
+    "expired": "Окно истекло",
+    "stopped": "Остановлено",
+    "attempted": "Попытка израсходована",
+}
+
+
+def _schedule_block(reports: list[dict[str, Any]]) -> str:
+    sections = []
+    for report in reports:
+        mode = (
+            "Доставлено, прочтение не подтверждено"
+            if report["audience_mode"] == "delivered_unread"
+            else "Доставлено или прочитано"
+        )
+        rows = []
+        for row in report["rows"]:
+            window = "Ожидается исходная отправка" if row["status"] == "waiting" else "Исходной попытки нет"
+            if row["opens_at"] is not None:
+                window = f"{row['opens_at']} — {row['closes_at']}"
+            reason = _reason_sentence(row["reason_code"]) or row["reason_code"] or ""
+            response = "—"
+            if row["http_status"] is not None:
+                response = f"HTTP {row['http_status']}"
+                if row["http_response_at"]:
+                    response += f" · {row['http_response_at']}"
+            elif row["reason_code"] == send_ids.META_UNKNOWN:
+                response = "HTTP-ответ не зафиксирован"
+            rows.append(
+                f"<tr><td>{row['slot']}</td><td>{_esc(window)}</td>"
+                f"<td>{_esc(_SCHEDULE_STATES.get(row['status'], row['status']))}</td>"
+                f"<td>{_esc(reason)}</td><td>{_esc(row['checked_at'] or '—')}</td><td>{row['attempts']}</td>"
+                f"<td>{_esc(_SEND_STATUS_LABELS.get(row['outcome'], row['outcome'] or '—'))}</td>"
+                f"<td>{_esc(response)}</td></tr>"
+            )
+        stop = (
+            "<b>Расписание остановлено</b>"
+            if report["stopped_at"]
+            else f'<button type="button" class="btn btn-outline-danger btn-sm" data-schedule-stop="{report["id"]}">'
+            "Остановить расписание</button>"
+        )
+        counts = " · ".join(
+            f"{label}: {report['counters'][state]}"
+            for state, label in _SCHEDULE_STATES.items()
+            if report["counters"].get(state)
+        )
+        active = (
+            report["counters"].get("waiting")
+            or report["counters"].get("checking")
+            or any(row["outcome"] == send_ids.CLAIMED for row in report["rows"])
+        )
+        sections.append(
+            f'<section class="card mb-3" data-schedule-active="{"true" if active else "false"}"><div class="card-body">'
+            f'<h2 class="h5">Автоматический follow-up №{report["id"]}</h2>'
+            f"<p>{mode}. Окно от {report['start_days']} до {report['end_days']} суток после исходной попытки. "
+            f"Время Karlsruhe. Максимум получателей: {report['authorized_count']}. Попыток: {report['attempts']}.</p>"
+            f'<p>{_esc(counts)}</p><table class="table table-sm"><thead><tr><th>Позиция</th><th>Окно отправки</th>'
+            "<th>Проверка</th><th>Причина</th><th>Последнее решение</th><th>Попыток</th><th>Результат</th>"
+            "<th>Ответ Meta</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>{stop}</div></section>"
+        )
+    if sections and not (
+        settings.easyweek_voucher_followup_scheduler_enabled
+        and send_module.send_allowed()
+        and send_module.executor_available()
+    ):
+        sections.insert(0, '<p class="alert alert-warning">Автоматическая отправка отключена в текущих настройках.</p>')
+    return "".join(sections)
 
 
 def _page_banner() -> str:

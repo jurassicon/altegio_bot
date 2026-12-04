@@ -2410,3 +2410,25 @@ async def test_a_lower_status_for_a_foreign_message_id_is_still_nobodys_business
     receipts = await _receipts(session_maker)
     assert len(receipts) == 1
     assert receipts[0].kind == DELIVERY_RECEIPT_KIND_READ
+
+
+@pytest.mark.parametrize("bind_before_signed", [True, False])
+async def test_signed_webhook_can_prove_the_same_early_unverified_failure(
+    session_maker, production_configuration, binding_key, bind_before_signed
+):
+    batch_id, _ = await _claimed_slot(session_maker)
+    wamid = "wamid.early-signed-repeat"
+    failure = _status_payload(wamid=wamid, recipient=PHONES[0].lstrip("+"))
+    unsigned_id = await _deliver_status(session_maker, failure, signature_verified=False)
+    if bind_before_signed:
+        assert (await _accept(session_maker, batch_id, wamid)).applied
+    signed_id = await _deliver_status(session_maker, failure, signature_verified=True)
+    if not bind_before_signed:
+        assert (await _accept(session_maker, batch_id, wamid)).applied
+    await _deliver_status(session_maker, failure, signature_verified=False)
+    await _deliver_status(session_maker, failure, signature_verified=True)
+    [fact] = await _facts(session_maker)
+    assert fact.authenticity == "signature_verified" and fact.whatsapp_event_id == signed_id
+    assert fact.evidence["previous_unverified_event_id"] == unsigned_id
+    assert fact.match_state == DELIVERY_FAILURE_MATCH_CONFIRMED and fact.route_proven
+    assert fact.item_id == (await _item(session_maker, batch_id)).id

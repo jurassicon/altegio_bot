@@ -103,6 +103,11 @@ logger = logging.getLogger("easyweek_voucher_production_delivery_evidence")
 
 _FACT_DOMAIN: Final = "altegio_bot/easyweek_voucher_production/delivery_failure/v1"
 
+# The first callback to enter each historical counter can be unverified or
+# foreign. Record its inbox row separately from the positive receipt ledger.
+DELIVERED_SOURCE_EVENT: Final = "delivered_source_event_id"
+READ_SOURCE_EVENT: Final = "read_source_event_id"
+
 # Why a stored fact is not bound to the slot it names.
 CONFLICT_FOREIGN_ROUTE: Final = "foreign_sender_or_recipient"
 CONFLICT_AFTER_SUCCESS: Final = "failed_after_delivered_or_read"
@@ -124,6 +129,20 @@ SKIPPED_NO_MESSAGE_ID: Final = "callback_without_message_id"
 
 # Domain-separated handle for the per-identifier lock below.
 _MESSAGE_LOCK_DOMAIN: Final = "altegio_bot/easyweek_voucher_production/message_identity/v1"
+
+
+async def lock_primary_attempt_route(
+    session: AsyncSession,
+    item: EasyWeekVoucherProductionBatchItem,
+    sender_digest: str | None,
+    recipient_digest: str | None,
+) -> None:
+    """Order creation and ID publication against scheduled admission for this route."""
+    if not sender_digest or not recipient_digest:
+        return
+    route = f"{item.company_id}:{item.easyweek_customer_uuid}:{sender_digest}:{recipient_digest}"
+    key = int.from_bytes(hashlib.sha256(f"ew_primary_attempt_route:{route}".encode()).digest()[:8], "big", signed=True)
+    await session.execute(sql_text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
 
 
 async def lock_message_identity(session: AsyncSession, provider_message_id: str) -> None:
@@ -261,20 +280,44 @@ async def _insert_fact(
     *,
     table: Any = EasyWeekVoucherProductionDeliveryFailure,
 ) -> int | None:
-    """Insert one fact, idempotently on ``fact_key``.
+    """Insert a deduplicated delivery fact and return its ID on change.
 
-    ``ON CONFLICT DO NOTHING`` rather than a read-then-write: two callbacks can
-    be processed concurrently by two workers, and losing the race on a unique
-    index must be a no-op rather than an exception that fails a whole batch of
-    status updates.
-
-    ``table`` defaults to the failure ledger, which every existing caller
-    means; the positive-status receipts of §46.3 share the same key column and
-    the same conflict rule, so they share this one insert rather than growing a
-    second copy of it that could drift.
+    A signed callback can upgrade the matching unverified failure under the
+    same message lock. Duplicate receipts and already proven failures retain
+    their original evidence and return None.
     """
     stmt = pg_insert(table).values(**values).on_conflict_do_nothing(index_elements=["fact_key"]).returning(table.id)
-    return (await session.execute(stmt)).scalars().first()
+    fact_id = (await session.execute(stmt)).scalars().first()
+    if (
+        fact_id is not None
+        or table is not EasyWeekVoucherProductionDeliveryFailure
+        or values["source"] != DELIVERY_FAILURE_SOURCE_CALLBACK
+        or values["authenticity"] != INBOUND_AUTHENTICITY_SIGNED
+    ):
+        return fact_id
+    # The exact-message lock covers insertion, binding and this promotion.
+    # The signed envelope must describe the same fact and the same owner
+    # (or the same still-unmatched message). Keep both journal references.
+    prior = await session.scalar(
+        select(table).where(
+            table.fact_key == values["fact_key"],
+            table.item_id == values.get("item_id"),
+            table.attempt_id == values.get("attempt_id"),
+            table.authenticity == INBOUND_AUTHENTICITY_UNVERIFIED,
+        )
+    )
+    if prior is None:
+        return None
+    evidence = dict(prior.evidence or {})
+    evidence.pop("unproven", None)
+    evidence.pop("conflict", None)
+    prior.evidence = {**evidence, **values["evidence"], "previous_unverified_event_id": prior.whatsapp_event_id}
+    prior.whatsapp_event_id = values["whatsapp_event_id"]
+    prior.authenticity = INBOUND_AUTHENTICITY_SIGNED
+    prior.route_proven = values["route_proven"]
+    prior.match_state = values["match_state"]
+    prior.observed_at = prior.updated_at = values["observed_at"]
+    return prior.id
 
 
 async def _attempt_for(
@@ -1285,6 +1328,7 @@ __all__ = [
     "bind_unmatched_failures",
     "lock_callback_scope",
     "lock_message_identity",
+    "lock_primary_attempt_route",
     "RECEIPT_KIND_STATUS",
     "ReceiptOutcome",
     "bind_unmatched_receipts",

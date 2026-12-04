@@ -20,6 +20,7 @@ import uuid as uuid_module
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from altegio_bot.campaigns.easyweek_voucher_production.dispatch import SENDER_CODE
@@ -326,6 +327,8 @@ async def seed_source_batch(
     status: str = VOUCHER_PRODUCTION_COMPLETED,
     frozen_digest: str = "f" * 64,
     hmac_key_id: str = "test-key-1",
+    period_start: datetime = PERIOD_START,
+    period_end: datetime = PERIOD_END,
 ) -> tuple[int, list[int]]:
     """One finished production batch whose slots are in the states a test wants.
 
@@ -357,8 +360,8 @@ async def seed_source_batch(
                 campaign_code=CAMPAIGN_CODE,
                 mode="preview",
                 company_ids=[company_id],
-                period_start=PERIOD_START,
-                period_end=PERIOD_END,
+                period_start=period_start,
+                period_end=period_end,
                 status="completed",
             )
             session.add(run)
@@ -376,8 +379,8 @@ async def seed_source_batch(
                 campaign_code=CAMPAIGN_CODE,
                 recipient_basis=header_basis,
                 campaign_run_id=int(run.id),
-                campaign_period_start=PERIOD_START,
-                campaign_period_end=PERIOD_END,
+                campaign_period_start=period_start,
+                campaign_period_end=period_end,
                 location_uuid=uuid_module.UUID(KARLSRUHE_LOCATION_UUID),
                 staffer_uuid=uuid_module.UUID(STAFFER_UUID),
                 payment_account_uuid=uuid_module.UUID(ACCOUNT_UUID),
@@ -408,18 +411,29 @@ async def seed_source_batch(
                 event = EasyWeekEvent(query={}, headers={}, payload={"synthetic": True})
                 session.add(event)
                 await session.flush()
-                card = Client(
-                    provider=PROVIDER_EASYWEEK,
-                    company_id=company_id,
-                    easyweek_customer_uuid=customer_uuid,
-                    altegio_client_id=spec.get("numeric_id", who["numeric_id"]),
-                    display_name=f"Person {position}",
-                    phone_e164=card_phone,
-                    raw={},
-                    wa_opted_out=bool(spec.get("card_opted_out", False)),
-                )
-                session.add(card)
-                await session.flush()
+                if spec.get("reuse_card"):
+                    card = (
+                        await session.scalars(
+                            select(Client).where(
+                                Client.provider == PROVIDER_EASYWEEK,
+                                Client.company_id == company_id,
+                                Client.easyweek_customer_uuid == customer_uuid,
+                            )
+                        )
+                    ).one()
+                else:
+                    card = Client(
+                        provider=PROVIDER_EASYWEEK,
+                        company_id=company_id,
+                        easyweek_customer_uuid=customer_uuid,
+                        altegio_client_id=spec.get("numeric_id", who["numeric_id"]),
+                        display_name=f"Person {position}",
+                        phone_e164=card_phone,
+                        raw={},
+                        wa_opted_out=bool(spec.get("card_opted_out", False)),
+                    )
+                    session.add(card)
+                    await session.flush()
                 record = Record(
                     company_id=company_id,
                     # Unique across batches: the marker, the order uuid and
@@ -501,8 +515,8 @@ async def seed_source_batch(
                     campaign_run_id=int(run.id),
                     campaign_recipient_id=int(recipient.id),
                     easyweek_customer_uuid=customer_uuid,
-                    campaign_period_start=PERIOD_START,
-                    campaign_period_end=PERIOD_END,
+                    campaign_period_start=period_start,
+                    campaign_period_end=period_end,
                     voucher_value_minor=contract.face_value_minor,
                     voucher_quantity=1,
                     reconciliation_marker=marker,

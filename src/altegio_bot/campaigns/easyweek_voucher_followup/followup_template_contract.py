@@ -201,6 +201,10 @@ class FollowupTemplateProof:
     # A previous proof is not evidence: an approved template can be paused or
     # disabled between two page loads.
     meta_verified: bool = False
+    # Transport evidence for the automatic scheduler only. The stored manual
+    # preview retains its original schema and approval semantics.
+    rate_limited: bool = False
+    retry_after_seconds: float | None = None
 
     def as_safe_dict(self) -> dict[str, Any]:
         return {

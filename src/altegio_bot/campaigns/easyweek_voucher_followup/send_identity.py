@@ -74,6 +74,7 @@ __all__ = [
     "RUN_STOPPED",
     "SEND_CONTRACT_VERSION",
     "SEND_DISABLED",
+    "SCHEDULED_POST_ADMITTED",
     "SOURCE_TERMINAL_STOP",
     "TERMINALLY_STOPPED",
     "attempt_consumed",
@@ -93,6 +94,10 @@ PLAN_MAX_AGE: Final = timedelta(minutes=10)
 # How long an executor may hold a run before a sweep calls it abandoned. Only
 # ever reached when the single executor died: a live one renews while it works.
 LEASE: Final = timedelta(minutes=10)
+
+# One claim lease plus one grace lease for status/HTTP ordering after recovery.
+SCHEDULED_RECEIPT_GRACE: Final = 2 * LEASE
+SCHEDULED_RECEIPT_RECHECK: Final = "scheduled_receipt_recheck"
 
 # The exact line past which this original recipient's one extra attempt is
 # spent. Named rather than described, because the whole safety argument of this
@@ -170,6 +175,10 @@ CLAIM_LEASE_LOST: Final = "followup_claim_lease_lost"
 META_ACCEPTED: Final = "followup_meta_accepted"
 META_UNKNOWN: Final = "followup_meta_unknown"
 META_REJECTED: Final = "followup_meta_rejected"
+
+# Durable evidence that the scheduled sender won the final handoff to HTTP.
+# This is permission for its one call, not proof that bytes reached Meta.
+SCHEDULED_POST_ADMITTED: Final = "scheduled_post_admitted"
 
 
 def attempt_consumed(status: str) -> bool:

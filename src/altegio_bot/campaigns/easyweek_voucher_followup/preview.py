@@ -49,7 +49,7 @@ import hashlib
 import json
 import logging
 import uuid as uuid_module
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable, Final, Sequence
 
@@ -543,12 +543,18 @@ async def prove_meta_followup_template(reader: Any | None = None) -> message.Fol
     """
     import httpx
 
-    from altegio_bot.scripts.clone_meta_templates_for_location import MetaTemplateClient, ScriptError
+    from altegio_bot.scripts.clone_meta_templates_for_location import (
+        MetaTemplateClient,
+        MetaTemplateRateLimited,
+        ScriptError,
+    )
     from altegio_bot.settings import settings
 
     try:
         if reader is not None and callable(getattr(reader, "list_meta_templates", None)):
             templates = await reader.list_meta_templates()
+        elif isinstance(reader, MetaTemplateClient):
+            templates = await reader.list_templates()
         else:
             token = settings.whatsapp_access_token.strip()
             waba_id = (settings.meta_waba_id or "").strip()
@@ -563,6 +569,15 @@ async def prove_meta_followup_template(reader: Any | None = None) -> message.Fol
             ) as client:
                 templates = await client.list_templates()
         return message.prove_meta_templates(templates)
+    except MetaTemplateRateLimited as exc:
+        return replace(message.prove_meta_templates([]), rate_limited=True, retry_after_seconds=exc.retry_after_seconds)
+    except httpx.HTTPStatusError as exc:
+        backoff = MetaTemplateRateLimited.from_response(exc.response, "template read deferred")
+        if backoff is not None:
+            return replace(
+                message.prove_meta_templates([]), rate_limited=True, retry_after_seconds=backoff.retry_after_seconds
+            )
+        return message.prove_meta_templates([])
     except (ScriptError, httpx.HTTPError):
         return message.prove_meta_templates([])
 

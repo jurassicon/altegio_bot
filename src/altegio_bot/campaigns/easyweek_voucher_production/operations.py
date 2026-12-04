@@ -44,6 +44,7 @@ from typing import Any, Final
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from altegio_bot.campaigns.easyweek_voucher_followup import schedule_authorisation as scheduling
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
 from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     APPROVAL_ALREADY_CONSUMED,
@@ -181,6 +182,7 @@ class StoredApproval:
     stop_generation_at_plan: int = 0
     request_schema_version: str = PRODUCTION_SCHEMA_VERSION
     product_contract_version: str = LEGACY_PRODUCTION_CONTRACT.version
+    followup_rule: dict[str, Any] | None = None
 
     @property
     def pending(self) -> bool:
@@ -192,6 +194,9 @@ class StoredApproval:
     def as_safe_dict(self) -> dict[str, Any]:
         return {
             "approval_id": self.id,
+            "scheduled_followup": scheduling.public_offer(self.followup_rule)
+            if self.followup_rule is not None
+            else None,
             "stage": self.stage,
             "status": self.status,
             "campaign_run_id": self.campaign_run_id,
@@ -284,6 +289,7 @@ def _approval(row: EasyWeekVoucherProductionApproval) -> StoredApproval:
         expires_at=row.expires_at,
         status=str(row.status),
         frozen_digest=row.frozen_digest,
+        followup_rule=row.followup_rule,
         stop_generation_at_plan=int(row.stop_generation_at_plan or 0),
     )
 
@@ -370,6 +376,7 @@ async def store_approval(
     stop_generation_at_plan: int = 0,
     request_schema_version: str = PRODUCTION_SCHEMA_VERSION,
     product_contract_version: str | None = None,
+    schedule: scheduling.ScheduleSelection | None = None,
 ) -> StoredApproval:
     """Write the immutable offer. Only ever called for a plan that was READY.
 
@@ -416,6 +423,8 @@ async def store_approval(
             )
             session.add(row)
             await session.flush()
+            if schedule is not None:
+                row.followup_rule = await scheduling.prepare_rule(session, row, schedule)
             return _approval(row)
 
 
@@ -479,6 +488,7 @@ async def confirm_approval(
     confirmed_count: int | None,
     confirmed_amount_minor: int | None,
     now: datetime | None = None,
+    confirmed_followup_digest: str | None = None,
 ) -> ConfirmOutcome:
     """Consume ONE approval and create ONE durable operation, atomically.
 
@@ -542,6 +552,17 @@ async def confirm_approval(
             if stored.principal != principal.account:
                 return ConfirmOutcome(operation=None, reasons=(APPROVAL_PRINCIPAL_MISMATCH,))
 
+            if stored.followup_rule is not None:
+                if row.session_fingerprint != principal.session_fingerprint:
+                    return ConfirmOutcome(operation=None, reasons=(APPROVAL_PRINCIPAL_MISMATCH,))
+                if (
+                    not confirmed_followup_digest
+                    or confirmed_followup_digest != stored.followup_rule["confirmation_digest"]
+                ):
+                    return ConfirmOutcome(operation=None, reasons=(scheduling.UNCONFIRMED,))
+            elif confirmed_followup_digest is not None:
+                return ConfirmOutcome(operation=None, reasons=(scheduling.UNCONFIRMED,))
+
             if stored.status == VOUCHER_PRODUCTION_APPROVAL_CONSUMED:
                 existing = (
                     await session.execute(
@@ -591,6 +612,12 @@ async def confirm_approval(
                 return ConfirmOutcome(operation=None, reasons=(APPROVAL_COUNT_UNCONFIRMED,))
             if confirmed_amount_minor != stored.stage_amount_minor:
                 return ConfirmOutcome(operation=None, reasons=(APPROVAL_EXPOSURE_UNCONFIRMED,))
+
+            if stored.followup_rule is not None:
+                try:
+                    await scheduling.authorize_schedule(session, row, now=moment)
+                except scheduling.ScheduleRefused as exc:
+                    return ConfirmOutcome(operation=None, reasons=(str(exc),))
 
             row.status = VOUCHER_PRODUCTION_APPROVAL_CONSUMED
             row.consumed_at = moment

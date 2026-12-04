@@ -56,11 +56,13 @@ from datetime import timedelta
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from altegio_bot.campaigns.easyweek_voucher_followup import scheduled_dispatch
 from altegio_bot.campaigns.easyweek_voucher_followup import send_dispatch as dispatch_module
 from altegio_bot.campaigns.easyweek_voucher_followup import send_ledger as ledger_module
 from altegio_bot.db import SessionLocal
 from altegio_bot.easyweek_log_redaction import redact_easyweek_url_logging
 from altegio_bot.settings import settings
+from altegio_bot.utils import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -180,9 +182,13 @@ async def run_worker(
             logger.info("followup executor stopping between runs")
             return
         iterations += 1
+        scheduled_work = False
         try:
-            # A second executor somebody deployed by mistake, or a worker killed
-            # between its claim and its next renewal.
+            await scheduled_dispatch.recover_stale_claims(maker, now=utcnow())
+            scheduled_work = await scheduled_dispatch.run_due_once(maker, transports=transports)
+        except Exception as exc:  # noqa: BLE001 - do not starve the independent manual queue
+            logger.warning("scheduled follow-up iteration failed (%s)", type(exc).__name__)
+        try:
             await ledger_module.interrupt_abandoned_runs(maker)
             finished = await run_once(maker, owner=identity, transports=transports)
         except SQLAlchemyError:
@@ -193,7 +199,7 @@ async def run_worker(
         except Exception:  # noqa: BLE001 - a worker loop must not die on one run
             logger.exception("followup executor failed an iteration")
             finished = None
-        if finished is None:
+        if finished is None and not scheduled_work:
             if stop_event is not None:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(stop_event.wait(), timeout=interval)

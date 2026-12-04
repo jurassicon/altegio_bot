@@ -2150,6 +2150,7 @@ async def run_deliver(
     supplied_issued_at: datetime | None,
     supplied_phrase: str,
     enabled: bool | None = None,
+    production_approval_id: int | None = None,
 ) -> StageReport:
     """Send one message per paid slot. One attempt per slot, ever, by schema."""
     plan, composition, prerequisites, baseline, snapshot, refused = await _authorise(
@@ -2273,6 +2274,7 @@ async def run_deliver(
             # knows both halves of it, and taken as digests on the other side.
             sender_phone_number_id=prerequisites.phone_number_id,
             destination_phone=proof.destination_phone,
+            production_approval_id=production_approval_id,
             honour_stop=honour_stop,
         )
         if claim.reason == ledger_module.CLAIM_REFUSED_STOPPED:

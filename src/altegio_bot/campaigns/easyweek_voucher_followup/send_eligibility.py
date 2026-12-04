@@ -43,14 +43,22 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Final, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from altegio_bot.campaigns.easyweek_customer_history import CustomerBookingSet
+from altegio_bot.campaigns.easyweek_candidate_owner import contact_route_lookup_refusal, lookup_workspace_contact
+from altegio_bot.campaigns.easyweek_customer_history import (
+    CANDIDATE_CONTACT_NOT_CONFIRMED,
+    CANDIDATE_IDENTITY_AMBIGUOUS,
+    CUSTOMER_UUID_MISMATCH,
+    ContactVerdict,
+    CustomerBookingSet,
+)
 from altegio_bot.campaigns.easyweek_customer_history import (
     read_customer_bookings as _read_customer_bookings,
 )
 from altegio_bot.campaigns.easyweek_voucher_followup import followup_template_contract as message
+from altegio_bot.campaigns.easyweek_voucher_followup import pending_statuses
 from altegio_bot.campaigns.easyweek_voucher_followup import preview as preview_module
 from altegio_bot.campaigns.easyweek_voucher_followup.artifact_proof import (
     prove_source_artifact as _prove_source_artifact,
@@ -91,13 +99,21 @@ from altegio_bot.campaigns.easyweek_voucher_followup.identity import (
     STATUS_EVIDENCE_UNPROVEN,
     TEMPLATE_UNPROVEN,
 )
+from altegio_bot.campaigns.easyweek_voucher_followup.scheduled_failures import (
+    FAILURE_EVIDENCE_UNCERTAIN,
+    scheduled_failure_blocker,
+)
 from altegio_bot.campaigns.easyweek_voucher_production.booking_attribution import CaptureScan, scan_capture
+from altegio_bot.easyweek_client import EasyWeekThrottledError
 from altegio_bot.easyweek_locations import configured_easyweek_locations
 from altegio_bot.models.models import (
     DELIVERY_FAILURE_MATCH_CONFIRMED,
     DELIVERY_RECEIPT_KIND_DELIVERED,
     DELIVERY_RECEIPT_KIND_READ,
     DELIVERY_RECEIPT_MATCH_CONFIRMED,
+    FOLLOWUP_GROUP_DELIVERED,
+    FOLLOWUP_GROUP_READ,
+    INBOUND_AUTHENTICITY_SIGNED,
     PROVIDER_EASYWEEK,
     Client,
     EasyWeekVoucherProductionBatchAttempt,
@@ -105,6 +121,9 @@ from altegio_bot.models.models import (
     EasyWeekVoucherProductionDeliveryFailure,
     EasyWeekVoucherProductionDeliveryReceipt,
 )
+
+DESTINATION_UNPROVEN: Final = "followup_destination_unproven"
+
 
 __all__ = [
     "BOOKING_LINK_UNPROVEN",
@@ -115,6 +134,7 @@ __all__ = [
     "SendContract",
     "local_recheck",
     "prepare_row",
+    "proven_receipt_kinds",
 ]
 
 # The branch registry has no usable booking page for this company. Its own code,
@@ -144,6 +164,9 @@ class SendContract:
     selected_groups: tuple[str, ...]
     min_interval_seconds: int
     failure_policy_version: str
+    # Set only by the path that consumes a persisted scheduled authorization.
+    # Manual offers, including ones saved before scheduling existed, keep §46.5.
+    scheduled: bool = False
 
     def matches_today(self, *, policy: FailurePolicy = CURRENT_FAILURE_POLICY) -> bool:
         """Is this still the contract this deployment would compose now?
@@ -153,6 +176,11 @@ class SendContract:
         approval may not outlive a change to the code, the name, the language,
         the category, the parameter order or the failure policy version.
         """
+        if self.scheduled and set(self.selected_groups) not in (
+            {FOLLOWUP_GROUP_DELIVERED},
+            {FOLLOWUP_GROUP_DELIVERED, FOLLOWUP_GROUP_READ},
+        ):
+            return False
         return (
             self.template_code == message.FOLLOWUP_TEMPLATE_CODE
             and self.meta_template_name == message.FOLLOWUP_META_TEMPLATE_NAME
@@ -210,6 +238,8 @@ class RowRecheck:
     # In-memory proof inputs only; never included in audit or approval data.
     bookings: CustomerBookingSet | None = field(default=None, repr=False)
     booking_capture: CaptureScan | None = field(default=None, repr=False)
+    rate_limited: bool = False
+    retry_after_seconds: float | None = None
 
     def params(self) -> list[str]:
         """The approved BODY parameters, in the approved order.
@@ -236,15 +266,41 @@ async def _confirmed_failures(
     return tuple(rows)
 
 
-async def _proven_receipt_kinds(session: AsyncSession, *, item_id: int) -> set[str]:
-    rows = (
-        await session.execute(
-            select(EasyWeekVoucherProductionDeliveryReceipt.kind)
-            .where(EasyWeekVoucherProductionDeliveryReceipt.item_id == int(item_id))
-            .where(EasyWeekVoucherProductionDeliveryReceipt.match_state == DELIVERY_RECEIPT_MATCH_CONFIRMED)
+async def proven_receipt_kinds(
+    session: AsyncSession,
+    *,
+    item: EasyWeekVoucherProductionBatchItem,
+    attempt: EasyWeekVoucherProductionBatchAttempt | None,
+    scheduled: bool,
+) -> set[str]:
+    receipt = EasyWeekVoucherProductionDeliveryReceipt
+    statement = select(receipt.kind).where(
+        receipt.item_id == item.id,
+        receipt.match_state == DELIVERY_RECEIPT_MATCH_CONFIRMED,
+    )
+    if scheduled:
+        if (
+            attempt is None
+            or not item.provider_message_id
+            or attempt.provider_message_id != item.provider_message_id
+            or attempt.batch_id != item.batch_id
+            or attempt.slot != item.slot
+            or attempt.campaign_recipient_id != item.campaign_recipient_id
+        ):
+            return set()
+        # Older receipts can omit the attempt FK. Each slot has one attempt;
+        # require its exact message ID and both halves of its frozen route.
+        statement = statement.where(
+            receipt.authenticity == INBOUND_AUTHENTICITY_SIGNED,
+            receipt.route_proven.is_(True),
+            or_(receipt.attempt_id.is_(None), receipt.attempt_id == attempt.id),
+            receipt.batch_id == item.batch_id,
+            receipt.slot == item.slot,
+            receipt.provider_message_id == item.provider_message_id,
+            receipt.observed_sender_digest == attempt.sender_phone_number_id_digest,
+            receipt.observed_recipient_digest == attempt.recipient_digest,
         )
-    ).all()
-    return {str(kind) for (kind,) in rows}
+    return set(await session.scalars(statement))
 
 
 async def _sender_still_approved(
@@ -304,6 +360,7 @@ async def local_recheck(
     now: datetime,
     configured_key_id: str | None,
     historical_event_limit: int = MAX_SCANNED_EVENTS,
+    lock_pending_statuses: bool = False,
 ) -> LocalRecheck:
     """Everything about one row that can be decided without a network request.
 
@@ -348,7 +405,21 @@ async def local_recheck(
             .limit(1)
         )
     ).scalar_one_or_none()
-    receipts = await _proven_receipt_kinds(session, item_id=int(item.id))
+    if contract.scheduled and attempt is not None and item.provider_message_id:
+        pending_reason = await pending_statuses.pending_status_reason(
+            session,
+            item=item,
+            sender_digest=contract.sender_digest,
+            recipient_digest=attempt.recipient_digest,
+            locking=lock_pending_statuses,
+        )
+        if pending_reason:
+            return LocalRecheck(False, pending_reason, unknown=True)
+    receipts = await proven_receipt_kinds(session, item=item, attempt=attempt, scheduled=contract.scheduled)
+    if contract.scheduled and DELIVERY_RECEIPT_KIND_READ in receipts and item.read_at is None:
+        # A persisted read receipt rules out delivered-unread even if the source
+        # item is missing its matching timestamp.
+        return LocalRecheck(False, STATUS_EVIDENCE_UNPROVEN, unknown=True)
     failures = await _confirmed_failures(session, item_id=int(item.id))
 
     evidence = SourceEvidence(
@@ -419,6 +490,16 @@ async def local_recheck(
     policy_refusal = failure_policy_reason(facts, policy=policy)
     if policy_refusal is not None:
         return LocalRecheck(False, policy_refusal)
+    if contract.scheduled:
+        failure = await scheduled_failure_blocker(
+            session,
+            customer_uuid=item.easyweek_customer_uuid,
+            company_id=item.company_id,
+            sender_digest=contract.sender_digest,
+            recipient_digest=evidence.attempt_recipient_digest,
+        )
+        if failure:
+            return LocalRecheck(False, failure, unknown=failure == FAILURE_EVIDENCE_UNCERTAIN)
 
     entitlement = entitlement_verdict(
         batch_id=int(item.batch_id),
@@ -453,7 +534,9 @@ async def local_recheck(
     )
     if not consent.allowed:
         assert consent.reason is not None
-        return LocalRecheck(False, consent.reason)
+        return LocalRecheck(
+            False, consent.reason, unknown=contract.scheduled and bool(consent.pending_inbound or consent.gaps)
+        )
 
     # §46.4.4, for this person's own addresses. The live aggregate reads the
     # ledger, the cards and the recipient snapshot, and every one of those is
@@ -470,7 +553,7 @@ async def local_recheck(
         return LocalRecheck(False, HISTORICAL_STOP_UNACCOUNTED)
 
     assert item.send_attempted_at is not None
-    if await has_replied_since(
+    if not contract.scheduled and await has_replied_since(
         session,
         address=str(identity.address),
         easyweek_customer_uuid=identity.customer_uuid,
@@ -606,6 +689,8 @@ async def prepare_row(
             TEMPLATE_UNPROVEN,
             group_code=local.group_code,
             evidence={"phase": "meta_template"},
+            rate_limited=template.rate_limited,
+            retry_after_seconds=template.retry_after_seconds,
         )
     if (
         template.template_code != contract.template_code
@@ -653,7 +738,33 @@ async def prepare_row(
             group_code=local.group_code,
             evidence={"phase": "bookings", "booking_proof": "reader_unavailable"},
         )
-    bookings: CustomerBookingSet = await read_bookings(booking_reader, customer_uuid=local.customer_uuid)
+    if contract.scheduled:
+        # Prove both directions before claiming the original number. The lookup
+        # covers the whole workspace; the following direct card GET verifies the
+        # same phone and UUID and is also the first read of the booking history.
+        try:
+            listing = await lookup_workspace_contact(booking_reader, local.address)
+            refusal = contact_route_lookup_refusal(
+                listing,
+                observed_customer_uuid=local.customer_uuid,
+                observed_contact=local.address,
+                row_contact=local.address,
+            )
+        except EasyWeekThrottledError as exc:
+            return RowRecheck(
+                False, DESTINATION_UNPROVEN, unknown=True, rate_limited=True, retry_after_seconds=exc.retry_after
+            )
+        except Exception as exc:  # noqa: BLE001 - a failed lookup cannot authorize the destination
+            refusal = ContactVerdict.from_read_error(exc, stage="lookup")
+        if refusal is not None:
+            conflict = refusal.reason in {CANDIDATE_CONTACT_NOT_CONFIRMED, CANDIDATE_IDENTITY_AMBIGUOUS}
+            return RowRecheck(False, IDENTITY_CONFLICT if conflict else DESTINATION_UNPROVEN, unknown=not conflict)
+        bookings = await read_bookings(booking_reader, customer_uuid=local.customer_uuid, expected_phone=local.address)
+        if not bookings.identity_current:
+            conflict = bookings.reason in {CANDIDATE_CONTACT_NOT_CONFIRMED, CUSTOMER_UUID_MISMATCH}
+            return RowRecheck(False, IDENTITY_CONFLICT if conflict else DESTINATION_UNPROVEN, unknown=not conflict)
+    else:
+        bookings = await read_bookings(booking_reader, customer_uuid=local.customer_uuid)
 
     # The stored creation deliveries, in a session of its own with nothing
     # external in flight. It needs the live read's answer, which is why it is a
@@ -836,23 +947,24 @@ def claim_time_guard(
             policy=policy,
             now=moment,
             configured_key_id=configured_key_id,
+            lock_pending_statuses=True,
         )
         if not verdict.eligible:
-            return GuardVerdict(False, verdict.reason)
+            return GuardVerdict(False, verdict.reason, unknown=verdict.unknown)
         if (
             verdict.address != expected.address
             or verdict.customer_uuid != expected.customer_uuid
             or verdict.recipient_digest != expected.recipient_digest
             or verdict.sender_digest != expected.sender_digest
         ):
-            return GuardVerdict(False, IDENTITY_CONFLICT)
+            return GuardVerdict(False, IDENTITY_CONFLICT, unknown=True)
         if not verdict.display_name:
             return GuardVerdict(False, TEMPLATE_PARAMETERS_UNPROVEN)
         if expected.bookings is None or expected.booking_capture is None or verdict.source_attempted_at is None:
-            return GuardVerdict(False, BOOKING_CAPTURE_UNPROVEN)
+            return GuardVerdict(False, BOOKING_CAPTURE_UNPROVEN, unknown=True)
         item = await session.get(EasyWeekVoucherProductionBatchItem, int(source_item_id))
         if item is None:
-            return GuardVerdict(False, IDENTITY_CONFLICT)
+            return GuardVerdict(False, IDENTITY_CONFLICT, unknown=True)
         moment = now()
         creations = await load_creation_evidence(
             session,
@@ -870,7 +982,7 @@ def claim_time_guard(
             now=moment,
         )
         if not booking.proven:
-            return GuardVerdict(False, booking.reason or BOOKING_CAPTURE_UNPROVEN)
-        return GuardVerdict(True, None)
+            return GuardVerdict(False, booking.reason or BOOKING_CAPTURE_UNPROVEN, unknown=booking.unknown)
+        return GuardVerdict(True, None, group_code=verdict.group_code)
 
     return guard

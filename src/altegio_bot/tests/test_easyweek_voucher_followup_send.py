@@ -1012,7 +1012,13 @@ async def test_a_late_failed_after_a_read_is_kept_as_a_contradiction_and_rolls_n
     )
     failed = await _deliver(
         session_maker,
-        status_payload(provider_message_id="wamid.followup.A", kind="failed", recipient_phone=phone, error_code=131026),
+        status_payload(
+            provider_message_id="wamid.followup.A",
+            kind="failed",
+            recipient_phone=phone,
+            error_code=131026,
+            event_at=NOW + timedelta(minutes=2),
+        ),
         kind="failed",
     )
     assert failed.claimed is True
@@ -1021,6 +1027,17 @@ async def test_a_late_failed_after_a_read_is_kept_as_a_contradiction_and_rolls_n
     rows = await rows_of(session_maker, run_id=int(row.run_id))
     assert rows[1].status == send_ids.READ
     assert int(rows[1].contradiction_count) == 1
+
+
+async def test_only_the_signed_repeat_counts_a_failure_after_a_read(session_maker, ops_signing, send_fence) -> None:
+    _, row, _ = await _sent_one(session_maker)
+    route = {"provider_message_id": "wamid.followup.A", "recipient_phone": person_phone(1)}
+    await _deliver(session_maker, status_payload(**route, kind="read"), kind="read")
+    failure = status_payload(**route, kind="failed", error_code=131026)
+    for signed, count in [(False, 0), (True, 1), (True, 1)]:
+        await _deliver(session_maker, failure, kind="failed", signed=signed)
+        saved = (await rows_of(session_maker, run_id=row.run_id))[1]
+        assert saved.status == send_ids.READ and saved.contradiction_count == count
 
 
 async def test_a_callback_from_a_foreign_sender_proves_nothing(session_maker, ops_signing, send_fence) -> None:
