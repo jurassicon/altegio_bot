@@ -1717,16 +1717,14 @@ async def record_send_outcome(
     from altegio_bot.campaigns.easyweek_voucher_followup import callbacks as callbacks_module
     from altegio_bot.campaigns.easyweek_voucher_followup import late_receipts
 
+    def reading() -> datetime:
+        return now() if callable(now) else now or utcnow()
+
     # Two different facts, and conflating them stamped a local row as of a
     # moment before the event it was written about had even arrived.
     # ``answered`` is the provider's answer — when the transport read the status
     # line — and it belongs to the ledger and to the Ops response time.
-    # ``local`` is when THIS process writes, and every local projection,
-    # binding and reconciliation is stamped with that: a signed callback can
-    # reach the inbox between the status line and the body that finally
-    # supplies the message ID.
-    local = now() if callable(now) else now or utcnow()
-    answered = received_at or local
+    answered = received_at or reading()
     async with session_maker() as session:
         async with session.begin():
             if scheduled_cooldown_until is not None:
@@ -1753,6 +1751,18 @@ async def record_send_outcome(
             ).scalar_one_or_none()
             if row is None:
                 return "missing"
+            # ``local`` is when THIS process actually writes, and every local
+            # projection, binding and reconciliation is stamped with it: a
+            # signed callback can reach the inbox between the status line and
+            # the body that finally supplies the message ID. It is read HERE,
+            # after the pool has handed over a connection and after the locks
+            # this transaction waited on, because the receipt grace below is a
+            # statement about the write and not about the moment accounting
+            # began. Read before the wait, a write that landed two seconds past
+            # the grace decided the journal recheck as if it were still inside
+            # it, and a signed failure that arrived meanwhile was never looked
+            # for at all.
+            local = reading()
             # Recovery can run while this very call is awaiting its answer.
             # Only a handoff this row actually granted can complete that
             # recovered attempt. Never reinterpret historical unknowns, replace

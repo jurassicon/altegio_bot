@@ -2273,7 +2273,14 @@ no answer records no status and no deadline, and its outcome stays unknown.
 The schedule's **Ответ Meta** column shows the recorded HTTP status and the time
 of the response in Karlsruhe. That time is the moment the transport read the
 status line, while the position's own last-update time is when this worker
-wrote the row, which is never earlier. Reading the body, an interrupted or cancelled read, closing the
+wrote the row, which is never earlier and is read where that write happens —
+after the accounting connection and the message lock have been handed over.
+The twenty minute receipt window is measured from that write. A write that
+lands past it makes the executor reread the retained signed journal for this
+exact message and route, which is how a signed permanent failure that arrived
+while the write was waiting still excludes the next voucher for that customer
+with zero POSTs. Inside the window nothing is rechecked, because the ingress
+keeps such a receipt itself. Reading the body, an interrupted or cancelled read, closing the
 client and waiting for the accounting pool all come after it and do not move
 it, and the shared pause of a `Retry-After` is measured from the same moment.
 After a timeout without a response, the status JSON returns null for both
@@ -2371,7 +2378,12 @@ only a hint, a signed `sent` or `delivered` — on that message or on another on
 in the same webhook — proves no failure, and a failure Meta reported for
 another address cannot account for this one. The journal read chooses the same
 way, so a history of signed deliveries does not take the transfer a history of
-signed confirmations needed. The decision therefore
+signed confirmations needed. A stored failure that recorded no provider time,
+or one its own projection already contradicts with a proven read on the same
+message and route, is not preferred either: nothing a signed webhook reports
+could still confirm it. The compact statement behind this choice asks only
+about the codes in question, so unrelated codes on another message cannot
+crowd it out and reset every preference at once. The decision therefore
 does not depend on which identifier sorts first. Full projections are fetched
 by the identifiers the compact sample chose, so a fact
 another transaction stores between the two reads neither discards another
@@ -2380,6 +2392,15 @@ compared as the webhook handler normalises them, so case and ordinary or
 Unicode spacing cannot change a decision.
 When the remaining budget cannot establish an outcome, Ops reports an uncertain
 failure unless another message supplies a proven veto.
+A webhook that reports nothing but `sent` on a message counts toward the size
+of that message's history and is not read: nothing this check asks can be
+answered from it, and whether it is still retained is checked by its identifier
+alone. A webhook this check has already read counts for every message it names,
+and a later retention does not unprove what was read. For a delivered or read
+counter whose own source webhook is gone, its receipt row still proves the
+signature and route it was addressed to, so a permanent failure already proven
+in its own projection still excludes the recipient; where no such row was left
+either, the position waits.
 Each history is re-read on its own, and a webhook read for one of them still
 names every message of the lookup it reports on. If an inbox envelope is
 retained away between selecting the journal IDs and reading their contents,
@@ -2389,8 +2410,12 @@ failure on another message still excludes the position. For an early signed call
 without a Meta timestamp, the response and binding records can identify which
 callback wrote the stored timestamp. That binding time is a local write: never
 earlier than the provider's answer, nor earlier than the arrival of the event
-it records, and on rows an older release wrote the two instants are the same
-one. Binding time cannot establish whether a read preceded the failure.
+it records. Rows an older release wrote are read in their own shape, where one
+instant answered, projected and bound, so the arrival ordering is not asked of
+them; such a row still identifies its binding, nothing rewrites it, and its own
+code then decides — a proven temporary failure lets the next eligible position
+proceed, a permanent one excludes the recipient, and anything less keeps the
+position waiting. Binding time cannot establish whether a read preceded the failure.
 Complete the upgrade of the primary voucher and follow-up executors before
 enabling automatic follow-up. Both participate in the same route-level
 ordering. For an older failure with a subsequent signed success, compare

@@ -672,7 +672,15 @@ establish a common time for an otherwise matching primary failure, the
 position waits. Historical rows are read in place.
 For a primary voucher, the inbox records which event first set each delivery
 or read timestamp. A retained event that was unverified or explicitly addressed
-elsewhere cannot establish a conflict with a verified failure. An older
+elsewhere cannot establish a conflict with a verified failure. That source
+envelope can be retired before this check ever reads it, and what the ingress
+proved about it was written down when it arrived: the verified signature, the
+exact message its status named and the route it was addressed to. A counter
+stamped by a status Meta sent to somebody else is accounted for by that receipt
+row alone, so a permanent failure already signed and route-proven in its own
+projection stays proven and still excludes the recipient. Where no such row was
+left either — an unverified callback writes none — the source really is absent
+and the position waits. An older
 timestamp of unknown origin keeps the decision open. A later signed receipt
 on the exact message and route still counts.
 These rules also apply when the native failure was recorded after the
@@ -715,16 +723,29 @@ three histories of 171 envelopes lost all three while three of 170 were read in
 full. When the budget cannot hold every readable history, the one a retained
 signed envelope can actually speak for is read — an envelope that reports a
 FAILURE for that exact message, with that message's own stored code, on that
-message's own route, because a permanent code in a stored projection proves
-nothing by itself, a signed `sent` or `delivered`, on that message or on
+message's own route and at that message's own stored moment, because a
+permanent code in a stored projection proves nothing by itself, a signed `sent` or `delivered`, on that message or on
 another one sharing the envelope, proves no failure at all, and a failure Meta
 reported for somebody else's address can never account for this one; so the
 verdict does not depend on identifier order. The journal lookup chooses the
 same way: 129 signed confirmations of one failure and 129 signed deliveries on
 another both claim a permanent code and together overflow the budget, and only
-the first could confirm anything. Only the route and code of each signed
+the first could confirm anything. Only the route, code and own moment of each signed
 failure are compared to make that choice, never a payload, and the final
-verdict still requires the exact message, route, code and time. The full projections are then fetched by the identifiers that
+verdict still requires the exact message, route, code and time. A stored fact
+that recorded no provider moment is not preferred either: the comparison that
+confirms a repeat needs that moment on both sides, so such a fact can only ever
+hold the position and never account for it. Neither is one its own projection
+already contradicts, by a proven positive receipt on this very message and
+route, since then nothing a signed envelope reports could still confirm it.
+Both levels ask this: the sample of stored projections, and the journal lookup
+after it. The compact statement that asks it transfers only the codes this
+check is actually asking about. Transferring every code any signed failure ever
+reported let one identifier's two hundred and fifty six foreign codes fill the
+statement by themselves, and its overflow then reset the preference of every
+message at once — so one unchanged history was read at two hundred and fifty
+five foreign codes and skipped at two hundred and fifty six. An overflow now
+keeps what the statement did establish instead of discarding all of it. The full projections are then fetched by the identifiers that
 compact sample chose, which is what keeps a projection another transaction
 stores between the two reads from discarding a history that was independently
 provable when it was sampled, and means no extra full row is read to discover
@@ -736,9 +757,22 @@ read only where each is a JSON array, because arrays are what the handler
 reads. Lax JSON path matching unwrapped a bare `statuses` object into a
 one-entry array, so an envelope carrying a proper array for one message and a
 bare object for another counted for both here and for only one of them there. An envelope shared by several messages is
-fetched once. An envelope reporting only `sent` for the message under review
-still counts toward the size of that message's history. Its identifier suffices
-to check retention on overflow, even if it reports delivery for a different ID.
+fetched once, and one this check has already read counts for every message it
+names rather than only for the history it was fetched for: a payload read once
+is proven read, a retention afterwards cannot unprove what it said, and it
+cannot cost a second read either. Counted only for its first history, one
+envelope reporting a failure on A and a delivery on B left B to be decided on a
+journal that no longer held it — the very envelope this check had already read
+in full. Retired before it is read, the evidence is genuinely gone and each
+message it covered loses it.
+An envelope reporting only `sent` for the message under review
+still counts toward the size of that message's history, and is charged no read,
+because no question of this check can be answered from it. Charged anyway, one
+neutral `sent` beside a history that exactly filled the limit took the read
+that history's own counter proof needed, and the position waited on a failure
+it had already repeated. Whether such an envelope is still retained is checked
+by its identifier instead, which costs no payload, even if it reports delivery
+for a different ID.
 The size of a history counts only what the handler would handle: an entry whose
 status it does not process belongs to no message's history, and neither does an
 entry about another message, even though the hashed identifier key carries both.
@@ -770,8 +804,14 @@ update's own instant. That instant is a LOCAL write and the answer it bound is
 the provider's: it cannot precede the answer, nor precede the arrival of the
 event it was written about. Recording the provider's moment as the local write
 stamped a row as of before its own event had reached the inbox. Rows an older
-release left, where the two instants were one, still identify their binding,
-and nothing rewrites them. Ordering two different receipts still
+release left are read in the shape it actually wrote: one instant answered,
+projected and updated, so the event such a row bound arrived AFTER the stamp it
+carries, and the arrival ordering above is not asked of it. It still identifies
+its binding, and nothing rewrites it. What it then permits is for its own code
+to decide: a proven temporary failure admits the next eligible position, a
+permanent one excludes the recipient, and anything short of an exact signature,
+identifier, proven route and pending-binding record keeps the position waiting.
+Ordering two different receipts still
 requires their provider timestamps. On a historical lookup overflow, messages
 whose complete evidence can be read within the shared budget are evaluated
 separately. An incomplete history remains uncertain.
@@ -852,6 +892,18 @@ writing the row all happen after it, and none of them may be recorded as when
 the provider answered — not in the ledger, not in the Ops response time, and
 not as the start of the pause a Retry-After is measured from. An answer nobody
 timed, because none arrived, keeps no response time at all.
+When the row is WRITTEN is a second fact, and it is read where the write
+happens: after the accounting connection and the message lock have been handed
+over, not when accounting began. The twenty minute receipt grace is a statement
+about that write. Measured from a reading taken before the wait, a write that
+landed one second past the grace asked for no journal recheck at all — while
+the ingress had already refused to keep the signed failure that arrived
+meanwhile, because by its own clock the grace had closed. The evidence existed,
+in the retained signed journal, and nothing went looking for it; the next
+voucher for that customer was sent. Read where the write happens, the same
+arrangement recovers that failure, excludes the recipient and spends no POST.
+Inside the grace nothing is rechecked, because there the ingress keeps the
+receipt itself.
 A cancellation that arrives while the shared pause is being saved does not
 discard the rest of the answer: the deadline, the observed HTTP status, its
 response time and the one attempt are all durable before the cancellation

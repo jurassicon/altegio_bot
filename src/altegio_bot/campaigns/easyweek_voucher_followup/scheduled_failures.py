@@ -79,13 +79,20 @@ def _accounts_for_stamp(fact, projected_at, answered_at):
             fact.evidence.contains({"source": "status_callback", "awaiting_binding": True}),
             # The binding is a LOCAL write and the answer it bound is the
             # provider's own moment: the first cannot precede the second, nor
-            # precede the arrival of the event it wrote about. On rows an older
-            # release left, the two instants were the same one, which this
-            # still accepts.
+            # precede the arrival of the event it wrote about.
             fact.updated_at == projected_at,
             answered_at.is_not(None),
             projected_at >= answered_at,
-            fact.observed_at <= projected_at,
+            or_(
+                # An older release stamped the answer's own moment here, so
+                # this is no local write at all and the event it bound can
+                # have arrived after it — which is exactly the shape it left
+                # behind: one instant answering, projecting and updating. Those
+                # rows stay identifiable, and nothing rewrites them.
+                projected_at == answered_at,
+                # A local write cannot precede the arrival of its own event.
+                fact.observed_at <= projected_at,
+            ),
         ),
     )
 
@@ -169,12 +176,13 @@ async def scheduled_failure_blocker(
             ),
         ),
     )
+    success_columns = primary_success_columns(item, attempt)
     inspect_primary = primary.with_only_columns(
         *receipt_columns(failure),
         failure.id,
         signed_callback,
         failure.route_proven,
-        *primary_success_columns(item, attempt),
+        *success_columns,
     ).where(
         or_(
             check_counters,
@@ -393,7 +401,13 @@ async def scheduled_failure_blocker(
     )
     uncertain = recovered.incomplete
     historical, inspected_signed_ids = await verified_primary_failures(
-        session, inspect_primary, primary_messages.where(attempt.provider_message_id == item.provider_message_id)
+        session,
+        inspect_primary,
+        primary_messages.where(attempt.provider_message_id == item.provider_message_id),
+        # Which of these stored failures a signed repeat could still confirm:
+        # its own route has to be proven, and an already proven positive
+        # receipt on this very message and route leaves nothing to confirm.
+        and_(failure.route_proven.is_(True), ~success_columns[0]),
     )
     # Under READ COMMITTED an unverified delivery can advance the original
     # counter between these reads. A signed failure newly requiring a check

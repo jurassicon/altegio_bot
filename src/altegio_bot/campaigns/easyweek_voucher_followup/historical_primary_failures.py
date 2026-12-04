@@ -38,6 +38,7 @@ from altegio_bot.models.models import (
 from altegio_bot.services.meta_error_classifier import DELIVERY_PERMANENT_ERROR_CODES, parse_meta_error_code
 from altegio_bot.webhooks.whatsapp_statuses import HANDLED_STATUSES, extract_statuses
 from altegio_bot.whatsapp_consent import is_chatwoot_sourced, recipient_route_digest, sender_route_digest
+from altegio_bot.whatsapp_inbound_commands import parse_event_timestamp
 
 MAX_HISTORICAL_FACTS = 256
 UNKNOWN = (DELIVERY_FAILURE_MATCH_UNPROVEN, False, None)
@@ -211,12 +212,29 @@ async def _probe_histories(
     return set(await session.scalars(select(message).where(~overflow)))
 
 
-def _permanent_identities(facts) -> dict[str, set[tuple[str | None, str | None, int | None]]]:
-    """Per message, the identity of every stored fact that claims a permanent code."""
-    wanted: dict[str, set[tuple[str | None, str | None, int | None]]] = defaultdict(set)
-    for message, sender, recipient, code in facts:
-        if code in DELIVERY_PERMANENT_ERROR_CODES:
-            wanted[message].add((sender, recipient, code))
+class Identity(NamedTuple):
+    """What a signed envelope has to report to account for one stored fact."""
+
+    sender: str | None
+    recipient: str | None
+    code: int | None
+    event_at: datetime | None
+
+
+def _permanent_identities(facts) -> dict[str, set[Identity]]:
+    """Per message, the identity of every stored fact that could still be proven.
+
+    A stored permanent code is a hint, and only a hint that something could
+    still confirm is worth a transfer of its own. A fact that no signed repeat
+    can ever match exactly is not one: the comparison that confirms a repeat
+    needs the provider's own moment on BOTH sides, so a fact that never
+    recorded one can only ever hold the position and never account for it.
+    Preferring it anyway handed the budget to a history with no answer in it.
+    """
+    wanted: dict[str, set[Identity]] = defaultdict(set)
+    for message, sender, recipient, code, event_at in facts:
+        if code in DELIVERY_PERMANENT_ERROR_CODES and event_at is not None:
+            wanted[message].add(Identity(sender, recipient, code, event_at))
     return wanted
 
 
@@ -233,18 +251,20 @@ async def _provable_failures(session: AsyncSession, wanted: dict) -> set[str]:
     reported for the identifier handed the budget to whichever identifier
     sorted first instead.
 
-    Only each signed failure's route and code cross the boundary, never a
-    payload, and the digests are computed here by the same functions that wrote
-    the stored ones.
+    Only each signed failure's route, code and own moment cross the boundary,
+    never a payload, and the digests and the timestamp are computed here by the
+    same functions that wrote the stored ones.
     """
     if not wanted:
         return set()
+    claimed = sorted({str(identity.code) for identities in wanted.values() for identity in identities})
     candidates = _candidate_messages(set(wanted))
     message = candidates.c.message_id
     rows, st, change = _status_rows()
     metadata = change.op("->")("value").op("->")("metadata")
     errors = st.op("->")("errors")
     first = case((func.jsonb_typeof(errors) == "array", errors.op("->")(cast(literal(0), Integer))))
+    reported = func.btrim(first.op("->>")("code"), keys.WHITESPACE)
     keyed = func.wa_status_id_keys_v1(WhatsAppEvent.payload).op("&&")(array([func.md5(message)]))
     query = (
         select(
@@ -256,7 +276,9 @@ async def _provable_failures(session: AsyncSession, wanted: dict) -> set[str]:
                 )
             ),
             st.op("->>")("recipient_id"),
-            first.op("->>")("code"),
+            reported,
+            st.op("->>")("timestamp"),
+            WhatsAppEvent.received_at,
         )
         .select_from(candidates.join(WhatsAppEvent, keyed).join(rows, true()))
         .where(
@@ -264,21 +286,30 @@ async def _provable_failures(session: AsyncSession, wanted: dict) -> set[str]:
             func.jsonb_typeof(st.op("->")("id")) == "string",
             _names(st, message),
             _normalised(st) == FOLLOWUP_CALLBACK_FAILED,
+            # Only the codes some stored fact actually claims. Transferring
+            # every code any signed failure ever reported let one identifier's
+            # two hundred and fifty six foreign codes fill the statement by
+            # themselves, and the overflow then threw away the preference of
+            # every other message with them — so the same unchanged history
+            # was read at two hundred and fifty five codes and skipped at two
+            # hundred and fifty six. A code this check is not asking about can
+            # account for nothing here.
+            reported.in_(claimed),
         )
         .distinct()
         .limit(MAX_HISTORICAL_FACTS + 1)
     )
     found = (await session.execute(query)).all()
-    if len(found) > MAX_HISTORICAL_FACTS:
-        # More distinct routes and codes than the whole budget. Nothing is
-        # preferred rather than an arbitrary prefix of them.
-        return set()
+    # An overflow no longer discards what the statement did establish: an
+    # identifier it confirmed stays confirmed and the rest stay hinted, rather
+    # than every preference being reset to identifier order at once.
     provable = set()
-    for candidate, phone_number_id, recipient, code in found:
-        identity = (
+    for candidate, phone_number_id, recipient, code, stamp, received_at in found[:MAX_HISTORICAL_FACTS]:
+        identity = Identity(
             sender_route_digest(phone_number_id),
             recipient_route_digest(recipient),
             parse_meta_error_code(code),
+            parse_event_timestamp(stamp, observed_at=received_at),
         )
         if identity in wanted.get(candidate, ()):
             provable.add(candidate)
@@ -308,7 +339,11 @@ def _within_budget(
 
 
 async def _preferred_messages(session: AsyncSession, sample: list, *, probe_evidence: bool) -> set[str]:
-    wanted = _permanent_identities((m, sender, recipient, code) for m, _, code, sender, recipient in sample)
+    wanted = _permanent_identities(
+        (message, sender, recipient, code, event_at)
+        for message, _, code, sender, recipient, event_at, confirmable in sample
+        if confirmable
+    )
     hinted = set(wanted)
     if not probe_evidence or len(hinted) < 2:
         return hinted
@@ -318,10 +353,12 @@ async def _preferred_messages(session: AsyncSession, sample: list, *, probe_evid
     return await _provable_failures(session, wanted) or hinted
 
 
-async def _projection_rows(session: AsyncSession, query: Select, table, sources: Select) -> tuple[list, bool]:
+async def _projection_rows(
+    session: AsyncSession, query: Select, table, sources: Select, confirmable: ColumnElement | None = None
+) -> tuple[list, bool]:
     # Only compact identifiers and a hint about potential vetoes are sampled:
-    # which route and code each candidate fact claims is what decides whether a
-    # signed envelope could confirm it at all.
+    # which route, code and moment each candidate fact claims is what decides
+    # whether a signed envelope could confirm it at all.
     # Fetch full projections once, across all selected messages together.
     message = table.provider_message_id
     probe = query.with_only_columns(
@@ -330,6 +367,12 @@ async def _projection_rows(session: AsyncSession, query: Select, table, sources:
         table.meta_error_code,
         table.observed_sender_digest,
         table.observed_recipient_digest,
+        table.event_at,
+        # Whether this stored fact could still be confirmed at all. A failure
+        # its own projection already contradicts — an earlier proven read on
+        # this very message and route — can account for nothing, and preferring
+        # it spent the transfer on a history with no answer in it.
+        true() if confirmable is None else confirmable,
         maintain_column_froms=True,
     )
     # The budget is the threshold, not twice it. Above it the transfer already
@@ -431,7 +474,37 @@ class Hit(NamedTuple):
     relevant: tuple[str, ...]
 
 
-async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt], payloads: Payloads) -> Repeats:
+def _cached_hits(payloads: Payloads, message_ids: set[str]) -> list[Hit]:
+    """Envelopes this check has already read, counted for every message they name.
+
+    A payload read once is proven read: a retention afterwards cannot unprove
+    what it said, and it cannot cost a second read either. Counted only for the
+    history it happened to be fetched for, one envelope reporting a failure on
+    A and a delivery on B left B to be decided on a journal that no longer
+    held it — the very envelope this check had already read in full.
+    """
+    hits = []
+    for event_id in sorted(payloads.read_ids):
+        event = payloads.signed(event_id)
+        if event is None or is_chatwoot_sourced(event, event.payload):
+            continue
+        owners: set[str] = set()
+        relevant: set[str] = set()
+        for status in extract_statuses(event.payload, observed_at=event.received_at):
+            message = status["provider_message_id"]
+            if message not in message_ids:
+                continue
+            owners.add(message)
+            if status["status"] != "sent":
+                relevant.add(message)
+        if owners:
+            hits.append(Hit(event_id, tuple(sorted(owners)), tuple(sorted(relevant))))
+    return hits
+
+
+async def _signed_repeats(
+    session: AsyncSession, facts: Collection[Receipt], payloads: Payloads, blocked: Collection[str] = ()
+) -> Repeats:
     """A missing time can hold admission, but cannot prove an otherwise different fact."""
     result = Repeats()
     if not facts:
@@ -490,14 +563,24 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt], pay
             # An envelope sampled a moment ago, or seen while another history
             # was being read, can be retained away before this one's own turn.
             # Only the messages it spoke for lose that evidence.
-            if message in seen and (sampled[message] | claimed[message]) - seen[message]:
+            lost = (sampled[message] | claimed[message]) - seen[message] - payloads.read_ids
+            if message in seen and lost:
                 result.incomplete_messages.add(message)
         found = [
             Hit(event_id, tuple(sorted(owners)), tuple(sorted(relevant)))
             for event_id, (owners, relevant) in sorted(merged.items())
         ]
 
-    wanted = _permanent_identities((f.message_id, f.sender, f.recipient, f.code) for f in facts)
+    # Every envelope this check has already read, for all the messages it
+    # reports on and not only for the one it was fetched for.
+    cached = _cached_hits(payloads, message_ids)
+    if cached:
+        replaced = {hit.id for hit in cached}
+        found = [row for row in found if row.id not in replaced] + cached
+
+    wanted = _permanent_identities(
+        (f.message_id, f.sender, f.recipient, f.code, f.event_at) for f in facts if f.message_id not in blocked
+    )
     preferred = set(wanted)
     if len(preferred) > 1:
         # The same evidence question the projection lookup asks. A hundred and
@@ -509,15 +592,19 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt], pay
         preferred = await _provable_failures(session, wanted) or preferred
     costs = defaultdict(set)
     counts = Counter()
-    compact = len(found) > MAX_HISTORICAL_FACTS
     for row in found:
         relevant = set(row.relevant or ())
         for message in row.messages:
             counts[message] += 1
             needed = costs[message]
             # An envelope can contain a neutral status on this message and a
-            # delivery on a different one. Only charge it where proof needs it.
-            if not compact or message in relevant:
+            # delivery on a different one. Only charge it where proof needs
+            # it. Charging every envelope of a short history instead spent the
+            # budget on payloads that could answer nothing: one neutral `sent`
+            # beside a history that exactly filled the limit took the read its
+            # own counter proof needed, and the position waited on a failure it
+            # had already repeated. The size of the history still counts them.
+            if message in relevant:
                 needed.add(row.id)
     result.incomplete_messages.update(m for m, n in counts.items() if n > MAX_HISTORICAL_FACTS)
     readable_costs = {m: ids for m, ids in costs.items() if m not in result.incomplete_messages}
@@ -528,12 +615,18 @@ async def _signed_repeats(session: AsyncSession, facts: Collection[Receipt], pay
     result.incomplete_messages.update(readable_costs.keys() - selected)
     event_ids = set().union(*(costs[m] for m in selected))
     batch = [row for row in found if row.id in event_ids]
-    if compact:
-        neutral = {row.id: set(row.messages) & selected for row in found if row.id not in event_ids}
-        if neutral:
-            retained = set(await session.scalars(signed.where(WhatsAppEvent.id.in_(neutral))))
-            for missing in neutral.keys() - retained:
-                result.incomplete_messages.update(neutral[missing])
+    # An envelope nothing is charged for is never read, so its retention is
+    # checked by identifier instead: it still belongs to the size of every
+    # history it names. One already read needs no check at all.
+    neutral = {
+        row.id: set(row.messages or ()) & selected
+        for row in found
+        if row.id not in event_ids and row.id not in payloads.read_ids
+    }
+    if neutral:
+        retained = set(await session.scalars(signed.where(WhatsAppEvent.id.in_(sorted(neutral)))))
+        for missing in neutral.keys() - retained:
+            result.incomplete_messages.update(neutral[missing])
     await _apply_signed_batch(session, batch, by_identity, result, payloads)
     return result
 
@@ -625,6 +718,67 @@ def _unrelated_positive(event: WhatsAppEvent | None, kind: str, fact: Receipt) -
     return found
 
 
+class LocalProof(NamedTuple):
+    """One receipt row's own durable account of the envelope that stamped it."""
+
+    message_id: str
+    kind: str
+    authenticity: str
+    sender: str | None
+    recipient: str | None
+
+
+async def _local_counter_proofs(session: AsyncSession, sources: Collection[int]) -> dict[int, list[LocalProof]]:
+    """What the receipt rows still prove about the envelopes that stamped a counter.
+
+    The envelope can be unreadable by the time this check wants it — retained
+    away, demoted, emptied — and then there is nothing left to read. What the
+    ingress proved about it when it arrived was written down: the verified
+    signature, the exact message its status named, and the route it was
+    addressed to. A counter stamped by a status Meta sent to somebody else is
+    accounted for by that row alone, so a permanent failure already proven
+    signed and route-proven in its own projection stays proven. One compact
+    statement, no payload, and the rows are matched to the source the counter
+    actually names: where that link is gone too, nothing is assumed and the
+    position waits.
+    """
+    wanted = sorted(set(sources))
+    if not wanted:
+        return {}
+    rows = await session.execute(
+        select(
+            Positive.whatsapp_event_id,
+            Positive.provider_message_id,
+            Positive.kind,
+            Positive.authenticity,
+            Positive.observed_sender_digest,
+            Positive.observed_recipient_digest,
+        )
+        .where(Positive.whatsapp_event_id.in_(wanted))
+        .limit(2 * MAX_HISTORICAL_FACTS)
+    )
+    proofs: dict[int, list[LocalProof]] = defaultdict(list)
+    for event_id, *fields in rows:
+        proofs[event_id].append(LocalProof(*fields))
+    return proofs
+
+
+def _locally_unrelated(proofs: dict[int, list[LocalProof]], source: int, kind: str, fact: Receipt) -> bool:
+    """The same verdict as :func:`_unrelated_positive`, from the stored row."""
+    found = False
+    for proof in proofs.get(source, ()):
+        if proof.message_id != fact.message_id or proof.kind not in ("delivered", "read"):
+            continue
+        if kind == "read" and proof.kind != "read":
+            continue
+        found = True
+        if proof.authenticity != INBOUND_AUTHENTICITY_SIGNED:
+            continue
+        if proof.sender in (None, fact.sender) and proof.recipient in (None, fact.recipient):
+            return False
+    return found
+
+
 class PrimaryEvidence(NamedTuple):
     route_proven: bool
     has_confirmed_receipt: bool
@@ -642,12 +796,19 @@ class PrimaryEvidence(NamedTuple):
             if stamp is not None:
                 yield kind, source if type(source) is int and 0 < source < 2**63 else None
 
-    def failure_is_confirmed(self, receipt: Receipt, events: dict[int, WhatsAppEvent]) -> bool:
+    def failure_is_confirmed(
+        self, receipt: Receipt, events: dict[int, WhatsAppEvent], proofs: dict[int, list[LocalProof]]
+    ) -> bool:
         return (
             self.route_proven
             and not self.has_confirmed_receipt
             and all(
-                source is not None and _unrelated_positive(events.get(source), kind, receipt)
+                source is not None
+                and (
+                    _unrelated_positive(events.get(source), kind, receipt)
+                    # The envelope is gone, but what it proved is not.
+                    or _locally_unrelated(proofs, source, kind, receipt)
+                )
                 for kind, source in self.marked_sources()
             )
         )
@@ -659,10 +820,10 @@ def _counter_sources(rows: dict, receipts: Collection[Receipt]) -> set[int]:
 
 
 async def verified_primary_failures(
-    session: AsyncSession, query: Select, sources: Select
+    session: AsyncSession, query: Select, sources: Select, confirmable: ColumnElement | None = None
 ) -> tuple[set[tuple[str, bool, int | None]], set[int]]:
     payloads = Payloads()
-    facts, complete = await _projection_rows(session, query, Failure, sources)
+    facts, complete = await _projection_rows(session, query, Failure, sources, confirmable)
     rows = {
         Receipt(*fields): (
             fact_id,
@@ -679,16 +840,31 @@ async def verified_primary_failures(
     # journal reads — so it is charged to the budget FIRST. Allocated the other
     # way round, 256 signed repeats of a temporary error on another message
     # left no read at all for a veto that was already independently proven.
-    await payloads.load(session, _counter_sources(rows, proven))
-    repeats = await _signed_repeats(session, [r for r, (_, signed, _) in rows.items() if not signed], payloads)
+    counters = _counter_sources(rows, proven)
+    await payloads.load(session, counters)
+    # A history whose own projection can never be confirmed is not worth the
+    # transfer either: the same question the projection sample asks, asked of
+    # the facts this journal lookup is actually about.
+    unprovable = {receipt.message_id for receipt in rows} - {
+        receipt.message_id
+        for receipt, (_, _, evidence) in rows.items()
+        if evidence.route_proven and not evidence.has_confirmed_receipt
+    }
+    repeats = await _signed_repeats(
+        session, [r for r, (_, signed, _) in rows.items() if not signed], payloads, unprovable
+    )
     repeats.exact |= proven
     # The same budget, and the same envelopes: one this check already read is
     # answered from the cache rather than fetched again.
-    await payloads.load(session, _counter_sources(rows, repeats.exact))
+    counters |= _counter_sources(rows, repeats.exact)
+    await payloads.load(session, counters)
+    # For a source envelope the inbox can no longer answer with, its own
+    # receipt row already carries the signature and route this read was for.
+    proofs = await _local_counter_proofs(session, counters)
     verified = set()
     for receipt in repeats.exact:
         evidence = rows[receipt][2]
-        confirmed = evidence.failure_is_confirmed(receipt, payloads.events)
+        confirmed = evidence.failure_is_confirmed(receipt, payloads.events, proofs)
         state = DELIVERY_FAILURE_MATCH_CONFIRMED if confirmed else DELIVERY_FAILURE_MATCH_UNPROVEN
         verified.add((state, evidence.route_proven, receipt.code))
     if not complete or repeats.incomplete_messages or repeats.uncertain or payloads.exhausted:

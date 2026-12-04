@@ -287,7 +287,9 @@ async def test_one_payload_budget_covers_the_whole_primary_failure_check(
         loaded.append(obj.id)
 
     def between_the_reads(connection, cursor, statement, params, context, many):
-        if "FROM whatsapp_events" in statement and "whatsapp_events.id IN" in statement:
+        # A payload read, not the compact identifier probe that checks whether
+        # an envelope nothing is charged for is still retained.
+        if "whatsapp_events.payload" in statement and "whatsapp_events.id IN" in statement:
             payload_reads.append(statement)
             if not retained and len(payload_reads) == 1:
                 connection.connection.dbapi_connection.run_async(lambda driver: retire(session_maker, delivery))
@@ -475,7 +477,7 @@ async def test_the_budget_is_allocated_over_the_unique_events_a_decision_needs(
         assert len(loaded) == len(set(loaded)) <= budget
 
 
-@pytest.mark.parametrize(("history", "expected"), [(255, PERMANENT), (256, UNCERTAIN)], ids=["fits", "one_over"])
+@pytest.mark.parametrize(("history", "expected"), [(256, PERMANENT), (257, UNCERTAIN)], ids=["fits", "one_over"])
 async def test_an_unsigned_failure_pays_for_its_repeat_and_for_its_counter_source(
     session_maker, monkeypatch, ui_client, history, expected
 ):
@@ -483,9 +485,14 @@ async def test_an_unsigned_failure_pays_for_its_repeat_and_for_its_counter_sourc
 
     Its signed repeat comes from the journal, and the unverified callback that
     stamped its delivered counter is not in that journal at all — so proving
-    what the counter was costs a read of its own. Both come out of the one
-    budget of 256 payloads: the decision is reached when they fit together, and
-    the position waits when the journal alone fills the limit.
+    what the counter was costs a read of its own. Those two are what the
+    decision needs, and they are what it is charged: the rest of this history
+    is signed envelopes that report nothing but `sent` on this message, which
+    belong to its SIZE and can answer none of its questions. Charging them as
+    well spent the budget on payloads with no answer in them, and a history
+    that exactly filled the limit then had nothing left for the one read its
+    own counter proof needed. The position waits when the history itself can no
+    longer be enumerated within the budget.
     """
     budget = historical_primary_failures.MAX_HISTORICAL_FACTS
     batch, carrier, sender = await authorize(session_maker)
@@ -506,4 +513,5 @@ async def test_an_unsigned_failure_pays_for_its_repeat_and_for_its_counter_sourc
     assert reads
     for loaded in reads:
         assert len(loaded) == len(set(loaded)) <= budget
-    assert max(len(loaded) for loaded in reads) == (history + 1 if expected == PERMANENT else history)
+    # The signed repeat and the envelope that stamped the counter. No more.
+    assert max(len(loaded) for loaded in reads) == (2 if expected == PERMANENT else 0)
