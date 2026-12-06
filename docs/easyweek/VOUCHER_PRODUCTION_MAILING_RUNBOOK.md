@@ -610,6 +610,45 @@ same operation** rather than offering a second freeze — if the page shows a st
 progress, that step is yours and it is already running. A freeze the executor
 refuses is reported as refused, with its reason, and creates nothing.
 
+### 6.2 When the voucher PRODUCT is what failed
+
+Preparing the freeze also re-reads the voucher product live and compares it with
+the approved contract. That check is about the product in EasyWeek, not about the
+people in the preview, and the page now answers accordingly.
+
+If the product check is the **only** thing that failed, and the server re-proved
+this exact list while building the plan — same composition digest, non-empty — the
+page says which voucher settings did not pass, **by field name**:
+
+> Проверку не прошли настройки ваучера: одноразовое списание (is_single_charge).
+> Список и сумма остаются проверенными, подтверждение фиксации недоступно.
+> Исправьте настройки ваучера в EasyWeek и нажмите «Проверить и зафиксировать»
+> снова — состав перепроверять не нужно.
+
+The names are the server's own; no observed value is shown, because the value
+belongs on EasyWeek's screen and not in a ticket. `services_count_vs_all_services_count`
+means the two service counts disagree with each other.
+
+If the product could not be read at all — EasyWeek unreachable, an unusable
+answer, unreadable counters — no setting is named, because none was shown to have
+failed:
+
+> Настройки ваучера не удалось проверить.
+
+In both cases the checked list and its total **stay checked**: nothing about the
+audience was called into question, so an operator fixing a product setting does
+not have to re-read thirty-odd recipients to get back to where they were. There is
+still nothing to confirm — a checked list is not an authorisation — and no
+approval, batch or operation is created. Correct the setting in EasyWeek, then
+press **«Проверить и зафиксировать»** again; the step is prepared from the list
+already on screen.
+
+The older protection is unchanged for everything else. A refusal that names any
+further reason, a list the server did not re-prove, and a digest that does not
+match the one on screen all mark the shown composition as no longer current and
+ask for a fresh check — a reason code cannot say whether the other reason was
+about the audience, so the page does not guess.
+
 ---
 
 ## 7. Operator: create, pay, deliver — three separate confirmations
@@ -1446,6 +1485,52 @@ The same EasyWeek product UUID, Julia Müller issuer, sender, Meta template
 forfeited remainder and provider-managed validity are unchanged. Account names
 are display labels, never identity proof: the configured canonical UUID must
 match the approved pin and occur exactly once in the branch's live account list.
+
+### 15.0 The live product check on this path: coverage, not 43 services
+
+On the **primary mailing path for schema `4`** the live product read is required
+to show full coverage, and the catalogue SIZE is no longer pinned:
+
+| Field | What the live check requires |
+| --- | --- |
+| `is_connected_all_services` | exactly `true` |
+| `services_count` | present, exact positive integer |
+| `all_services_count` | present, exact positive integer |
+| the two counts | equal to each other |
+
+Preview #48 is why. The server re-proved five recipients and €50, the live read
+said `is_connected_all_services=true` with `services_count=all_services_count=47`,
+and the pinned 43 of 27.09.2026 turned a grown catalogue into a refusal nothing an
+operator could do would clear. The gift voucher is valid against the **whole**
+catalogue, so the owner's rule is coverage; a branch that gained four services is
+the salon working, not a product somebody edited.
+
+Everything else still pins. A partial product refuses whatever the counts say, an
+absent or unreadable count is **unknown** rather than unlimited, a count of zero or
+a non-integer refuses, and every other frozen field — enabled, offline, single
+charge, issue price, nominal, validity, activation, branches, goods, product UUID
+— refuses on any difference. A product read that fails blocks the step.
+
+Three things this does **not** change:
+
+* **Schemas `1`–`3`.** The historical 15 EUR contract and the paid 10 EUR one keep
+  their pinned 43 of 43 exactly as canonical plan §45.1 states it, with their own
+  prices, accounts, bindings and recovery.
+* **The isolated owner test** of §15.3. It issues the same gift product through its
+  own path and keeps the pinned catalogue, so it still refuses a product
+  configuration the owner has not seen.
+* **Anything already signed.** The product contract's frozen facts still read 43 of
+  43 and still go into every schema `4` batch's signed product material, its
+  voucher MACs and its historical baseline label `2026-10-09-gift-10eur-43`. Only
+  the live comparison and the live fingerprint leave the pair out — which is also
+  what lets the catalogue change between preparing a step and executing it without
+  invalidating the plan. Where an approval no longer matches a freshly rebuilt
+  plan, it is refused as before and the operator confirms again in Ops.
+
+Canonical plan §46.1 adopts §45.1's product facts for schema `4`, 43 services
+included. This coverage rule is the one point where the live check for that schema
+departs from them; it requires a separate, additive owner amendment and does not
+rewrite §45.1 or any earlier decision.
 
 ### 15.1 Two amounts, not a discount or an accounting promise
 

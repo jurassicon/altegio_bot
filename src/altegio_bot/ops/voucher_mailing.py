@@ -1917,6 +1917,84 @@ function plannedComposition(offer) {
   return (snapshot && snapshot.composition) || null;
 }
 
+/* The voucher PRODUCT failed its live check, and nothing else did.
+ *
+ * Three things have to hold together, and each of them is load-bearing:
+ *
+ * * the product is the ONLY reason. A mixed refusal keeps the old protection —
+ *   one of the other reasons may well be about the audience, and a reason code
+ *   cannot say which;
+ * * the plan's own composition was PROVEN. The plan re-derives the audience live
+ *   while it builds itself, so this is the server's current verdict, not the one
+ *   the screen is showing;
+ * * its digest is a real one and is the one on screen. One member swapped for
+ *   another leaves the count and the money identical, so the digest is what can
+ *   say "the same list", and an absent or empty digest says nothing at all.
+ *
+ * The screen's own state is read too: this may leave a proven list proven, never
+ * promote a stale one back to usable. */
+function voucherSettingsAreTheOnlyRefusal(offer, codes) {
+  if (!Array.isArray(codes) || codes.length !== 1) return false;
+  if (codes[0] !== "voucher_production_baseline_drift") return false;
+  if (COMPOSITION === null || !COMPOSITION_FREEZABLE || COMPOSITION_STALE) return false;
+  const planned = plannedComposition(offer);
+  const shown = compositionDigest();
+  if (!planned || planned.composition_proven !== true) return false;
+  if (typeof planned.frozen_digest !== "string" || !/^[0-9a-f]{64}$/.test(planned.frozen_digest)) return false;
+  return typeof shown === "string" && shown === planned.frozen_digest;
+}
+
+/* WHICH voucher settings failed, by the server's own field names.
+ *
+ * Names only — the plan carries no observed values and this page must not invent
+ * any: an operator compares the named setting against EasyWeek's own screen. When
+ * the product could not be read at all there are no names to give, and saying
+ * "settings failed" would accuse a product nobody looked at, so that case says
+ * what actually happened instead. */
+function voucherSettingsRefusalText(offer) {
+  const plan = (offer && offer.plan) || null;
+  const snapshot = (plan && plan.snapshot) || null;
+  const baseline = (snapshot && snapshot.baseline) || null;
+  const fields = (baseline && Array.isArray(baseline.mismatched_fields)) ? baseline.mismatched_fields : [];
+  const tail = " Список и сумма остаются проверенными, подтверждение фиксации недоступно."
+    + " Исправьте настройки ваучера в EasyWeek и нажмите «Проверить и зафиксировать» снова —"
+    + " состав перепроверять не нужно.";
+  if (fields.length) {
+    return "Проверку не прошли настройки ваучера: " + fields.map(voucherFieldLabel).join(", ") + "." + tail;
+  }
+  return "Настройки ваучера не удалось проверить." + tail;
+}
+
+/* One safe field name, with a Russian gloss where there is one.
+ *
+ * The technical name is always kept: it is what goes into a ticket and what an
+ * administrator greps for, and a name this page does not recognise is shown as
+ * it came rather than dropped. */
+function voucherFieldLabel(name) {
+  const glossary = {
+    uuid: "идентификатор продукта",
+    is_enabled: "продукт включён",
+    is_online: "продажа онлайн",
+    is_single_charge: "одноразовое списание",
+    cost: "цена выпуска",
+    value: "номинал",
+    validity: "срок действия",
+    forces_activation: "обязательная активация",
+    activate_after: "отсрочка активации",
+    activate_at: "дата активации",
+    is_connected_all_branches: "все филиалы",
+    branches_count: "число подключённых филиалов",
+    all_branches_count: "общее число филиалов",
+    is_connected_all_services: "все услуги",
+    services_count: "число подключённых услуг",
+    all_services_count: "общее число услуг",
+    goods_count: "число товаров",
+    services_count_vs_all_services_count: "число услуг не совпадает с общим числом услуг"
+  };
+  const gloss = glossary[name];
+  return gloss ? gloss + " (" + name + ")" : String(name);
+}
+
 /* The composition on screen is no longer known to hold. Says so where the numbers
    are, not only in the alert area, because the numbers are what gets believed. */
 function markCompositionStale(text) {
@@ -2027,16 +2105,28 @@ function renderOffer(stage, result, options, epoch) {
   }
   if (!data.ready) {
     forgetOffer();
-    const reasons = (data.reasons || []).map(reasonLabel).join(", ");
+    const codes = data.reasons || [];
+    const reasons = codes.map(reasonLabel).join(", ");
     const text = reasons
       ? "Действие недоступно: " + reasons
       : "Действие недоступно.";
     if (stage === "freeze") {
-      /* A refused freeze plan says the audience was not re-proved as the operator
-         stated it — a miscount, an edited preview, an opt-out or an unreachable
-         EasyWeek. Which of those it was cannot be read off a reason code, so the
-         shown list stops counting as current and one press re-proves it. The
-         reviewed page instead ZEROED the list here, which looked like an answer. */
+      /* The one refusal that says nothing about the audience: the voucher PRODUCT
+         did not pass its live check. The server re-proved the composition while
+         building this very plan and published its digest, so when that digest is
+         the one on screen the list stays proven and the operator does not re-read
+         thirty-odd people to clear a setting in EasyWeek. Nothing is armed either
+         way — a proven list is not an authorisation. */
+      if (voucherSettingsAreTheOnlyRefusal(data, codes)) {
+        setAlert("warning", voucherSettingsRefusalText(data));
+        return;
+      }
+      /* Every other refused freeze plan says the audience was not re-proved as the
+         operator stated it — a miscount, an edited preview, an opt-out or an
+         unreachable EasyWeek. Which of those it was cannot be read off a reason
+         code, so the shown list stops counting as current and one press re-proves
+         it. The reviewed page instead ZEROED the list here, which looked like an
+         answer. */
       markCompositionStale(text + " Проверьте состав заново.");
     } else {
       setAlert("warning", text);

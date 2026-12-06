@@ -73,6 +73,7 @@ from altegio_bot.campaigns.easyweek_voucher_production.authorisation import (
 )
 from altegio_bot.campaigns.easyweek_voucher_production.baseline import (
     ProductionBaselineProof,
+    live_coverage_is_relational,
     prove_production_baseline,
 )
 from altegio_bot.campaigns.easyweek_voucher_production.composition import (
@@ -691,6 +692,11 @@ async def _baseline_now(
     for ITS stage — which is not the same answer everywhere: a refund stays
     available on a drifted template, because cleanup matters more than the
     tidiness of the configuration it is cleaning up after.
+
+    This is the primary mailing path, so it is where the free gift certificate's
+    coverage rule applies: on request schema ``4`` the catalogue SIZE is not
+    pinned and full coverage is proved relationally. Every other schema, and the
+    isolated owner test on its own path, keep the pinned literals.
     """
     try:
         payload = await order_reader.get_voucher_template(contract.template_uuid)
@@ -699,7 +705,11 @@ async def _baseline_now(
             ProductionBaselineProof(proven=False, baseline_version=contract.baseline_version),
             (BASELINE_DRIFT,),
         )
-    proof = prove_production_baseline(payload, contract=contract)
+    proof = prove_production_baseline(
+        payload,
+        contract=contract,
+        relational_service_coverage=live_coverage_is_relational(contract.request_schema_version),
+    )
     return proof, () if proof.proven else (BASELINE_DRIFT,)
 
 
