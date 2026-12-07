@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Final
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -500,7 +500,17 @@ async def _claim(
                         (EasyWeekVoucherChatwootNote.lease_expires_at.is_(None))
                         | (EasyWeekVoucherChatwootNote.lease_expires_at <= now),
                     )
-                    .order_by(EasyWeekVoucherChatwootNote.id.asc())
+                    # A note that still OWES a post comes before one that only
+                    # needs re-asking whether it is already there. Ordered by id
+                    # alone, an old ``unknown`` row kept its place at the head of
+                    # the queue every time its backoff elapsed, and a message
+                    # accepted since then waited behind a reconcile that cannot
+                    # post anything. The reconciles still run — they run whenever
+                    # nothing is owed a first attempt.
+                    .order_by(
+                        case((EasyWeekVoucherChatwootNote.status == VOUCHER_NOTE_UNKNOWN, 1), else_=0),
+                        EasyWeekVoucherChatwootNote.id.asc(),
+                    )
                     .limit(1)
                     .with_for_update(skip_locked=True)
                 )

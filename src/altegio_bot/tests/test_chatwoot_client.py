@@ -538,7 +538,9 @@ async def test_voucher_note_reopens_only_the_verified_existing_conversation(vouc
     assert not toggle.called
 
     discovery.mock(
-        return_value=httpx.Response(200, json={"payload": [{"id": 10, "inbox_id": 2, "status": "resolved"}]})
+        return_value=httpx.Response(
+            200, json={"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": 100}]}
+        )
     )
     for status, payload in (
         (503, {}),
@@ -556,6 +558,99 @@ async def test_voucher_note_reopens_only_the_verified_existing_conversation(vouc
     )
     assert await client.get_or_create_conversation(42) == 10
     assert len(toggle.calls) == 4
+    assert not create.called
+
+
+async def test_voucher_note_refuses_a_conversation_owned_by_another_contact(voucher_note_client) -> None:
+    """A thread that says it belongs to somebody else is never opened or posted into.
+
+    The owner is checked on BOTH halves: the listing this client asked for one
+    contact, and the answer to its own create request. A private note in the
+    wrong customer's thread would show one customer the offer sent to another,
+    so a stated owner that disagrees refuses — and neither the reopen nor the
+    create is attempted after it.
+    """
+    client, router = voucher_note_client
+    discovery = router.get("/contacts/42/conversations")
+    create = router.post("/conversations")
+    toggle = router.post("/conversations/10/toggle_status")
+
+    # Half one: the listing. An open thread, a closed one, a contradictory
+    # payload and an unreadable owner all refuse.
+    for payload in (
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "open", "contact_id": 43}]},
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "open", "meta": {"sender": {"id": 43}}}]},
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": 100, "contact_id": 43}]},
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "open", "contact_id": 42, "meta": {"sender": {"id": 43}}}]},
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "open", "contact_id": 0}]},
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "open", "meta": {"sender": 43}}]},
+    ):
+        discovery.mock(return_value=httpx.Response(200, json=payload))
+        with pytest.raises(ValueError):
+            await client.get_or_create_conversation(42)
+    assert not toggle.called and not create.called
+
+    # The same payloads naming THIS contact are accepted, by both spellings.
+    for payload, expected in (
+        ({"payload": [{"id": 10, "inbox_id": 2, "status": "open", "contact_id": 42}]}, 10),
+        ({"payload": [{"id": 11, "inbox_id": 2, "status": "open", "meta": {"sender": {"id": 42}}}]}, 11),
+    ):
+        discovery.mock(return_value=httpx.Response(200, json=payload))
+        assert await client.get_or_create_conversation(42) == expected
+
+    # Half two: the create answer. A confirmed conversation that names another
+    # contact is a contradiction, not a usable thread.
+    discovery.mock(return_value=httpx.Response(200, json={"payload": []}))
+    create.mock(return_value=httpx.Response(201, json={"id": 22, "inbox_id": 2, "status": "open", "contact_id": 43}))
+    with pytest.raises(ValueError):
+        await client.get_or_create_conversation(42)
+    create.mock(
+        return_value=httpx.Response(
+            201, json={"id": 22, "inbox_id": 2, "status": "open", "meta": {"sender": {"id": 43}}}
+        )
+    )
+    with pytest.raises(ValueError):
+        await client.get_or_create_conversation(42)
+    create.mock(return_value=httpx.Response(201, json={"id": 22, "inbox_id": 2, "status": "open", "contact_id": 42}))
+    assert await client.get_or_create_conversation(42) == 22
+
+
+async def test_voucher_note_needs_a_usable_time_to_pick_the_last_closed_conversation(voucher_note_client) -> None:
+    """ "The most recent closed thread" is only a choice when there is a time.
+
+    An absent time used to read as zero, which made an undated conversation the
+    newest one whenever it was the only candidate — a reopen decided by a field
+    Chatwoot never sent. Now it refuses, and nothing is reopened or created.
+    """
+    client, router = voucher_note_client
+    discovery = router.get("/contacts/42/conversations")
+    create = router.post("/conversations")
+    toggle = router.post("/conversations/10/toggle_status").mock(
+        return_value=httpx.Response(
+            200, json={"payload": {"success": True, "current_status": "open", "conversation_id": 10}}
+        )
+    )
+    for payload in (
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved"}]},
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": None}]},
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": ""}]},
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": 0}]},
+        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": "not-a-time"}]},
+    ):
+        discovery.mock(return_value=httpx.Response(200, json=payload))
+        with pytest.raises(ValueError):
+            await client.get_or_create_conversation(42)
+    assert not toggle.called and not create.called
+
+    # A usable time is still accepted, in both of the shapes Chatwoot sends.
+    for created_at in (100, "2026-12-01T09:00:00Z"):
+        discovery.mock(
+            return_value=httpx.Response(
+                200, json={"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": created_at}]}
+            )
+        )
+        assert await client.get_or_create_conversation(42) == 10
+    assert toggle.call_count == 2
     assert not create.called
 
 
@@ -582,6 +677,62 @@ async def test_voucher_note_contact_search_must_prove_absence_before_creating(vo
     assert create.call_count == 1
 
 
+async def test_voucher_note_contact_creation_needs_a_proven_complete_first_page(voucher_note_client) -> None:
+    """§48.4: a contact is only created once the search proved it found everything.
+
+    Three answers that used to allow a create and must not: one with no
+    ``meta`` at all — absence of a statement is not a statement of absence —
+    one that describes a later page, whose end says nothing about the matches
+    before it, and one that states neither "no more" nor a count agreeing with
+    what it returned. The ordinary proven-empty search still creates.
+    """
+    client, router = voucher_note_client
+    phone = "+490000000987"
+    search = router.get("/contacts/search")
+    create = router.post("/contacts").mock(return_value=httpx.Response(201, json={}))
+
+    for data in (
+        {"payload": []},
+        {"payload": [], "meta": None},
+        {"payload": [], "meta": []},
+        {"payload": [], "meta": {"count": 0, "current_page": 2}},
+        {"payload": [], "meta": {"has_more": False, "current_page": "2"}},
+        {"payload": [], "meta": {"total_count": 3}},
+    ):
+        search.mock(return_value=httpx.Response(200, json=data))
+        with pytest.raises(ValueError):
+            await client.get_or_create_contact(phone)
+    assert not create.called
+
+    # And the two shapes that DO prove it: an explicit "no more", and a count
+    # that agrees with the page — on the first page in both cases.
+    create.mock(return_value=httpx.Response(201, json={"id": 4, "phone_number": phone}))
+    for data in (
+        {"payload": [], "meta": {"has_more": False, "current_page": 1}},
+        {"payload": [], "meta": {"count": 0, "current_page": "1"}},
+        {"payload": [], "meta": {"total_count": 0}},
+    ):
+        search.mock(return_value=httpx.Response(200, json=data))
+        assert await client.get_or_create_contact(phone) == 4
+    assert create.call_count == 3
+
+    # The proof is about CREATING. A search that found this customer's exact
+    # card needs none of it — there is nothing to conclude from absence — while
+    # a STATED incompleteness or later page still refuses, because either says
+    # a second card for the same number may be on a page nobody read.
+    search.mock(return_value=httpx.Response(200, json={"payload": [{"id": 9, "phone_number": phone}]}))
+    assert await client.get_or_create_contact(phone) == 9
+    for data in (
+        {"payload": [{"id": 9, "phone_number": phone}], "meta": {"has_more": True}},
+        {"payload": [{"id": 9, "phone_number": phone}], "meta": {"current_page": 2}},
+        {"payload": [{"id": 9, "phone_number": phone}], "meta": {"count": 4}},
+    ):
+        search.mock(return_value=httpx.Response(200, json=data))
+        with pytest.raises(ValueError):
+            await client.get_or_create_contact(phone)
+    assert create.call_count == 3
+
+
 async def test_voucher_note_route_failures_do_not_log_provider_payload(voucher_note_client, caplog) -> None:
     client, router = voucher_note_client
     marker = "SYNTHETIC-PRIVATE-PROVIDER-REPLY"
@@ -589,7 +740,9 @@ async def test_voucher_note_route_failures_do_not_log_provider_payload(voucher_n
         ("/contacts/search", "/contacts", client.get_or_create_contact, "+490000000987"),
         ("/contacts/42/conversations", "/conversations", client.get_or_create_conversation, 42),
     ):
-        router.get(search).mock(return_value=httpx.Response(200, json={"payload": []}))
+        router.get(search).mock(
+            return_value=httpx.Response(200, json={"payload": [], "meta": {"has_more": False, "current_page": 1}})
+        )
         router.post(create).mock(return_value=httpx.Response(422, json={"error": marker}))
         with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError) as exc:
             await operation(argument)

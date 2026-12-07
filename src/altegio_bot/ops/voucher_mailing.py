@@ -1566,6 +1566,12 @@ async def page_unified(request: Request, preview_run_id: int | None = None) -> s
     # A pre-FREEZE refusal or expiry can be authorised again on the same preview.
     # An operator STOP is final. Once frozen, recovery belongs to the batch.
     workflow_locked = chain is not None and (chain.running or chain.halted_reason == STOP_TERMINAL)
+    # §48.2. A chain that is already running can be stopped NOW: the control is
+    # rendered available rather than waiting for the first successful poll,
+    # because the moment an operator most needs it is the moment the status
+    # endpoint is the thing that is failing.
+    chain_running_id = int(chain.id) if chain is not None and chain.running else None
+    chain_stoppable = chain_running_id is not None or batch_id is not None
     launch_block = (
         ""
         if preview_run_id is None or batch_id is not None
@@ -1621,7 +1627,7 @@ async def page_unified(request: Request, preview_run_id: int | None = None) -> s
   </div>
 </div>
 {launch_block}
-<div id="progress-panel" class="d-none">
+<div id="progress-panel" class="{"" if chain_stoppable else "d-none"}">
   <h2 class="h5 mt-4">Прогресс</h2>
   <div id="stop-banner"></div>
   <div id="chain-progress"></div>
@@ -1630,7 +1636,8 @@ async def page_unified(request: Request, preview_run_id: int | None = None) -> s
   <div id="delivery-panel"></div>
   <div id="copy-panel"></div>
   <div class="d-flex gap-2 flex-wrap my-3" id="chain-controls">
-    <button id="btn-stop" class="btn btn-warning btn-sm d-none" onclick="stopUnified()">
+    <button id="btn-stop" class="btn btn-warning btn-sm{"" if chain_stoppable else " d-none"}"
+            onclick="stopUnified()">
       Остановить рассылку окончательно…
     </button>
     <button id="btn-reconcile" class="btn btn-outline-secondary btn-sm d-none" onclick="reconcile(refreshUnified)">
@@ -1653,6 +1660,8 @@ const STOP_IS_TERMINAL = true;
 const COMPOSITION_BROWSER_WAIT_SECONDS = {dispatch_module.composition_browser_wait_seconds()};
 const FOLLOWUP_READY = {json.dumps(followup_ready)};
 const INITIAL_WORKFLOW_LOCKED = {json.dumps(workflow_locked)};
+const INITIAL_STOP_AVAILABLE = {json.dumps(chain_stoppable)};
+const INITIAL_CHAIN_ID = {chain_running_id if chain_running_id is not None else "null"};
 const CHAIN_STOP_TERMINAL = {json.dumps(STOP_TERMINAL)};
 const CHAIN_DATABASE_UNAVAILABLE = {json.dumps(DATABASE_UNAVAILABLE)};
 const CAMPAIGN_COMPANY_ID = {production_runner.KARLSRUHE_COMPANY_ID};
@@ -3594,6 +3603,9 @@ async function refreshStatus() {
 /* Not "nothing is happening" and not "the mailing is empty": the current state is
    unknown, the last known one is still on screen, and the page keeps asking. */
 function renderStatusUnavailable() {
+  /* The state is unknown, the last known one stays on screen — and anything
+     this page already knows it can stop stays stoppable. */
+  if (typeof applyStopAvailability === "function") applyStopAvailability(null);
   const area = document.getElementById("status-health");
   if (!area) return;
   area.innerHTML = '<div class="alert alert-warning" id="status-unavailable">' +
@@ -3757,6 +3769,11 @@ function rememberPendingLaunch(request) {
   }
 }
 
+/* The follow-up answer's own draft keys. Named once: the capture, the
+   carry-over and the clearing in ``createPreview`` all have to agree about
+   what exactly is migrated. */
+const FOLLOWUP_DRAFT_KEYS = ["followup-mode", "followup-start", "followup-end"];
+
 /* The operator's follow-up answer, or null when they have not given one.
 
    Three states and not two: null is "not answered yet", {mode: "off"} is
@@ -3912,6 +3929,53 @@ let CHAIN_STATE = null;
 let AWAITING_WORKFLOW_STATE = INITIAL_WORKFLOW_LOCKED;
 let PENDING_LAUNCH = PREVIEW_RUN_ID === null ? null : pendingLaunchFromStorage();
 let STOP_IN_FLIGHT = false;
+/* Whether this page knows an id it could stop. STICKY on purpose: once a
+   running chain or a batch has been seen, an unreadable status read must not
+   take the control away — a 503 from the status endpoint is exactly when an
+   operator reaches for STOP, and the stop endpoint is a different write that
+   does not depend on it. It is only ever set to true. */
+let STOP_AVAILABLE = INITIAL_STOP_AVAILABLE;
+
+/* Which chain this page could stop right now, or null.
+
+   It does NOT wait for a poll. The page is rendered knowing whether a chain is
+   running and which one, because offering a control that silently does nothing
+   until the first status answer lands is worse than not offering it: the
+   operator presses it and no request leaves the browser. Once a status answer
+   HAS arrived it is the better authority, including for saying the chain has
+   finished. */
+function stoppableChainId() {
+  if (CHAIN_STATE !== null) {
+    return CHAIN_STATE.status === "running" ? CHAIN_STATE.workflow_id : null;
+  }
+  return INITIAL_CHAIN_ID;
+}
+
+/* Show the control while there is something to stop. Called from the status
+   success path with ``known``, from the unreadable path without it, and once at
+   start-up, so all three agree.
+
+   ``known`` is the whole distinction. A PROVEN finished chain with no batch has
+   nothing left to stop, so the control goes away. An unreadable status proves
+   nothing of the sort, so it leaves whatever was last shown exactly where it
+   was — that read failing is precisely when an operator reaches for STOP. */
+function applyStopAvailability(stopActive, known = false) {
+  if (stoppableChainId() !== null || BATCH_ID !== null) STOP_AVAILABLE = true;
+  else if (known || CHAIN_STATE !== null) STOP_AVAILABLE = false;
+  const button = document.getElementById("btn-stop");
+  if (!STOP_AVAILABLE) {
+    if (button) button.classList.add("d-none");
+    return;
+  }
+  const panel = document.getElementById("progress-panel");
+  if (panel) panel.classList.remove("d-none");
+  if (!button) return;
+  button.classList.remove("d-none");
+  /* Disabled only on a KNOWN active stop. An unreadable status says nothing
+     about whether one is in force, so it leaves the button pressable — and a
+     second request for the same stop is idempotent by design. */
+  button.disabled = STOP_IN_FLIGHT || stopActive === true;
+}
 let STATUS_SEQUENCE = 0;
 
 function chainLocked() {
@@ -3992,16 +4056,24 @@ async function launchChain() {
 
 async function stopUnified() {
   if (STOP_IN_FLIGHT) return;
-  if (CHAIN_STATE?.status !== "running") return stopBatch(refreshUnified);
+  /* The chain this page can stop, from the server's own render when no status
+     answer has arrived yet. Reading it off CHAIN_STATE alone meant that a page
+     opened while a chain was running — or one whose status read was failing —
+     fell through to the batch path, which returns at once because there is no
+     batch, and the press sent nothing at all. */
+  const workflowId = stoppableChainId();
+  if (workflowId === null) return stopBatch(refreshUnified);
   const confirmed = BATCH_ID === null
-    ? window.confirm("Остановить рассылку окончательно? Уже начатая фиксация может завершиться,"
-      + " после неё выпуск, оплата и отправка не начнутся.")
+    ? window.confirm("Остановить рассылку окончательно?\n\n"
+      + "Уже начатая стадия может завершиться, и запрос, уже отправленный в EasyWeek или Meta,"
+      + " может завершиться успешно — его фактический исход будет показан."
+      + " После остановки выпуск, оплата и отправка этой партии не начнутся и не возобновятся.\n\n"
+      + "Останутся доступны: чтение состояния, webhooks доставки и сверка.")
     : confirmTerminalStop();
   if (!confirmed) return;
   const button = document.getElementById("btn-stop");
   if (button) button.disabled = true;
   STOP_IN_FLIGHT = true;
-  const workflowId = CHAIN_STATE.workflow_id;
   const result = await postJson("/ops/voucher-mailings/api/chain/stop", {workflow_id: workflowId});
   const data = result.data || {};
   if (result.undecided || (data.accepted === true && data.workflow?.workflow_id !== workflowId)) {
@@ -4036,6 +4108,11 @@ async function createPreview() {
   }
   if (button) button.disabled = true;
   if (status) status.innerHTML = escapeHtml("Создаю preview — это читает EasyWeek и может занять минуту…");
+  /* The follow-up answer as it stands NOW, captured before the request goes
+     out. It is what will be carried over to the new preview, and it is what
+     this tab is allowed to clear afterwards — see below. */
+  const captured = {};
+  for (const name of FOLLOWUP_DRAFT_KEYS) captured[name] = readDraft(name);
   let response = null;
   try {
     response = await fetch("/ops/campaigns/new-clients/preview", {
@@ -4069,12 +4146,14 @@ async function createPreview() {
       escapeHtml("Preview не создан. Проверьте период и готовность филиала.") + "</span>";
     return;
   }
-  const selected = document.querySelector('input[name="followup-mode"]:checked');
-  writeDraft("followup-mode", selected?.value || null, data.id);
-  writeDraft("followup-start", document.getElementById("followup-start").value || null, data.id);
-  writeDraft("followup-end", document.getElementById("followup-end").value || null, data.id);
-  for (const name of ["followup-mode", "followup-start", "followup-end"]) {
-    writeDraft(name, null);
+  for (const name of FOLLOWUP_DRAFT_KEYS) {
+    writeDraft(name, captured[name], data.id);
+    /* Clear ONLY the version that was carried over. The pre-preview draft is
+       shared by every tab on this page, so a second tab editing the answer
+       while this request was in flight has already replaced it — and wiping
+       the key wholesale threw that newer edit away. A value that no longer
+       matches what was migrated belongs to that other tab and stays. */
+    if (readDraft(name) === captured[name]) writeDraft(name, null);
   }
   window.location.href = "/ops/voucher-mailings/unified?preview_run_id=" + encodeURIComponent(data.id);
 }
@@ -4268,13 +4347,9 @@ async function refreshUnified() {
   renderChainProgress(CHAIN_STATE);
   renderFollowupProgress(state);
   renderCopyState(state);
-  const stop = document.getElementById("btn-stop");
   const reconcileButton = document.getElementById("btn-reconcile");
   const scoped = BATCH_ID !== null;
-  if (stop) {
-    stop.classList.toggle("d-none", !scoped && CHAIN_STATE?.status !== "running");
-    stop.disabled = STOP_IN_FLIGHT || Boolean(state.stop_active);
-  }
+  applyStopAvailability(Boolean(state.stop_active), true);
   if (reconcileButton) reconcileButton.classList.toggle("d-none", !scoped);
   const detail = document.getElementById("batch-detail");
   if (detail) {
@@ -4297,6 +4372,7 @@ async function refreshUnified() {
 function startUnifiedPage() {
   restoreDrafts();
   followupChanged();
+  applyStopAvailability(null);
   if (PREVIEW_RUN_ID === null) return;
   const edit = document.getElementById("edit-composition");
   if (edit) edit.href = "/ops/campaigns/new-clients?from_preview=" + encodeURIComponent(PREVIEW_RUN_ID);

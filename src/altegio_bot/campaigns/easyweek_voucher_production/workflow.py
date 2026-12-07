@@ -450,6 +450,19 @@ async def confirmation_reason(
         return CHAIN_IN_FLIGHT if active is not None else None
     if linked.workflow_id != workflow_id or linked.stage != approval.stage:
         return CHAIN_DERIVED_STAGE
+    if approval.status == "consumed":
+        # The same rule the manual branch above already applies, and for the
+        # same reason: RETRIEVING the operation this approval already became is
+        # a statement about the past, not a new authorisation. A second
+        # executor holding a stale snapshot asks for exactly that, and gating
+        # it on the parent's PRESENT state is how a chain ended up halted over
+        # a stage that had in fact succeeded — including over its own 30-minute
+        # horizon, which had legitimately passed by then.
+        #
+        # Nothing is widened: a PENDING derived approval still goes through
+        # every check below, so STOP, the expiry and the composition still
+        # decide whether a stage may START.
+        return None
     parent = await session.get(EasyWeekVoucherMailingWorkflow, workflow_id, with_for_update=True)
     if parent is None:
         return CHAIN_DERIVED_STAGE
@@ -1547,6 +1560,25 @@ async def _consume(
         operation_id=outcome.operation.id,
         detail={"workflow_id": chain.id, "derived": True},
     )
+    if not outcome.created:
+        # Somebody else already spent this approval — the other executor, or
+        # this one before a crash. What came back is THAT operation and the
+        # batch bound atomically with it, which is the current truth and may
+        # already be finished. So this pass states what it found and decides
+        # nothing: the next pass reads the chain afresh and advances from the
+        # real state instead of from the snapshot this one started with.
+        logger.info(
+            "voucher mailing chain %s found stage=%s already queued as operation=%s",
+            chain.id,
+            approval.stage,
+            outcome.operation.id,
+        )
+        return ChainStep(
+            workflow_id=chain.id,
+            action="in_flight",
+            stage=approval.stage,
+            reasons=tuple(outcome.reasons),
+        )
     logger.info(
         "voucher mailing chain %s derived stage=%s approval=%s operation=%s",
         chain.id,

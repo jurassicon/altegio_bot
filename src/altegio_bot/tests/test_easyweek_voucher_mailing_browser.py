@@ -5557,3 +5557,158 @@ async def test_two_unified_tabs_pressing_the_button_launch_one_chain(
         assert len(list((await db.scalars(select(EasyWeekVoucherProductionBatch))).all())) == 1
     assert_no_page_errors(page)
     assert_no_page_errors(second)
+
+
+async def test_stop_is_offered_from_the_launch_on_and_survives_an_unreadable_status(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    """Review scenario 2: STOP is there when it is needed — and it WORKS there.
+
+    The moments an operator has to be able to stop and previously could not:
+    immediately after the confirmed launch, on reopening a page whose chain is
+    already running, and while the status read is failing — which is exactly
+    when they reach for it, and when a lost answer makes them press again.
+
+    The status endpoint is blocked for the whole second half, so no poll can
+    ever populate the page's idea of the chain. A control that only became
+    functional once a poll had landed would send nothing here, which is the
+    defect this asserts against: the POST has to leave the browser.
+    """
+    count = 1
+    run_id, reader = await _unified_reader(session_maker, count=count)
+    transports.use(reader=reader)
+    path = f"/ops/voucher-mailings/unified?preview_run_id={run_id}"
+    await page.goto(path)
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    await page.wait_for_selector("#btn-chain-launch:not([disabled])")
+    assert await page.is_hidden("#btn-stop")
+
+    # 1. Straight after the confirmed launch, with no batch in existence yet.
+    await page.click("#btn-chain-launch")
+    await page.wait_for_selector("#chain-state")
+    await page.wait_for_selector("#btn-stop:not(.d-none)")
+    assert await page.is_enabled("#btn-stop")
+
+    # The warning names what a stop does NOT undo, and declining sends nothing.
+    messages: list[str] = []
+
+    def decline(dialog):
+        messages.append(dialog.message)
+        return asyncio.ensure_future(dialog.dismiss())
+
+    page.once("dialog", decline)
+    await page.click("#btn-stop")
+    assert messages and "может завершиться успешно" in messages[0]
+    assert "EasyWeek" in messages[0] and "Meta" in messages[0]
+
+    # 2. Reopened with the status read failing for good, so the page never
+    #    learns the chain from a poll — only from its own render.
+    stops: list[object] = []
+
+    async def status_unreadable(route):
+        await route.fulfill(status=503, json={"status_known": False, "reasons": ["x"]})
+
+    async def lose_the_first_stop(route):
+        stops.append(route.request.post_data_json)
+        if len(stops) == 1:
+            await route.fulfill(status=502, body="gateway error")
+        else:
+            await route.continue_()
+
+    await page.context.route("**/voucher-mailings/api/status**", status_unreadable)
+    await page.context.route("**/voucher-mailings/api/chain/stop", lose_the_first_stop)
+    await page.goto(path)
+    await page.wait_for_selector("#status-unavailable")
+    assert await page.is_visible("#btn-stop")
+    assert await page.is_enabled("#btn-stop")
+
+    # 3. The press reaches the server even though no status answer ever did —
+    #    and the lost answer leaves it pressable for the repeat.
+    page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+    async with page.expect_response("**/voucher-mailings/api/chain/stop"):
+        await page.click("#btn-stop")
+    await page.wait_for_selector("#btn-stop:not([disabled])")
+    page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+    async with page.expect_response("**/voucher-mailings/api/chain/stop") as second:
+        await page.click("#btn-stop")
+    assert (await second.value).ok
+    assert len(stops) == 2 and stops[0] == stops[1]
+    assert stops[0]["workflow_id"] > 0
+
+    # The same chain, stopped once — the repeat did not make a second one.
+    async with session_maker() as db:
+        chains = list((await db.scalars(select(EasyWeekVoucherMailingWorkflow))).all())
+    assert len(chains) == 1
+    assert chains[0].status == "halted"
+    assert int(chains[0].id) == stops[0]["workflow_id"]
+    assert not (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists
+    assert_no_page_errors(page)
+
+
+async def test_a_second_tabs_newer_follow_up_edit_survives_the_first_tabs_preview_creation(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    """Review scenario 5: carrying a draft over clears only the carried version.
+
+    Two tabs share the pre-preview draft. The first tab creates a preview; while
+    its request is in flight the second tab changes the answer. Carrying the
+    first tab's version over to the new preview must not wipe the second tab's
+    newer edit, which it still needs for its own preview.
+    """
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    release = asyncio.Event()
+
+    async def hold_then_answer(route):
+        await release.wait()
+        await route.fulfill(status=200, json={"id": run_id})
+
+    await page.context.route("**/ops/campaigns/new-clients/preview", hold_then_answer)
+
+    second = watch_for_errors(await page.context.new_page())
+    for tab in (page, second):
+        await tab.goto("/ops/voucher-mailings/unified")
+        await tab.wait_for_selector("#followup-off")
+
+    # The first tab's answer, then its create request — which is held open.
+    await page.check("#followup-unread")
+    await page.fill("#followup-start", "7")
+    await page.fill("#followup-end", "10")
+    await page.fill("#period-first", "2026-09-01")
+    await page.fill("#period-last", "2026-09-30")
+    creating = asyncio.ensure_future(page.click("#btn-create-preview"))
+    await page.wait_for_selector("#btn-create-preview[disabled]")
+
+    # The second tab changes the shared answer while that request is in flight.
+    await second.check("#followup-any")
+    await second.fill("#followup-start", "3")
+    await second.fill("#followup-end", "5")
+    assert await second.evaluate("() => window.localStorage.getItem('voucher-chain:new:followup-mode')") == (
+        "delivered_unread_or_read"
+    )
+
+    release.set()
+    await creating
+    await page.wait_for_url(f"**preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+
+    # The first tab's version reached the new preview's own draft...
+    assert await page.evaluate(f"() => window.localStorage.getItem('voucher-chain:{run_id}:followup-mode')") == (
+        "delivered_unread"
+    )
+    assert await page.is_checked("#followup-unread")
+    assert await page.input_value("#followup-start") == "7"
+
+    # ...and the second tab's newer edit is still there, in the shared draft
+    # and on its own screen after a reload.
+    assert await second.evaluate("() => window.localStorage.getItem('voucher-chain:new:followup-mode')") == (
+        "delivered_unread_or_read"
+    )
+    await second.reload()
+    await second.wait_for_selector("#followup-any")
+    assert await second.is_checked("#followup-any")
+    assert await second.input_value("#followup-start") == "3"
+    assert await second.input_value("#followup-end") == "5"
+    assert_no_page_errors(page)
+    assert_no_page_errors(second)

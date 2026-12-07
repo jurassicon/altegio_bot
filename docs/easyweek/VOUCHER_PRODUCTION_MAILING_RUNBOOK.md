@@ -2785,6 +2785,47 @@ Failed or ambiguous lookups cannot cause it to create a conversation.
 The voucher path logs the status of Chatwoot failures without the provider
 response body.
 
+### 20.4.1 What the strict note route refuses, and why
+
+The voucher note path reads Chatwoot more strictly than the general mirror,
+because a note in the wrong thread shows one customer the offer sent to
+another. It refuses, posts nothing and leaves the copy state unposted when:
+
+* a conversation states an owner that is not the contact the search found —
+  checked both in the listing read and in the answer to its own create request;
+* the most recent closed thread has no usable `created_at`. "The newest closed
+  one" is only a choice when there is a time to compare; an absent time used to
+  read as zero and silently won that comparison;
+* a contact search has not PROVEN it found every match on the first page. The
+  proof is needed only to conclude absence, i.e. before creating a contact: an
+  answer with no metadata, or one describing a later page, no longer allows a
+  create. An answer that found the customer's exact card needs no such proof,
+  while a stated incompleteness still refuses because a second card for the same
+  number may sit on a page nobody read.
+
+None of this touches the other Chatwoot callers: the general outbound mirror
+keeps its previous, more forgiving reads.
+
+Copy work is queued so that a note which still owes a first post goes before a
+note that only needs re-asking whether it is already there. The durable backoff
+and the read-only reconciliation after an ambiguous POST are unchanged.
+
+### 20.4.2 Stopping while the status read is failing
+
+STOP is offered from the confirmed launch onwards, including on a page reopened
+while the chain is already running, and it stays available when the status
+endpoint is failing — that is exactly the moment an operator reaches for it, and
+the stop is a different write that does not depend on that read. Pressing it
+twice is safe. The warning says what a stop does not undo: a stage already
+started may finish, and a request already sent to EasyWeek or Meta may complete
+successfully, with its actual outcome shown afterwards.
+
+A second executor that replays a stage which had already finished gets that same
+operation and its atomically bound batch back, and the chain is NOT halted over
+it — retrieving what already happened is a statement about the past. Whether the
+NEXT stage may start is still decided by STOP, the unchanged 30-minute horizon
+and the composition, on the ordinary pass.
+
 ### 20.5 Administrator: Compose topology
 
 The dedicated voucher executor now calls the Chatwoot API, so it belongs on the

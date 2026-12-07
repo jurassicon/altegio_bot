@@ -22,7 +22,7 @@ executor both get the fake, and neither can quietly reach a real API.
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -37,6 +37,7 @@ from altegio_bot.campaigns.easyweek_voucher_production import operations as oper
 from altegio_bot.campaigns.easyweek_voucher_production import runner as runner_module
 from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
 from altegio_bot.campaigns.easyweek_voucher_production.identity import (
+    APPROVAL_ALREADY_CONSUMED,
     APPROVAL_COUNT_UNCONFIRMED,
     COMPOSITION_DRIFTED,
     PLAN_EXPIRED,
@@ -65,6 +66,7 @@ from altegio_bot.models.models import (
     EasyWeekVoucherProductionApproval,
     EasyWeekVoucherProductionBatch,
     EasyWeekVoucherProductionBatchItem,
+    EasyWeekVoucherProductionOperation,
     MessageTemplate,
     WhatsAppSender,
 )
@@ -86,6 +88,7 @@ from altegio_bot.tests.easyweek_voucher_production_fixtures import (
     seed_production_preview,
     unknown_outcome,
 )
+from altegio_bot.utils import utcnow
 from altegio_bot.workers import easyweek_voucher_production_worker as worker_module
 
 LAUNCH_URL = "/ops/voucher-mailings/api/chain/launch"
@@ -1666,3 +1669,259 @@ def test_the_follow_up_choice_is_explicit_by_construction() -> None:
         workflow_module.ChainFollowup(mode="delivered_unread", start_days=10, end_days=7)
     with pytest.raises(ValueError):
         workflow_module.ChainFollowup(mode="off", start_days=7, end_days=10)
+
+
+async def _seed_chain_owned_batch(session_maker) -> tuple[int, int]:
+    """One frozen batch a completed chain owns, written directly.
+
+    Only the OWNERSHIP fact is needed by the queue test below, so the chain is
+    recorded as the launch endpoint would have left it rather than by walking
+    the whole primary path again.
+    """
+    from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import seed_ready_batch
+
+    batch_id = await seed_ready_batch(session_maker, slots=[{"state": "delivered"}])
+    return batch_id, await _bind_chain_to(session_maker, batch_id=batch_id)
+
+
+async def test_a_stale_second_executor_replays_the_finished_freeze_without_halting(
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports
+):
+    """Review scenario 3: the same operation and its batch, recognised — not a halt.
+
+    Two executors, and the ordering that matters: B reads the chain and sees a
+    derived FREEZE with no operation yet, A spends that very approval and runs
+    it to completion with the batch bound atomically, and only then does B get
+    to its own consume. What B asks for is the operation that approval already
+    became, which is a statement about the past — so it must come back, not be
+    refused because the parent has moved on since. The chain stays running and
+    advances to CREATE from the real state.
+
+    STOP, the expiry and the composition are untouched by this: they still
+    decide whether a stage may START, which the next assertions exercise.
+    """
+    count = 1
+    run_id, reader = await _seed(session_maker, count=count)
+    transports.use(reader=reader)
+    view = await _check(ui_client, run_id)
+    assert (await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"}))[0] == 200
+
+    stale = await _chain(session_maker, run_id)
+    assert stale is not None and stale.batch_id is None
+
+    # A derives the FREEZE and runs it. The batch is created and bound.
+    transports.use(reader=reader)
+    assert [step.action for step in await workflow_module.advance(session_maker, transports=transports)] == ["derived"]
+    frozen = await worker_module.run_once(session_maker, owner="executor-a")
+    assert frozen is not None and frozen.status == "completed" and frozen.batch_id is not None
+    bound = await _chain(session_maker, run_id)
+    assert bound is not None and bound.batch_id == frozen.batch_id
+
+    derived = await workflow_module.derived_approvals(session_maker, workflow_id=stale.id)
+    assert [entry[0] for entry in derived] == ["freeze"]
+    approval = await operations_module.load_approval(session_maker, approval_id=derived[0][1])
+    assert approval is not None
+
+    # B's continuation, with the snapshot it started from. The approval is
+    # already consumed and its operation already finished.
+    step = await workflow_module._consume(session_maker, chain=stale, approval=approval, now=utcnow())
+    assert step.action == "in_flight"
+    assert step.reasons == (APPROVAL_ALREADY_CONSUMED,)
+
+    # No second operation, no second batch, and the chain is NOT halted.
+    still = await _chain(session_maker, run_id)
+    assert still is not None
+    assert still.status == VOUCHER_WORKFLOW_RUNNING
+    assert still.halted_reason is None
+    assert still.batch_id == frozen.batch_id
+    async with session_maker() as session:
+        operations = list(
+            (
+                await session.execute(
+                    select(EasyWeekVoucherProductionOperation).order_by(EasyWeekVoucherProductionOperation.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        batches = list((await session.execute(select(EasyWeekVoucherProductionBatch))).scalars().all())
+    assert [int(row.id) for row in operations] == [frozen.id]
+    assert len(batches) == 1
+
+    # And the next pass advances from the real state rather than the snapshot.
+    reader.orders.update(await marker_orders(session_maker, batch_id=int(frozen.batch_id)))
+    transports.use(reader=reader, mutator=FakeMutator(create_sequence=[_ok(i) for i in range(count)]))
+    assert [step.action for step in await workflow_module.advance(session_maker, transports=transports)] == ["derived"]
+    assert [entry[0] for entry in await workflow_module.derived_approvals(session_maker, workflow_id=stale.id)] == [
+        "freeze",
+        "create",
+    ]
+
+
+async def test_a_stale_replay_still_cannot_start_a_stage_after_a_terminal_stop(
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports
+):
+    """The other half of scenario 3: recognising the past is not permission to act.
+
+    The same replay, with a terminal STOP recorded in between. Retrieving the
+    finished FREEZE still answers, because it happened — and the stage that
+    had not started yet is refused, so the chain halts on the stop rather than
+    deriving a CREATE.
+    """
+    count = 1
+    run_id, reader = await _seed(session_maker, count=count)
+    transports.use(reader=reader)
+    view = await _check(ui_client, run_id)
+    assert (await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"}))[0] == 200
+    stale = await _chain(session_maker, run_id)
+    assert stale is not None
+
+    transports.use(reader=reader)
+    await workflow_module.advance(session_maker, transports=transports)
+    frozen = await worker_module.run_once(session_maker, owner="executor-a")
+    assert frozen is not None and frozen.batch_id is not None
+    batch_id = int(frozen.batch_id)
+
+    stop = await ui_client.post("/ops/voucher-mailings/api/stop", json={"batch_id": batch_id})
+    assert stop.status_code == 200 and stop.json()["stop_terminal"] is True
+
+    derived = await workflow_module.derived_approvals(session_maker, workflow_id=stale.id)
+    approval = await operations_module.load_approval(session_maker, approval_id=derived[0][1])
+    assert approval is not None
+    step = await workflow_module._consume(session_maker, chain=stale, approval=approval, now=utcnow())
+    assert step.action == "in_flight"
+    halted = await _chain(session_maker, run_id)
+    assert halted is not None and halted.status == VOUCHER_WORKFLOW_RUNNING
+
+    # The stage that has NOT started is still refused, and the chain halts.
+    transports.use(reader=reader)
+    assert [step.action for step in await workflow_module.advance(session_maker, transports=transports)] == ["halted"]
+    stopped = await _chain(session_maker, run_id)
+    assert stopped is not None
+    assert (stopped.status, stopped.halted_reason) == (VOUCHER_WORKFLOW_HALTED, STOP_TERMINAL)
+    snapshot = await ledger_module.load(session_maker, batch_id=batch_id)
+    assert [item.status for item in snapshot.items] == ["planned"]
+
+
+async def test_a_stale_replay_after_the_horizon_passed_is_not_a_halt_of_its_own(
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports
+):
+    """Scenario 3, the case that costs the most: the horizon passed in between.
+
+    A long FREEZE can legitimately outlive the 30-minute authorisation. A
+    second executor replaying that finished stage is asking what already
+    happened, so it must get the operation back — the expiry decides whether
+    the NEXT stage may start, and that decision belongs to the ordinary pass,
+    with the chain recorded as expired rather than halted on a stale snapshot.
+    """
+    count = 1
+    run_id, reader = await _seed(session_maker, count=count)
+    transports.use(reader=reader)
+    view = await _check(ui_client, run_id)
+    assert (await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"}))[0] == 200
+    stale = await _chain(session_maker, run_id)
+    assert stale is not None
+
+    transports.use(reader=reader)
+    await workflow_module.advance(session_maker, transports=transports)
+    frozen = await worker_module.run_once(session_maker, owner="executor-a")
+    assert frozen is not None and frozen.status == "completed" and frozen.batch_id is not None
+
+    # The one horizon, now behind us.
+    async with session_maker.begin() as session:
+        await session.execute(
+            text("UPDATE easyweek_voucher_mailing_workflows SET authorized_at = :a, expires_at = :e WHERE id = :i"),
+            {
+                "a": stale.authorized_at - timedelta(hours=2),
+                "e": stale.expires_at - timedelta(hours=2),
+                "i": stale.id,
+            },
+        )
+
+    derived = await workflow_module.derived_approvals(session_maker, workflow_id=stale.id)
+    approval = await operations_module.load_approval(session_maker, approval_id=derived[0][1])
+    assert approval is not None
+    step = await workflow_module._consume(session_maker, chain=stale, approval=approval, now=utcnow())
+    assert step.action == "in_flight"
+    assert step.reasons == (APPROVAL_ALREADY_CONSUMED,)
+    carried = await _chain(session_maker, run_id)
+    assert carried is not None
+    assert carried.status == VOUCHER_WORKFLOW_RUNNING
+    assert carried.halted_reason is None
+
+    # The expiry is still enforced — by the ordinary pass, on the stage that
+    # has not started, and recorded as an expiry rather than a halt.
+    transports.use(reader=reader)
+    assert [entry.action for entry in await workflow_module.advance(session_maker, transports=transports)] == [
+        "expired"
+    ]
+    expired = await _chain(session_maker, run_id)
+    assert expired is not None
+    assert (expired.status, expired.halted_reason) == (VOUCHER_WORKFLOW_EXPIRED, PLAN_EXPIRED)
+    snapshot = await ledger_module.load(session_maker, batch_id=int(frozen.batch_id))
+    assert [item.status for item in snapshot.items] == ["planned"]
+
+
+async def test_a_new_ready_note_is_not_starved_by_an_old_reconcile(
+    session_maker, production_configuration, binding_key, chatwoot_configured
+):
+    """Review scenario 6: a note that still owes a post goes before a reconcile.
+
+    Ordered by id alone, an old ``unknown`` row kept the head of the queue every
+    time its backoff elapsed, and a message accepted since then waited behind a
+    reconcile that cannot post anything. The reconciles still run — they run
+    whenever nothing is owed a first attempt — and the durable backoff and the
+    read-only reconcile are unchanged.
+    """
+    from datetime import timezone
+
+    now = datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc)
+    batch_id, workflow_id = await _seed_chain_owned_batch(session_maker)
+
+    async with session_maker.begin() as session:
+        session.add_all(
+            [
+                EasyWeekVoucherChatwootNote(
+                    provider=PROVIDER_EASYWEEK,
+                    company_id=COMPANY_ID,
+                    message_kind=VOUCHER_NOTE_KIND_PRIMARY,
+                    mailing_reference=f"Рассылка #{batch_id}",
+                    source_batch_id=batch_id,
+                    source_slot=1,
+                    workflow_id=workflow_id,
+                    provider_message_id="wamid.synthetic.old.unknown",
+                    accepted_at=now,
+                    # Already attempted once, its backoff long elapsed.
+                    status=VOUCHER_NOTE_UNKNOWN,
+                    attempts=1,
+                    next_attempt_at=now,
+                    chatwoot_scope_id="synthetic/1/g1",
+                    chatwoot_conversation_id=901,
+                ),
+                EasyWeekVoucherChatwootNote(
+                    provider=PROVIDER_EASYWEEK,
+                    company_id=COMPANY_ID,
+                    message_kind=VOUCHER_NOTE_KIND_PRIMARY,
+                    mailing_reference=f"Рассылка #{batch_id}",
+                    source_batch_id=batch_id,
+                    source_slot=2,
+                    workflow_id=workflow_id,
+                    provider_message_id="wamid.synthetic.new.pending",
+                    accepted_at=now,
+                    status=VOUCHER_NOTE_PENDING,
+                    attempts=0,
+                ),
+            ]
+        )
+
+    claimed = await chatwoot_notes._claim(session_maker, owner="executor-1", now=now + timedelta(minutes=5))
+    assert claimed is not None
+    # The newer row, by id — because it is the one that still owes a post.
+    assert claimed.provider_message_id == "wamid.synthetic.new.pending"
+    assert claimed.status == VOUCHER_NOTE_PENDING
+
+    # And the reconcile is not dropped: it is next, once nothing is owed first.
+    second = await chatwoot_notes._claim(session_maker, owner="executor-1", now=now + timedelta(minutes=5))
+    assert second is not None
+    assert second.provider_message_id == "wamid.synthetic.old.unknown"
+    assert second.status == VOUCHER_NOTE_UNKNOWN
