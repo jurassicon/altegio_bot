@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Final
 
-from sqlalchemy import case, select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -500,15 +500,14 @@ async def _claim(
                         (EasyWeekVoucherChatwootNote.lease_expires_at.is_(None))
                         | (EasyWeekVoucherChatwootNote.lease_expires_at <= now),
                     )
-                    # A note that still OWES a post comes before one that only
-                    # needs re-asking whether it is already there. Ordered by id
-                    # alone, an old ``unknown`` row kept its place at the head of
-                    # the queue every time its backoff elapsed, and a message
-                    # accepted since then waited behind a reconcile that cannot
-                    # post anything. The reconciles still run — they run whenever
-                    # nothing is owed a first attempt.
+                    # A first attempt is ready from creation. After each
+                    # failed attempt its new due time determines its place
+                    # among ready work, regardless of its copy state.
                     .order_by(
-                        case((EasyWeekVoucherChatwootNote.status == VOUCHER_NOTE_UNKNOWN, 1), else_=0),
+                        func.coalesce(
+                            EasyWeekVoucherChatwootNote.next_attempt_at,
+                            EasyWeekVoucherChatwootNote.created_at,
+                        ),
                         EasyWeekVoucherChatwootNote.id.asc(),
                     )
                     .limit(1)

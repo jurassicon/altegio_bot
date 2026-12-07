@@ -5569,45 +5569,56 @@ async def test_stop_is_offered_from_the_launch_on_and_survives_an_unreadable_sta
     already running, and while the status read is failing — which is exactly
     when they reach for it, and when a lost answer makes them press again.
 
-    The status endpoint is blocked for the whole second half, so no poll can
-    ever populate the page's idea of the chain. A control that only became
-    functional once a poll had landed would send nothing here, which is the
-    defect this asserts against: the POST has to leave the browser.
+    The status endpoint never reports a successful read. In particular, the
+    reads after launch and after a lost STOP response remain pending while the
+    next operator action is taken.
     """
     count = 1
     run_id, reader = await _unified_reader(session_maker, count=count)
     transports.use(reader=reader)
     path = f"/ops/voucher-mailings/unified?preview_run_id={run_id}"
+    release_status = asyncio.Event()
+    status_requested = asyncio.Event()
+
+    async def status_unreadable(route):
+        status_requested.set()
+        await release_status.wait()
+        await route.fulfill(status=503, json={"status_known": False, "reasons": ["x"]})
+
+    await page.context.route("**/voucher-mailings/api/status**", status_unreadable)
     await page.goto(path)
     await page.wait_for_selector("#composition-table")
     await page.check("#followup-off")
     await page.wait_for_selector("#btn-chain-launch:not([disabled])")
     assert await page.is_hidden("#btn-stop")
 
-    # 1. Straight after the confirmed launch, with no batch in existence yet.
-    await page.click("#btn-chain-launch")
-    await page.wait_for_selector("#chain-state")
-    await page.wait_for_selector("#btn-stop:not(.d-none)")
-    assert await page.is_enabled("#btn-stop")
-
-    # The warning names what a stop does NOT undo, and declining sends nothing.
     messages: list[str] = []
 
     def decline(dialog):
         messages.append(dialog.message)
         return asyncio.ensure_future(dialog.dismiss())
 
-    page.once("dialog", decline)
-    await page.click("#btn-stop")
-    assert messages and "может завершиться успешно" in messages[0]
-    assert "EasyWeek" in messages[0] and "Meta" in messages[0]
+    try:
+        # A launch reply alone exposes STOP, before any status read completes.
+        async with page.expect_response("**/voucher-mailings/api/chain/launch") as launched:
+            await page.click("#btn-chain-launch")
+        assert (await launched.value).ok
+        await asyncio.wait_for(status_requested.wait(), timeout=WAIT_MS / 1000)
+        await page.locator("#alert-area").get_by_text("Рассылка разрешена.", exact=False).wait_for()
+        assert await page.is_visible("#btn-stop")
+        assert await page.is_enabled("#btn-stop")
+
+        # Declining the warning leaves the running chain available to stop.
+        page.once("dialog", decline)
+        await page.click("#btn-stop")
+        assert messages and "может завершиться успешно" in messages[0]
+        assert "EasyWeek" in messages[0] and "Meta" in messages[0]
+    finally:
+        release_status.set()
 
     # 2. Reopened with the status read failing for good, so the page never
     #    learns the chain from a poll — only from its own render.
     stops: list[object] = []
-
-    async def status_unreadable(route):
-        await route.fulfill(status=503, json={"status_known": False, "reasons": ["x"]})
 
     async def lose_the_first_stop(route):
         stops.append(route.request.post_data_json)
@@ -5616,7 +5627,6 @@ async def test_stop_is_offered_from_the_launch_on_and_survives_an_unreadable_sta
         else:
             await route.continue_()
 
-    await page.context.route("**/voucher-mailings/api/status**", status_unreadable)
     await page.context.route("**/voucher-mailings/api/chain/stop", lose_the_first_stop)
     await page.goto(path)
     await page.wait_for_selector("#status-unavailable")
@@ -5625,14 +5635,22 @@ async def test_stop_is_offered_from_the_launch_on_and_survives_an_unreadable_sta
 
     # 3. The press reaches the server even though no status answer ever did —
     #    and the lost answer leaves it pressable for the repeat.
-    page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
-    async with page.expect_response("**/voucher-mailings/api/chain/stop"):
-        await page.click("#btn-stop")
-    await page.wait_for_selector("#btn-stop:not([disabled])")
-    page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
-    async with page.expect_response("**/voucher-mailings/api/chain/stop") as second:
-        await page.click("#btn-stop")
-    assert (await second.value).ok
+    release_status.clear()
+    status_requested.clear()
+    try:
+        page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+        async with page.expect_response("**/voucher-mailings/api/chain/stop") as first:
+            await page.click("#btn-stop")
+        assert (await first.value).status == 502
+        await asyncio.wait_for(status_requested.wait(), timeout=WAIT_MS / 1000)
+        await page.locator("#alert-area").get_by_text("Ответ сервера не распознан", exact=False).wait_for()
+        assert await page.is_enabled("#btn-stop")
+        page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+        async with page.expect_response("**/voucher-mailings/api/chain/stop") as second:
+            await page.click("#btn-stop")
+        assert (await second.value).ok
+    finally:
+        release_status.set()
     assert len(stops) == 2 and stops[0] == stops[1]
     assert stops[0]["workflow_id"] > 0
 
@@ -5646,69 +5664,58 @@ async def test_stop_is_offered_from_the_launch_on_and_survives_an_unreadable_sta
     assert_no_page_errors(page)
 
 
+@pytest.mark.parametrize("edit_before_create", [True, False], ids=["before-submit", "while-pending"])
 async def test_a_second_tabs_newer_follow_up_edit_survives_the_first_tabs_preview_creation(
-    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, edit_before_create
 ):
-    """Review scenario 5: carrying a draft over clears only the carried version.
-
-    Two tabs share the pre-preview draft. The first tab creates a preview; while
-    its request is in flight the second tab changes the answer. Carrying the
-    first tab's version over to the new preview must not wipe the second tab's
-    newer edit, which it still needs for its own preview.
-    """
+    """The preview inherits the submitting tab's answer and preserves the entire newer draft."""
     run_id, reader = await _unified_reader(session_maker, count=1)
     transports.use(reader=reader)
     release = asyncio.Event()
+    requested = asyncio.Event()
 
     async def hold_then_answer(route):
+        requested.set()
         await release.wait()
         await route.fulfill(status=200, json={"id": run_id})
 
     await page.context.route("**/ops/campaigns/new-clients/preview", hold_then_answer)
 
-    second = watch_for_errors(await page.context.new_page())
-    for tab in (page, second):
-        await tab.goto("/ops/voucher-mailings/unified")
-        await tab.wait_for_selector("#followup-off")
-
-    # The first tab's answer, then its create request — which is held open.
+    await page.goto("/ops/voucher-mailings/unified")
     await page.check("#followup-unread")
     await page.fill("#followup-start", "7")
     await page.fill("#followup-end", "10")
     await page.fill("#period-first", "2026-09-01")
     await page.fill("#period-last", "2026-09-30")
-    creating = asyncio.ensure_future(page.click("#btn-create-preview"))
-    await page.wait_for_selector("#btn-create-preview[disabled]")
-
-    # The second tab changes the shared answer while that request is in flight.
-    await second.check("#followup-any")
-    await second.fill("#followup-start", "3")
-    await second.fill("#followup-end", "5")
-    assert await second.evaluate("() => window.localStorage.getItem('voucher-chain:new:followup-mode')") == (
-        "delivered_unread_or_read"
-    )
-
-    release.set()
-    await creating
+    second = watch_for_errors(await page.context.new_page())
+    await second.goto("/ops/voucher-mailings/unified")
+    assert await second.is_checked("#followup-unread")
+    if edit_before_create:
+        await second.check("#followup-any")
+    try:
+        await page.click("#btn-create-preview")
+        await asyncio.wait_for(requested.wait(), timeout=WAIT_MS / 1000)
+        if not edit_before_create:
+            await second.check("#followup-any")
+        # Only the audience changed. Both dates are still part of the newer answer.
+        assert await second.input_value("#followup-start") == "7"
+        assert await second.input_value("#followup-end") == "10"
+    finally:
+        release.set()
     await page.wait_for_url(f"**preview_run_id={run_id}")
     await page.wait_for_selector("#composition-table")
 
     # The first tab's version reached the new preview's own draft...
-    assert await page.evaluate(f"() => window.localStorage.getItem('voucher-chain:{run_id}:followup-mode')") == (
-        "delivered_unread"
-    )
     assert await page.is_checked("#followup-unread")
     assert await page.input_value("#followup-start") == "7"
+    assert await page.input_value("#followup-end") == "10"
 
     # ...and the second tab's newer edit is still there, in the shared draft
     # and on its own screen after a reload.
-    assert await second.evaluate("() => window.localStorage.getItem('voucher-chain:new:followup-mode')") == (
-        "delivered_unread_or_read"
-    )
     await second.reload()
     await second.wait_for_selector("#followup-any")
     assert await second.is_checked("#followup-any")
-    assert await second.input_value("#followup-start") == "3"
-    assert await second.input_value("#followup-end") == "5"
+    assert await second.input_value("#followup-start") == "7"
+    assert await second.input_value("#followup-end") == "10"
     assert_no_page_errors(page)
     assert_no_page_errors(second)

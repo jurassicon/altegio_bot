@@ -37,12 +37,11 @@ widen it — it is a reason to look at what the stage actually did.
 One executor, and what two would cost
 -------------------------------------
 The supported topology is one API and ONE dedicated executor. :func:`advance`
-does not hold a transaction across the HTTP reads a stage plan needs, so two
-executors could both derive the same stage — and the worst that produces is a
-HALTED chain, never a duplicated effect: the batch admission check inside
-:func:`operations.confirm_approval` refuses a second operation on a batch that
-already has one, and a second FREEZE is refused by the preview's own
-already-frozen guard. Nothing in that path can send, create or pay twice.
+does not hold a transaction across the HTTP reads a stage plan needs. The
+batch admission check inside :func:`operations.confirm_approval` refuses a
+second operation on a batch that already has one. If an executor finds the
+preview already frozen, it can yield to a concurrent FREEZE only when the
+workflow, derived operation and frozen batch all prove the same commit.
 
 A terminal status is not a success
 ----------------------------------
@@ -84,6 +83,7 @@ from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     EXECUTOR_UNAVAILABLE,
     KARLSRUHE_COMPANY_ID,
     PLAN_EXPIRED,
+    PREVIEW_ALREADY_FROZEN,
     PRODUCTION_DISABLED,
     PRODUCTION_SCOPE,
     RUNTIME_IDENTITY_UNUSABLE,
@@ -98,6 +98,7 @@ from altegio_bot.campaigns.easyweek_voucher_production.issuer import expected_is
 from altegio_bot.easyweek_voucher_production_contract import NEW_MAILING_SCHEMA_VERSION, new_mailing_contract
 from altegio_bot.models.models import (
     PROVIDER_EASYWEEK,
+    VOUCHER_PRODUCTION_APPROVAL_CONSUMED,
     VOUCHER_PRODUCTION_OPERATION_COMPLETED,
     VOUCHER_PRODUCTION_OPERATION_QUEUED,
     VOUCHER_PRODUCTION_OPERATION_RUNNING,
@@ -1208,7 +1209,7 @@ async def _finish(
     now: datetime,
     blocked_stage: str | None = None,
 ) -> StoredWorkflow | None:
-    """Record a terminal state, once. There is no transition back to running."""
+    """Record a terminal state unless the locked row proves the FREEZE offer was stale."""
     async with session_maker() as session:
         async with session.begin():
             row = (
@@ -1222,6 +1223,15 @@ async def _finish(
                 return None
             if row.status != VOUCHER_WORKFLOW_RUNNING:
                 return _workflow(row)
+            if (
+                blocked_stage == STAGE_FREEZE
+                and reason == PREVIEW_ALREADY_FROZEN
+                and await _has_committed_freeze(session, row)
+            ):
+                # A different executor committed this chain's batch while the
+                # offer was reading. The next pass decides from the actual
+                # operation result and checks STOP, expiry and composition.
+                return _workflow(row)
             row.status = status
             row.halted_reason = reason
             row.blocked_stage = blocked_stage
@@ -1229,6 +1239,38 @@ async def _finish(
             row.updated_at = now
             await session.flush()
             return _workflow(row)
+
+
+async def _has_committed_freeze(session: AsyncSession, workflow: EasyWeekVoucherMailingWorkflow) -> bool:
+    """Prove the batch binding under the workflow lock also used by FREEZE."""
+    if workflow.batch_id is None:
+        return False
+    stage = EasyWeekVoucherMailingWorkflowStage
+    approval = EasyWeekVoucherProductionApproval
+    operation = EasyWeekVoucherProductionOperation
+    batch = EasyWeekVoucherProductionBatch
+    bound = await session.scalar(
+        select(operation.id)
+        .select_from(stage)
+        .join(approval, approval.id == stage.approval_id)
+        .join(operation, operation.approval_id == approval.id)
+        .join(batch, batch.id == operation.batch_id)
+        .where(
+            stage.workflow_id == workflow.id,
+            stage.stage == STAGE_FREEZE,
+            approval.stage == STAGE_FREEZE,
+            approval.status == VOUCHER_PRODUCTION_APPROVAL_CONSUMED,
+            approval.campaign_run_id == workflow.campaign_run_id,
+            approval.frozen_digest == workflow.composition_digest,
+            operation.stage == STAGE_FREEZE,
+            operation.campaign_run_id == workflow.campaign_run_id,
+            batch.id == workflow.batch_id,
+            batch.campaign_run_id == workflow.campaign_run_id,
+            batch.frozen_digest == workflow.composition_digest,
+            batch.freeze_plan_digest == approval.plan_digest,
+        )
+    )
+    return bound is not None
 
 
 @dataclass(frozen=True)
@@ -1487,7 +1529,7 @@ async def _advance_one(
         if reasons == (CHAIN_IN_FLIGHT,):
             return ChainStep(workflow_id=chain.id, action="in_flight", stage=next_stage)
         expired = reasons == (PLAN_EXPIRED,)
-        await _finish(
+        finished = await _finish(
             session_maker,
             workflow_id=chain.id,
             status=VOUCHER_WORKFLOW_EXPIRED if expired else VOUCHER_WORKFLOW_HALTED,
@@ -1495,6 +1537,8 @@ async def _advance_one(
             now=max(now, utcnow()),
             blocked_stage=next_stage,
         )
+        if finished is not None and finished.running:
+            return ChainStep(workflow_id=chain.id, action="in_flight", stage=next_stage)
         return ChainStep(
             workflow_id=chain.id, action="expired" if expired else "halted", stage=next_stage, reasons=reasons
         )

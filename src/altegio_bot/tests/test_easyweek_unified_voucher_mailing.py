@@ -41,6 +41,7 @@ from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     APPROVAL_COUNT_UNCONFIRMED,
     COMPOSITION_DRIFTED,
     PLAN_EXPIRED,
+    PREVIEW_ALREADY_FROZEN,
     RUNTIME_IDENTITY_UNUSABLE,
     STOP_TERMINAL,
 )
@@ -1431,11 +1432,21 @@ async def test_a_chatwoot_configuration_problem_is_shown_and_sends_nothing_twice
         (note,) = await _notes(session_maker)
         assert note.next_attempt_at == moment + timedelta(minutes=32)
 
-        discover.mock(
-            return_value=httpx.Response(200, json={"payload": [{"id": 901, "inbox_id": 5, "status": "open"}]})
-        )
+        conversation = {"id": 901, "inbox_id": 5, "status": "open"}
+        discover.mock(return_value=httpx.Response(200, json={"payload": [conversation]}))
         post = router.post(f"{prefix}/conversations/901/messages").mock(
             return_value=httpx.Response(200, json={"id": 4242})
+        )
+        assert await chatwoot_notes.process_once(session_maker, owner="replacement", now=note.next_attempt_at) == (
+            "refused"
+        )
+        assert not post.called
+        assert not create.called
+        (note,) = await _notes(session_maker)
+        assert (note.status, note.last_reason) == (VOUCHER_NOTE_FAILED, chatwoot_notes.REASON_ROUTE_UNRESOLVED)
+        assert note.chatwoot_conversation_id is None
+        discover.mock(
+            return_value=httpx.Response(200, json={"payload": [{**conversation, "meta": {"sender": {"id": 11}}}]})
         )
         result = await chatwoot_notes.process_once(session_maker, owner="replacement", now=note.next_attempt_at)
         assert result == "posted"
@@ -1684,22 +1695,11 @@ async def _seed_chain_owned_batch(session_maker) -> tuple[int, int]:
     return batch_id, await _bind_chain_to(session_maker, batch_id=batch_id)
 
 
+@pytest.mark.parametrize("stale_at", ["offer", "consume", "offer_with_unproven_binding"])
 async def test_a_stale_second_executor_replays_the_finished_freeze_without_halting(
-    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch, stale_at
 ):
-    """Review scenario 3: the same operation and its batch, recognised — not a halt.
-
-    Two executors, and the ordering that matters: B reads the chain and sees a
-    derived FREEZE with no operation yet, A spends that very approval and runs
-    it to completion with the batch bound atomically, and only then does B get
-    to its own consume. What B asks for is the operation that approval already
-    became, which is a statement about the past — so it must come back, not be
-    refused because the parent has moved on since. The chain stays running and
-    advances to CREATE from the real state.
-
-    STOP, the expiry and the composition are untouched by this: they still
-    decide whether a stage may START, which the next assertions exercise.
-    """
+    """Before offering or consuming FREEZE, a stale pass yields to the bound batch."""
     count = 1
     run_id, reader = await _seed(session_maker, count=count)
     transports.use(reader=reader)
@@ -1709,28 +1709,59 @@ async def test_a_stale_second_executor_replays_the_finished_freeze_without_halti
     stale = await _chain(session_maker, run_id)
     assert stale is not None and stale.batch_id is None
 
-    # A derives the FREEZE and runs it. The batch is created and bound.
-    transports.use(reader=reader)
-    assert [step.action for step in await workflow_module.advance(session_maker, transports=transports)] == ["derived"]
-    frozen = await worker_module.run_once(session_maker, owner="executor-a")
+    if stale_at != "consume":
+        offer = dispatch_module.offer_stage
+        before_offer = asyncio.Event()
+        resume_offer = asyncio.Event()
+
+        async def pause_first_offer(*args, **kwargs):
+            if not before_offer.is_set():
+                assert kwargs["stage"] == "freeze"
+                before_offer.set()
+                await resume_offer.wait()
+            return await offer(*args, **kwargs)
+
+        monkeypatch.setattr(dispatch_module, "offer_stage", pause_first_offer)
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            # The stale pass found no approval. A second executor now derives
+            # and commits FREEZE before the first can read the batch in its offer.
+            stale_pass = tasks.create_task(workflow_module.advance(session_maker, transports=transports))
+            await before_offer.wait()
+            frozen = await worker_module.run_once(session_maker, owner="executor-a")
+            assert frozen is not None and frozen.status == "completed" and frozen.batch_id is not None
+            if stale_at == "offer_with_unproven_binding":
+                # A batch from this preview alone cannot establish which
+                # approval created it. Keep the ids and change that evidence.
+                async with session_maker.begin() as session:
+                    batch = await session.get(EasyWeekVoucherProductionBatch, frozen.batch_id)
+                    assert batch is not None
+                    batch.freeze_plan_digest = "0" * 64
+            resume_offer.set()
+        (step,) = stale_pass.result()
+    else:
+        assert [step.action for step in await workflow_module.advance(session_maker, transports=transports)] == [
+            "derived"
+        ]
+        frozen = await worker_module.run_once(session_maker, owner="executor-a")
+        derived = await workflow_module.derived_approvals(session_maker, workflow_id=stale.id)
+        assert [entry[0] for entry in derived] == ["freeze"]
+        approval = await operations_module.load_approval(session_maker, approval_id=derived[0][1])
+        assert approval is not None
+
+        step = await workflow_module._consume(session_maker, chain=stale, approval=approval, now=utcnow())
+        assert step.reasons == (APPROVAL_ALREADY_CONSUMED,)
+
     assert frozen is not None and frozen.status == "completed" and frozen.batch_id is not None
-    bound = await _chain(session_maker, run_id)
-    assert bound is not None and bound.batch_id == frozen.batch_id
 
-    derived = await workflow_module.derived_approvals(session_maker, workflow_id=stale.id)
-    assert [entry[0] for entry in derived] == ["freeze"]
-    approval = await operations_module.load_approval(session_maker, approval_id=derived[0][1])
-    assert approval is not None
-
-    # B's continuation, with the snapshot it started from. The approval is
-    # already consumed and its operation already finished.
-    step = await workflow_module._consume(session_maker, chain=stale, approval=approval, now=utcnow())
-    assert step.action == "in_flight"
-    assert step.reasons == (APPROVAL_ALREADY_CONSUMED,)
-
-    # No second operation, no second batch, and the chain is NOT halted.
     still = await _chain(session_maker, run_id)
     assert still is not None
+    if stale_at == "offer_with_unproven_binding":
+        assert (step.action, step.reasons) == ("halted", (PREVIEW_ALREADY_FROZEN,))
+        assert (still.status, still.halted_reason) == (VOUCHER_WORKFLOW_HALTED, PREVIEW_ALREADY_FROZEN)
+        return
+
+    # No second operation, no second batch, and the chain stays running.
+    assert step.action == "in_flight"
     assert still.status == VOUCHER_WORKFLOW_RUNNING
     assert still.halted_reason is None
     assert still.batch_id == frozen.batch_id
@@ -1862,17 +1893,25 @@ async def test_a_stale_replay_after_the_horizon_passed_is_not_a_halt_of_its_own(
     assert [item.status for item in snapshot.items] == ["planned"]
 
 
-async def test_a_new_ready_note_is_not_starved_by_an_old_reconcile(
-    session_maker, production_configuration, binding_key, chatwoot_configured
+@pytest.mark.parametrize(
+    ("retry_status", "retry_offset_seconds", "expected_first"),
+    [
+        (VOUCHER_NOTE_FAILED, 30, VOUCHER_NOTE_PENDING),
+        (VOUCHER_NOTE_UNKNOWN, 30, VOUCHER_NOTE_PENDING),
+        (VOUCHER_NOTE_UNKNOWN, -30, VOUCHER_NOTE_UNKNOWN),
+        (VOUCHER_NOTE_FAILED, 0, VOUCHER_NOTE_FAILED),
+    ],
+)
+async def test_ready_note_claims_follow_due_time_then_id(
+    session_maker,
+    production_configuration,
+    binding_key,
+    chatwoot_configured,
+    retry_status,
+    retry_offset_seconds,
+    expected_first,
 ):
-    """Review scenario 6: a note that still owes a post goes before a reconcile.
-
-    Ordered by id alone, an old ``unknown`` row kept the head of the queue every
-    time its backoff elapsed, and a message accepted since then waited behind a
-    reconcile that cannot post anything. The reconciles still run — they run
-    whenever nothing is owed a first attempt — and the durable backoff and the
-    read-only reconcile are unchanged.
-    """
+    """The oldest ready work gets a turn regardless of its copy state."""
     from datetime import timezone
 
     now = datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc)
@@ -1889,14 +1928,12 @@ async def test_a_new_ready_note_is_not_starved_by_an_old_reconcile(
                     source_batch_id=batch_id,
                     source_slot=1,
                     workflow_id=workflow_id,
-                    provider_message_id="wamid.synthetic.old.unknown",
-                    accepted_at=now,
-                    # Already attempted once, its backoff long elapsed.
-                    status=VOUCHER_NOTE_UNKNOWN,
+                    provider_message_id="wamid.synthetic.old.retry",
+                    accepted_at=now - timedelta(hours=1),
+                    created_at=now - timedelta(hours=1),
+                    status=retry_status,
                     attempts=1,
-                    next_attempt_at=now,
-                    chatwoot_scope_id="synthetic/1/g1",
-                    chatwoot_conversation_id=901,
+                    next_attempt_at=now + timedelta(seconds=retry_offset_seconds),
                 ),
                 EasyWeekVoucherChatwootNote(
                     provider=PROVIDER_EASYWEEK,
@@ -1908,6 +1945,7 @@ async def test_a_new_ready_note_is_not_starved_by_an_old_reconcile(
                     workflow_id=workflow_id,
                     provider_message_id="wamid.synthetic.new.pending",
                     accepted_at=now,
+                    created_at=now,
                     status=VOUCHER_NOTE_PENDING,
                     attempts=0,
                 ),
@@ -1916,12 +1954,7 @@ async def test_a_new_ready_note_is_not_starved_by_an_old_reconcile(
 
     claimed = await chatwoot_notes._claim(session_maker, owner="executor-1", now=now + timedelta(minutes=5))
     assert claimed is not None
-    # The newer row, by id — because it is the one that still owes a post.
-    assert claimed.provider_message_id == "wamid.synthetic.new.pending"
-    assert claimed.status == VOUCHER_NOTE_PENDING
-
-    # And the reconcile is not dropped: it is next, once nothing is owed first.
     second = await chatwoot_notes._claim(session_maker, owner="executor-1", now=now + timedelta(minutes=5))
     assert second is not None
-    assert second.provider_message_id == "wamid.synthetic.old.unknown"
-    assert second.status == VOUCHER_NOTE_UNKNOWN
+    assert claimed.status == expected_first
+    assert {claimed.status, second.status} == {retry_status, VOUCHER_NOTE_PENDING}

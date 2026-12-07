@@ -2694,6 +2694,8 @@ Open **Ваучерные рассылки → Новая рассылка — �
    either "Без follow-up" or one of the two existing audiences plus the window
    in whole days (1 ≤ start < end ≤ 365). The choice is kept with the page's
    draft and is shown again in the launch summary and after the launch. The
+   new preview inherits the answer shown in the tab that creates it. If another
+   tab edits the shared draft, its whole answer remains available there. The
    page shows missing local configuration. When a group is selected, launch
    also checks the exact approved Meta follow-up template before saving the
    chain. Failure leaves the selected group visible and blocks the launch.
@@ -2787,44 +2789,44 @@ response body.
 
 ### 20.4.1 What the strict note route refuses, and why
 
-The voucher note path reads Chatwoot more strictly than the general mirror,
-because a note in the wrong thread shows one customer the offer sent to
-another. It refuses, posts nothing and leaves the copy state unposted when:
+The voucher note path verifies the contact before it writes to a thread.
+It leaves the copy unposted when:
 
-* a conversation states an owner that is not the contact the search found —
-  checked both in the listing read and in the answer to its own create request;
+* the listing or creation response lacks a usable conversation owner, or the
+  owner differs from the contact the search found;
 * the most recent closed thread has no usable `created_at`. "The newest closed
   one" is only a choice when there is a time to compare; an absent time used to
   read as zero and silently won that comparison;
-* a contact search has not PROVEN it found every match on the first page. The
-  proof is needed only to conclude absence, i.e. before creating a contact: an
-  answer with no metadata, or one describing a later page, no longer allows a
-  create. An answer that found the customer's exact card needs no such proof,
-  while a stated incompleteness still refuses because a second card for the same
-  number may sit on a page nobody read.
+* creating a contact would require assuming that an incomplete search proved
+  absence. Creation requires `current_page=1` and `has_more=false`. Chatwoot's
+  `count` checks the size of the returned page. An exact match can be used if
+  the search reports no contradiction or incompleteness.
 
 None of this touches the other Chatwoot callers: the general outbound mirror
 keeps its previous, more forgiving reads.
 
-Copy work is queued so that a note which still owes a first post goes before a
-note that only needs re-asking whether it is already there. The durable backoff
-and the read-only reconciliation after an ambiguous POST are unchanged.
+The worker orders ready copy work by when it became due, using the creation
+time for a first attempt and the persisted retry time for later attempts.
+Ties use the note ID. An ambiguous POST still permits only readback.
 
 ### 20.4.2 Stopping while the status read is failing
 
-STOP is offered from the confirmed launch onwards, including on a page reopened
-while the chain is already running, and it stays available when the status
-endpoint is failing — that is exactly the moment an operator reaches for it, and
-the stop is a different write that does not depend on that read. Pressing it
-twice is safe. The warning says what a stop does not undo: a stage already
-started may finish, and a request already sent to EasyWeek or Meta may complete
-successfully, with its actual outcome shown afterwards.
+STOP is available as soon as the launch response or the reopened page identifies
+the running chain. A pending or failed status request leaves STOP available.
+If the STOP response is lost, the operator can repeat it before the next status
+response. A stage that has already started may finish, and a request already
+sent to EasyWeek or Meta may complete successfully. Ops shows the actual outcome.
 
 A second executor that replays a stage which had already finished gets that same
 operation and its atomically bound batch back, and the chain is NOT halted over
 it — retrieving what already happened is a statement about the past. Whether the
 NEXT stage may start is still decided by STOP, the unchanged 30-minute horizon
 and the composition, on the ordinary pass.
+
+If a concurrent FREEZE offer finds that a batch appeared in the meantime, the
+executor checks the binding of the batch to this chain and its FREEZE operation
+before treating the refusal as final. A proven concurrent FREEZE leaves the
+chain to advance from the saved state on the next pass.
 
 ### 20.5 Administrator: Compose topology
 

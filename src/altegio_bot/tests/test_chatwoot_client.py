@@ -505,10 +505,14 @@ async def test_voucher_note_refuses_to_create_a_conversation_after_unusable_disc
         (503, {"payload": []}),
         (200, {"payload": {"error": "unknown"}}),
         (200, {"payload": [{"id": 7, "status": "open"}]}),
-        (200, {"payload": [{"id": i, "inbox_id": 2, "status": "open"} for i in (1, 2)]}),
+        (200, {"payload": [{"id": i, "inbox_id": 2, "status": "open", "contact_id": 42} for i in (1, 2)]}),
         (
             200,
-            {"payload": [{"id": i, "inbox_id": 2 if i == 1 else 3, "status": "open"} for i in range(1, 21)]},
+            {
+                "payload": [
+                    {"id": i, "inbox_id": 2 if i == 1 else 3, "status": "open", "contact_id": 42} for i in range(1, 21)
+                ]
+            },
         ),
     ):
         discovery.mock(return_value=httpx.Response(status, json=payload))
@@ -518,7 +522,7 @@ async def test_voucher_note_refuses_to_create_a_conversation_after_unusable_disc
     assert not create.called
 
     discovery.mock(return_value=httpx.Response(200, json={"payload": []}))
-    create.mock(return_value=httpx.Response(201, json={"id": 22, "inbox_id": 2, "status": "open"}))
+    create.mock(return_value=httpx.Response(201, json={"id": 22, "inbox_id": 2, "status": "open", "contact_id": 42}))
     assert await client.get_or_create_conversation(42) == 22
     assert json.loads(create.calls.last.request.content) == {"inbox_id": 2, "contact_id": 42, "status": "open"}
 
@@ -528,7 +532,12 @@ async def test_voucher_note_reopens_only_the_verified_existing_conversation(vouc
     discovery = router.get("/contacts/42/conversations").mock(
         return_value=httpx.Response(
             200,
-            json={"payload": [{"id": i, "inbox_id": 2, "status": "resolved", "created_at": 100} for i in (10, 11)]},
+            json={
+                "payload": [
+                    {"id": i, "inbox_id": 2, "status": "resolved", "contact_id": 42, "created_at": 100}
+                    for i in (10, 11)
+                ]
+            },
         )
     )
     create = router.post("/conversations").mock(return_value=httpx.Response(201, json={}))
@@ -539,7 +548,8 @@ async def test_voucher_note_reopens_only_the_verified_existing_conversation(vouc
 
     discovery.mock(
         return_value=httpx.Response(
-            200, json={"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": 100}]}
+            200,
+            json={"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "contact_id": 42, "created_at": 100}]},
         )
     )
     for status, payload in (
@@ -561,33 +571,33 @@ async def test_voucher_note_reopens_only_the_verified_existing_conversation(vouc
     assert not create.called
 
 
-async def test_voucher_note_refuses_a_conversation_owned_by_another_contact(voucher_note_client) -> None:
-    """A thread that says it belongs to somebody else is never opened or posted into.
-
-    The owner is checked on BOTH halves: the listing this client asked for one
-    contact, and the answer to its own create request. A private note in the
-    wrong customer's thread would show one customer the offer sent to another,
-    so a stated owner that disagrees refuses — and neither the reopen nor the
-    create is attempted after it.
-    """
+async def test_voucher_note_requires_the_conversation_owner_on_list_and_create(voucher_note_client) -> None:
+    """Both list and create must positively identify the thread's contact."""
     client, router = voucher_note_client
     discovery = router.get("/contacts/42/conversations")
     create = router.post("/conversations")
     toggle = router.post("/conversations/10/toggle_status")
 
-    # Half one: the listing. An open thread, a closed one, a contradictory
-    # payload and an unreadable owner all refuse.
-    for payload in (
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "open", "contact_id": 43}]},
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "open", "meta": {"sender": {"id": 43}}}]},
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": 100, "contact_id": 43}]},
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "open", "contact_id": 42, "meta": {"sender": {"id": 43}}}]},
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "open", "contact_id": 0}]},
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "open", "meta": {"sender": 43}}]},
-    ):
-        discovery.mock(return_value=httpx.Response(200, json=payload))
+    conversation = {"id": 10, "inbox_id": 2, "status": "open"}
+    unverified_owners = (
+        {},
+        {"meta": {}},
+        {"meta": {"sender": {}}},
+        {"contact_id": 43},
+        {"meta": {"sender": {"id": 43}}},
+        {"contact_id": 42, "meta": {"sender": {"id": 43}}},
+        {"contact_id": 0},
+        {"meta": {"sender": 43}},
+    )
+    for owner in unverified_owners:
+        discovery.mock(return_value=httpx.Response(200, json={"payload": [{**conversation, **owner}]}))
         with pytest.raises(ValueError):
             await client.get_or_create_conversation(42)
+    discovery.mock(
+        return_value=httpx.Response(200, json={"payload": [{**conversation, "status": "resolved", "created_at": 100}]})
+    )
+    with pytest.raises(ValueError):
+        await client.get_or_create_conversation(42)
     assert not toggle.called and not create.called
 
     # The same payloads naming THIS contact are accepted, by both spellings.
@@ -598,21 +608,14 @@ async def test_voucher_note_refuses_a_conversation_owned_by_another_contact(vouc
         discovery.mock(return_value=httpx.Response(200, json=payload))
         assert await client.get_or_create_conversation(42) == expected
 
-    # Half two: the create answer. A confirmed conversation that names another
-    # contact is a contradiction, not a usable thread.
+    # A successful create response still needs proof of who owns the thread.
     discovery.mock(return_value=httpx.Response(200, json={"payload": []}))
-    create.mock(return_value=httpx.Response(201, json={"id": 22, "inbox_id": 2, "status": "open", "contact_id": 43}))
-    with pytest.raises(ValueError):
-        await client.get_or_create_conversation(42)
-    create.mock(
-        return_value=httpx.Response(
-            201, json={"id": 22, "inbox_id": 2, "status": "open", "meta": {"sender": {"id": 43}}}
-        )
-    )
-    with pytest.raises(ValueError):
-        await client.get_or_create_conversation(42)
-    create.mock(return_value=httpx.Response(201, json={"id": 22, "inbox_id": 2, "status": "open", "contact_id": 42}))
-    assert await client.get_or_create_conversation(42) == 22
+    for owner in unverified_owners:
+        create.mock(return_value=httpx.Response(201, json={**conversation, **owner}))
+        with pytest.raises(ValueError):
+            await client.get_or_create_conversation(42)
+    create.mock(return_value=httpx.Response(201, json={**conversation, "meta": {"sender": {"id": 42}}}))
+    assert await client.get_or_create_conversation(42) == 10
 
 
 async def test_voucher_note_needs_a_usable_time_to_pick_the_last_closed_conversation(voucher_note_client) -> None:
@@ -630,13 +633,9 @@ async def test_voucher_note_needs_a_usable_time_to_pick_the_last_closed_conversa
             200, json={"payload": {"success": True, "current_status": "open", "conversation_id": 10}}
         )
     )
-    for payload in (
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved"}]},
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": None}]},
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": ""}]},
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": 0}]},
-        {"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": "not-a-time"}]},
-    ):
+    conversation = {"id": 10, "inbox_id": 2, "status": "resolved", "contact_id": 42}
+    for timestamp in ({}, {"created_at": None}, {"created_at": ""}, {"created_at": 0}, {"created_at": "not-a-time"}):
+        payload = {"payload": [{**conversation, **timestamp}]}
         discovery.mock(return_value=httpx.Response(200, json=payload))
         with pytest.raises(ValueError):
             await client.get_or_create_conversation(42)
@@ -644,11 +643,7 @@ async def test_voucher_note_needs_a_usable_time_to_pick_the_last_closed_conversa
 
     # A usable time is still accepted, in both of the shapes Chatwoot sends.
     for created_at in (100, "2026-12-01T09:00:00Z"):
-        discovery.mock(
-            return_value=httpx.Response(
-                200, json={"payload": [{"id": 10, "inbox_id": 2, "status": "resolved", "created_at": created_at}]}
-            )
-        )
+        discovery.mock(return_value=httpx.Response(200, json={"payload": [{**conversation, "created_at": created_at}]}))
         assert await client.get_or_create_conversation(42) == 10
     assert toggle.call_count == 2
     assert not create.called
@@ -671,26 +666,20 @@ async def test_voucher_note_contact_search_must_prove_absence_before_creating(vo
             await client.get_or_create_contact(exact["phone_number"])
     assert not create.called
 
-    search.mock(return_value=httpx.Response(200, json={"payload": [], "meta": {"has_more": False}}))
+    search.mock(return_value=httpx.Response(200, json={"payload": [], "meta": {"current_page": 1, "has_more": False}}))
     create.mock(return_value=httpx.Response(201, json={"payload": {"contact": exact}}))
     assert await client.get_or_create_contact(exact["phone_number"]) == 4
     assert create.call_count == 1
 
 
 async def test_voucher_note_contact_creation_needs_a_proven_complete_first_page(voucher_note_client) -> None:
-    """§48.4: a contact is only created once the search proved it found everything.
-
-    Three answers that used to allow a create and must not: one with no
-    ``meta`` at all — absence of a statement is not a statement of absence —
-    one that describes a later page, whose end says nothing about the matches
-    before it, and one that states neither "no more" nor a count agreeing with
-    what it returned. The ordinary proven-empty search still creates.
-    """
+    """§48.4: only an explicit first and final page proves absence before a create."""
     client, router = voucher_note_client
     phone = "+490000000987"
     search = router.get("/contacts/search")
     create = router.post("/contacts").mock(return_value=httpx.Response(201, json={}))
 
+    full_page = [{"id": i, "phone_number": f"+490000001{i:03}"} for i in range(1, 16)]
     for data in (
         {"payload": []},
         {"payload": [], "meta": None},
@@ -698,23 +687,24 @@ async def test_voucher_note_contact_creation_needs_a_proven_complete_first_page(
         {"payload": [], "meta": {"count": 0, "current_page": 2}},
         {"payload": [], "meta": {"has_more": False, "current_page": "2"}},
         {"payload": [], "meta": {"total_count": 3}},
+        {"payload": [], "meta": {"has_more": False}},
+        {"payload": [], "meta": {"total_count": 0}},
+        {"payload": full_page, "meta": {"current_page": 1, "count": 15}},
     ):
         search.mock(return_value=httpx.Response(200, json=data))
         with pytest.raises(ValueError):
             await client.get_or_create_contact(phone)
     assert not create.called
 
-    # And the two shapes that DO prove it: an explicit "no more", and a count
-    # that agrees with the page — on the first page in both cases.
+    # A complete first page can be empty or contain only nonmatching cards.
     create.mock(return_value=httpx.Response(201, json={"id": 4, "phone_number": phone}))
     for data in (
         {"payload": [], "meta": {"has_more": False, "current_page": 1}},
-        {"payload": [], "meta": {"count": 0, "current_page": "1"}},
-        {"payload": [], "meta": {"total_count": 0}},
+        {"payload": full_page, "meta": {"count": 15, "has_more": False, "current_page": "1"}},
     ):
         search.mock(return_value=httpx.Response(200, json=data))
         assert await client.get_or_create_contact(phone) == 4
-    assert create.call_count == 3
+    assert create.call_count == 2
 
     # The proof is about CREATING. A search that found this customer's exact
     # card needs none of it — there is nothing to conclude from absence — while
@@ -730,7 +720,7 @@ async def test_voucher_note_contact_creation_needs_a_proven_complete_first_page(
         search.mock(return_value=httpx.Response(200, json=data))
         with pytest.raises(ValueError):
             await client.get_or_create_contact(phone)
-    assert create.call_count == 3
+    assert create.call_count == 2
 
 
 async def test_voucher_note_route_failures_do_not_log_provider_payload(voucher_note_client, caplog) -> None:

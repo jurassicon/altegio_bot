@@ -3769,10 +3769,13 @@ function rememberPendingLaunch(request) {
   }
 }
 
-/* The follow-up answer's own draft keys. Named once: the capture, the
-   carry-over and the clearing in ``createPreview`` all have to agree about
-   what exactly is migrated. */
-const FOLLOWUP_DRAFT_KEYS = ["followup-mode", "followup-start", "followup-end"];
+function followupDraftFromForm() {
+  return {
+    "followup-mode": document.querySelector('input[name="followup-mode"]:checked')?.value || null,
+    "followup-start": document.getElementById("followup-start")?.value || null,
+    "followup-end": document.getElementById("followup-end")?.value || null
+  };
+}
 
 /* The operator's follow-up answer, or null when they have not given one.
 
@@ -3800,15 +3803,12 @@ function followupLabel(selection) {
 }
 
 function followupChanged() {
-  const picked = document.querySelector('input[name="followup-mode"]:checked');
+  const draft = followupDraftFromForm();
+  const mode = draft["followup-mode"];
   const window_ = document.getElementById("followup-window");
-  const chosen = Boolean(picked) && picked.value !== "off";
+  const chosen = mode !== null && mode !== "off";
   if (window_) window_.classList.toggle("d-none", !chosen);
-  writeDraft("followup-mode", picked ? picked.value : null);
-  const start = document.getElementById("followup-start");
-  const end = document.getElementById("followup-end");
-  writeDraft("followup-start", start && start.value ? start.value : null);
-  writeDraft("followup-end", end && end.value ? end.value : null);
+  for (const [name, value] of Object.entries(draft)) writeDraft(name, value);
   const note = document.getElementById("followup-note");
   if (note) {
     const selection = followupSelection();
@@ -3933,7 +3933,7 @@ let STOP_IN_FLIGHT = false;
    running chain or a batch has been seen, an unreadable status read must not
    take the control away — a 503 from the status endpoint is exactly when an
    operator reaches for STOP, and the stop endpoint is a different write that
-   does not depend on it. It is only ever set to true. */
+   does not depend on it. */
 let STOP_AVAILABLE = INITIAL_STOP_AVAILABLE;
 
 /* Which chain this page could stop right now, or null.
@@ -3951,9 +3951,8 @@ function stoppableChainId() {
   return INITIAL_CHAIN_ID;
 }
 
-/* Show the control while there is something to stop. Called from the status
-   success path with ``known``, from the unreadable path without it, and once at
-   start-up, so all three agree.
+/* Show the control while there is something to stop. The launch and STOP
+   responses can update it before the independent status read completes.
 
    ``known`` is the whole distinction. A PROVEN finished chain with no batch has
    nothing left to stop, so the control goes away. An unreadable status proves
@@ -4043,6 +4042,8 @@ async function launchChain() {
     return;
   }
   if (CHAIN_STATE === null || data.workflow.workflow_id >= CHAIN_STATE.workflow_id) CHAIN_STATE = data.workflow;
+  renderChainProgress(CHAIN_STATE);
+  applyStopAvailability(null);
   renderChainSummary();
   setAlert(
     "success",
@@ -4076,15 +4077,17 @@ async function stopUnified() {
   STOP_IN_FLIGHT = true;
   const result = await postJson("/ops/voucher-mailings/api/chain/stop", {workflow_id: workflowId});
   const data = result.data || {};
-  if (result.undecided || (data.accepted === true && data.workflow?.workflow_id !== workflowId)) {
-    setAlert("warning", undecidedLabel(result) + ". Проверьте состояние ниже.");
-  } else if (data.accepted === true) {
+  const acknowledged = !result.undecided && data.accepted === true && data.workflow?.workflow_id === workflowId;
+  if (acknowledged) {
     setAlert("warning", "Запрос на остановку сохранён.");
+  } else if (result.undecided || data.accepted === true) {
+    setAlert("warning", undecidedLabel(result) + ". Проверьте состояние ниже.");
   } else {
     const reasons = (data.reasons || []).map(reasonLabel).join(" · ");
     setAlert("warning", refusalLabel(result) || "Остановка не принята" + (reasons ? ": " + reasons : "."));
   }
   STOP_IN_FLIGHT = false;
+  applyStopAvailability(acknowledged);
   await refreshUnified();
 }
 
@@ -4108,11 +4111,9 @@ async function createPreview() {
   }
   if (button) button.disabled = true;
   if (status) status.innerHTML = escapeHtml("Создаю preview — это читает EasyWeek и может занять минуту…");
-  /* The follow-up answer as it stands NOW, captured before the request goes
-     out. It is what will be carried over to the new preview, and it is what
-     this tab is allowed to clear afterwards — see below. */
-  const captured = {};
-  for (const name of FOLLOWUP_DRAFT_KEYS) captured[name] = readDraft(name);
+  /* Capture the answer shown in this tab. Another tab can have saved a
+     different answer in the shared draft already. */
+  const captured = Object.entries(followupDraftFromForm());
   let response = null;
   try {
     response = await fetch("/ops/campaigns/new-clients/preview", {
@@ -4146,14 +4147,11 @@ async function createPreview() {
       escapeHtml("Preview не создан. Проверьте период и готовность филиала.") + "</span>";
     return;
   }
-  for (const name of FOLLOWUP_DRAFT_KEYS) {
-    writeDraft(name, captured[name], data.id);
-    /* Clear ONLY the version that was carried over. The pre-preview draft is
-       shared by every tab on this page, so a second tab editing the answer
-       while this request was in flight has already replaced it — and wiping
-       the key wholesale threw that newer edit away. A value that no longer
-       matches what was migrated belongs to that other tab and stays. */
-    if (readDraft(name) === captured[name]) writeDraft(name, null);
+  for (const [name, value] of captured) writeDraft(name, value, data.id);
+  /* Preserve the entire newer answer, including any fields that still match
+     this tab's version. The shared draft is one choice with one window. */
+  if (captured.every(([name, value]) => readDraft(name) === value)) {
+    for (const [name] of captured) writeDraft(name, null);
   }
   window.location.href = "/ops/voucher-mailings/unified?preview_run_id=" + encodeURIComponent(data.id);
 }
