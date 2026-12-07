@@ -62,6 +62,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
@@ -143,6 +144,7 @@ _FULL_OUTCOMES: Final = frozenset({"frozen", "applied"})
 # needs to know their single confirmation was not accepted, or that the chain it
 # started has stopped and will not continue on its own.
 CHAIN_IN_FLIGHT: Final = "voucher_chain_already_running"
+CHAIN_CONFIRMATION_CONFLICT: Final = "voucher_chain_confirmation_conflict"
 CHAIN_PREVIEW_ALREADY_FROZEN: Final = "voucher_chain_preview_already_frozen"
 CHAIN_COMPOSITION_UNPROVEN: Final = "voucher_chain_composition_unproven"
 CHAIN_FOLLOWUP_UNCHOSEN: Final = "voucher_chain_followup_not_chosen"
@@ -262,6 +264,89 @@ async def _workflow_tables_exist(session: AsyncSession) -> bool:
     return await session.scalar(func.to_regclass(EasyWeekVoucherMailingWorkflow.__tablename__)) is not None
 
 
+async def stopped_before_freeze(session: AsyncSession, *, preview_run_id: int) -> bool:
+    """Read the terminal STOP recorded before any batch existed under the preview lock."""
+    return (
+        await session.scalar(
+            select(EasyWeekVoucherMailingWorkflow.id)
+            .where(
+                EasyWeekVoucherMailingWorkflow.campaign_run_id == preview_run_id,
+                EasyWeekVoucherMailingWorkflow.batch_id.is_(None),
+                EasyWeekVoucherMailingWorkflow.halted_reason == STOP_TERMINAL,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+async def lock_freeze_authority(
+    session: AsyncSession,
+    *,
+    claim: ledger_module.WorkflowFreezeClaim | None,
+    preview_run_id: int,
+    frozen_digest: str,
+    plan_digest: str,
+) -> tuple[EasyWeekVoucherMailingWorkflow | None, EasyWeekVoucherProductionOperation | None, str | None]:
+    """Use the preview lock to serialize STOP and the batch's first durable write."""
+    if claim is None:
+        if not await _workflow_tables_exist(session):
+            return None, None, None
+        if await stopped_before_freeze(session, preview_run_id=preview_run_id):
+            return None, None, STOP_TERMINAL
+        active = await session.scalar(
+            select(EasyWeekVoucherMailingWorkflow.id).where(
+                EasyWeekVoucherMailingWorkflow.campaign_run_id == preview_run_id,
+                EasyWeekVoucherMailingWorkflow.status == VOUCHER_WORKFLOW_RUNNING,
+            )
+        )
+        return None, None, CHAIN_IN_FLIGHT if active is not None else None
+
+    parent = await session.get(EasyWeekVoucherMailingWorkflow, claim.workflow_id, with_for_update=True)
+    if parent is None or parent.campaign_run_id != preview_run_id:
+        return None, None, CHAIN_STAGE_NOT_PROVEN
+    if parent.halted_reason == STOP_TERMINAL:
+        return None, None, STOP_TERMINAL
+    approval = await session.scalar(
+        select(EasyWeekVoucherProductionApproval)
+        .select_from(EasyWeekVoucherMailingWorkflowStage)
+        .join(
+            EasyWeekVoucherProductionApproval,
+            EasyWeekVoucherMailingWorkflowStage.approval_id == EasyWeekVoucherProductionApproval.id,
+        )
+        .join(
+            EasyWeekVoucherProductionOperation,
+            EasyWeekVoucherProductionOperation.approval_id == EasyWeekVoucherProductionApproval.id,
+        )
+        .where(
+            EasyWeekVoucherMailingWorkflowStage.workflow_id == parent.id,
+            EasyWeekVoucherMailingWorkflowStage.stage == STAGE_FREEZE,
+            EasyWeekVoucherProductionOperation.id == claim.operation_id,
+        )
+    )
+    if (
+        approval is None
+        or approval.stage != STAGE_FREEZE
+        or approval.plan_digest != plan_digest
+        or approval.frozen_digest != frozen_digest
+    ):
+        return None, None, CHAIN_STAGE_NOT_PROVEN
+    refusal = await authorization_reason(session, parent=parent, approval=approval, now=utcnow())
+    if refusal is not None:
+        return None, None, refusal
+    operation = await session.get(EasyWeekVoucherProductionOperation, claim.operation_id, with_for_update=True)
+    if (
+        operation is None
+        or operation.batch_id is not None
+        or operation.status != VOUCHER_PRODUCTION_OPERATION_RUNNING
+        or operation.lease_owner != claim.owner
+        or operation.lease_expires_at is None
+        or operation.lease_expires_at <= utcnow()
+    ):
+        return None, None, CHAIN_STAGE_NOT_PROVEN
+    return parent, operation, None
+
+
 async def authorization_reason(
     session: AsyncSession,
     *,
@@ -271,7 +356,7 @@ async def authorization_reason(
 ) -> str | None:
     """Derivation, consumption, and execution share the same parent checks."""
     if parent.status != VOUCHER_WORKFLOW_RUNNING:
-        return CHAIN_STAGE_NOT_PROVEN
+        return STOP_TERMINAL if parent.halted_reason == STOP_TERMINAL else CHAIN_STAGE_NOT_PROVEN
     if now >= parent.expires_at:
         return PLAN_EXPIRED
     if not settings.easyweek_voucher_production_mailing_enabled:
@@ -352,6 +437,10 @@ async def confirmation_reason(
         # its operation. Pending manual offers cannot enter an active chain.
         if approval.status == "consumed":
             return None
+        if approval.stage == STAGE_FREEZE and await stopped_before_freeze(
+            session, preview_run_id=approval.campaign_run_id
+        ):
+            return STOP_TERMINAL
         active = await session.scalar(
             select(EasyWeekVoucherMailingWorkflow.id).where(
                 EasyWeekVoucherMailingWorkflow.campaign_run_id == approval.campaign_run_id,
@@ -369,23 +458,23 @@ async def confirmation_reason(
 
 async def execution_authority(
     session_maker: async_sessionmaker[AsyncSession], *, approval_id: int, now: datetime
-) -> tuple[datetime | None, str | None, str | None]:
-    """Return the parent deadline, sender binding and any refusal."""
+) -> tuple[int | None, datetime | None, str | None, str | None]:
+    """Return the parent ID, deadline, sender binding and any refusal."""
     async with session_maker() as session:
         if not await _workflow_tables_exist(session):
-            return None, None, None
+            return None, None, None, None
         parent = await session.scalar(
             select(EasyWeekVoucherMailingWorkflow)
             .join(EasyWeekVoucherMailingWorkflowStage)
             .where(EasyWeekVoucherMailingWorkflowStage.approval_id == approval_id)
         )
         if parent is None:
-            return None, None, None
+            return None, None, None, None
         approval = await session.get(EasyWeekVoucherProductionApproval, approval_id)
         if approval is None:
-            return None, None, CHAIN_STAGE_NOT_PROVEN
+            return None, None, None, CHAIN_STAGE_NOT_PROVEN
         refusal = await authorization_reason(session, parent=parent, approval=approval, now=now)
-        return parent.expires_at, parent.sender_digest, refusal
+        return parent.id, parent.expires_at, parent.sender_digest, refusal
 
 
 @dataclass(frozen=True)
@@ -409,6 +498,7 @@ class StoredWorkflow:
     authorized_at: datetime
     expires_at: datetime
     current_stage: str | None
+    blocked_stage: str | None
     halted_reason: str | None
     finished_at: datetime | None
     authority_digest: str
@@ -459,6 +549,7 @@ class StoredWorkflow:
             "authorized_at": self.authorized_at.isoformat(),
             "expires_at": self.expires_at.isoformat(),
             "current_stage": self.current_stage,
+            "blocked_stage": self.blocked_stage,
             "halted_reason": self.halted_reason,
             "finished_at": self.finished_at.isoformat() if self.finished_at else None,
             "stages": list(CHAIN_STAGES),
@@ -487,6 +578,7 @@ def _workflow(row: EasyWeekVoucherMailingWorkflow) -> StoredWorkflow:
         authorized_at=row.authorized_at,
         expires_at=row.expires_at,
         current_stage=row.current_stage,
+        blocked_stage=row.blocked_stage,
         halted_reason=row.halted_reason,
         finished_at=row.finished_at,
         authority_digest=str(row.authority_digest),
@@ -554,9 +646,8 @@ class LaunchOutcome:
 
     workflow: StoredWorkflow | None
     reasons: tuple[str, ...] = ()
-    # True only for the call that created the chain. A double-click, a retried
-    # POST, a refresh and a second tab get the SAME chain with ``created=False``,
-    # which is how the API answers "your press worked, once" rather than failing.
+    # True only for the call that created the chain. An exact confirmation
+    # replay returns that chain with created=False, even after it finishes.
     created: bool = False
 
     @property
@@ -753,6 +844,7 @@ async def launch(
     confirmed_count: int,
     confirmed_nominal_minor: int,
     confirmed_composition_digest: str,
+    confirmation_id: UUID,
     transports: Any | None = None,
     now: datetime | None = None,
 ) -> LaunchOutcome:
@@ -760,12 +852,13 @@ async def launch(
 
     The order is the point:
 
-    1. the deployment's own fences — the production fence and a running
+    1. exact replays, even after terminal states, binding the original account,
+       session and decision to the ID submitted for that confirmation;
+    2. the deployment's own fences — the production fence and a running
        executor — so a launch that could not be executed refuses with a reason
        rather than parking;
-    2. the follow-up answer, including its configuration, so a chosen schedule
+    3. the follow-up answer, including its configuration, so a chosen schedule
        that cannot be created stops the launch instead of disappearing;
-    3. an existing live chain, returned rather than duplicated;
     4. the audience, re-proven LIVE on the server, and then compared against the
        three values the operator was shown. The browser's numbers are COMPARED,
        never used: what they prove is that a human agreed to this list, this
@@ -780,38 +873,73 @@ async def launch(
     from altegio_bot.campaigns.easyweek_voucher_production import dispatch as dispatch_module
 
     moment = now or utcnow()
-    if not settings.easyweek_voucher_production_mailing_enabled:
-        return LaunchOutcome(workflow=None, reasons=(PRODUCTION_DISABLED,))
-    if not settings.easyweek_voucher_production_executor_enabled:
-        return LaunchOutcome(workflow=None, reasons=(EXECUTOR_UNAVAILABLE,))
+
+    async def replay(session: AsyncSession) -> LaunchOutcome | None:
+        existing = await session.scalar(
+            select(EasyWeekVoucherMailingWorkflow).where(
+                EasyWeekVoucherMailingWorkflow.confirmation_id == confirmation_id
+            )
+        )
+        if existing is None:
+            return None
+        if (
+            existing.campaign_run_id != preview_run_id
+            or existing.principal != principal.account
+            or existing.session_fingerprint != principal.session_fingerprint
+            or existing.identification_limit != principal.identification_limit
+            or existing.composition_digest != confirmed_composition_digest
+            or existing.recipient_count != confirmed_count
+            or existing.nominal_total_minor != confirmed_nominal_minor
+            or existing.followup_choice != followup.mode
+            or existing.followup_start_days != followup.start_days
+            or existing.followup_end_days != followup.end_days
+        ):
+            return LaunchOutcome(workflow=None, reasons=(CHAIN_CONFIRMATION_CONFLICT,))
+        return LaunchOutcome(workflow=_workflow(existing))
+
+    async def existing_decision(session: AsyncSession) -> LaunchOutcome | None:
+        result = await replay(session)
+        if result is not None:
+            return result
+        if await stopped_before_freeze(session, preview_run_id=preview_run_id):
+            return LaunchOutcome(workflow=None, reasons=(STOP_TERMINAL,))
+        active = await session.scalar(
+            select(EasyWeekVoucherMailingWorkflow.id).where(
+                EasyWeekVoucherMailingWorkflow.campaign_run_id == preview_run_id,
+                EasyWeekVoucherMailingWorkflow.status == VOUCHER_WORKFLOW_RUNNING,
+            )
+        )
+        if active is not None:
+            return LaunchOutcome(workflow=None, reasons=(CHAIN_CONFIRMATION_CONFLICT,))
+        if (
+            await session.scalar(
+                select(EasyWeekVoucherProductionBatch.id).where(
+                    EasyWeekVoucherProductionBatch.campaign_run_id == preview_run_id
+                )
+            )
+            is not None
+        ):
+            return LaunchOutcome(workflow=None, reasons=(CHAIN_PREVIEW_ALREADY_FROZEN,))
+        return None
 
     try:
         async with session_maker() as session:
+            if not await _workflow_tables_exist(session):
+                return LaunchOutcome(workflow=None, reasons=(DATABASE_UNAVAILABLE,))
+            await lock_preview(session, preview_run_id=preview_run_id)
+            decision = await existing_decision(session)
+            if decision is not None:
+                return decision
+            if not settings.easyweek_voucher_production_mailing_enabled:
+                return LaunchOutcome(workflow=None, reasons=(PRODUCTION_DISABLED,))
+            if not settings.easyweek_voucher_production_executor_enabled:
+                return LaunchOutcome(workflow=None, reasons=(EXECUTOR_UNAVAILABLE,))
             if followup.chosen:
                 ok, reason = await followup_available(session)
                 if not ok:
                     return LaunchOutcome(workflow=None, reasons=(reason or CHAIN_FOLLOWUP_UNAVAILABLE,))
-            existing = (
-                await session.execute(
-                    select(EasyWeekVoucherMailingWorkflow).where(
-                        EasyWeekVoucherMailingWorkflow.campaign_run_id == preview_run_id,
-                        EasyWeekVoucherMailingWorkflow.status == VOUCHER_WORKFLOW_RUNNING,
-                    )
-                )
-            ).scalar_one_or_none()
-            if existing is not None:
-                return LaunchOutcome(
-                    workflow=_workflow(existing),
-                    reasons=(CHAIN_IN_FLIGHT,),
-                )
-        frozen = await ledger_module.load_for_preview(session_maker, campaign_run_id=preview_run_id)
     except SQLAlchemyError:
         return LaunchOutcome(workflow=None, reasons=(DATABASE_UNAVAILABLE,))
-
-    if frozen.exists:
-        # §48.1: this launch path is for a NEW mailing. A preview that already
-        # became a batch keeps its existing manual stages and its own recovery.
-        return LaunchOutcome(workflow=None, reasons=(CHAIN_PREVIEW_ALREADY_FROZEN,))
 
     if followup.chosen:
         from altegio_bot.campaigns.easyweek_voucher_followup.preview import prove_meta_followup_template
@@ -920,6 +1048,7 @@ async def launch(
         followup_choice=followup.mode,
         followup_start_days=followup.start_days,
         followup_end_days=followup.end_days,
+        confirmation_id=confirmation_id,
         authority_digest=digest,
         authorized_at=moment,
         # The unchanged 30-minute horizon of §42/§43.4, measured from the
@@ -934,23 +1063,9 @@ async def launch(
                 run = await lock_preview(session, preview_run_id=preview_run_id)
                 if run is None or (run.period_start, run.period_end) != (period_start, period_end):
                     return LaunchOutcome(workflow=None, reasons=(COMPOSITION_DRIFTED,))
-                existing = await session.scalar(
-                    select(EasyWeekVoucherMailingWorkflow).where(
-                        EasyWeekVoucherMailingWorkflow.campaign_run_id == preview_run_id,
-                        EasyWeekVoucherMailingWorkflow.status == VOUCHER_WORKFLOW_RUNNING,
-                    )
-                )
-                if existing is not None:
-                    return LaunchOutcome(workflow=_workflow(existing), reasons=(CHAIN_IN_FLIGHT,))
-                if (
-                    await session.scalar(
-                        select(EasyWeekVoucherProductionBatch.id).where(
-                            EasyWeekVoucherProductionBatch.campaign_run_id == preview_run_id
-                        )
-                    )
-                    is not None
-                ):
-                    return LaunchOutcome(workflow=None, reasons=(CHAIN_PREVIEW_ALREADY_FROZEN,))
+                decision = await existing_decision(session)
+                if decision is not None:
+                    return decision
                 # The manual FREEZE claim takes the same preview lock in its
                 # confirmation transaction. A queued claim can predate a batch.
                 if (
@@ -971,12 +1086,15 @@ async def launch(
                 await session.flush()
                 stored = _workflow(row)
     except IntegrityError:
-        # The partial unique index fired: another request created this
-        # preview's chain concurrently. Hand that one back — never a second.
-        live = await live_for_preview(session_maker, preview_run_id=preview_run_id)
-        if live is None:
-            return LaunchOutcome(workflow=None, reasons=(CHAIN_IN_FLIGHT,))
-        return LaunchOutcome(workflow=live, reasons=(CHAIN_IN_FLIGHT,))
+        # One ID can race across different previews, which take different
+        # locks. The persisted meaning of the confirmation wins.
+        try:
+            async with session_maker() as session:
+                await lock_preview(session, preview_run_id=preview_run_id)
+                decision = await existing_decision(session)
+        except SQLAlchemyError:
+            return LaunchOutcome(workflow=None, reasons=(DATABASE_UNAVAILABLE,))
+        return decision or LaunchOutcome(workflow=None, reasons=(DATABASE_UNAVAILABLE,))
     except SQLAlchemyError:
         return LaunchOutcome(workflow=None, reasons=(DATABASE_UNAVAILABLE,))
 
@@ -996,6 +1114,62 @@ async def launch(
         },
     )
     return LaunchOutcome(workflow=stored, reasons=(), created=True)
+
+
+async def stop_workflow(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    workflow_id: int,
+    principal: operations_module.OpsPrincipal,
+) -> LaunchOutcome:
+    """Persist STOP on the preview or its batch, depending on which won the lock."""
+    try:
+        async with session_maker() as session:
+            async with session.begin():
+                preview_run_id = await session.scalar(
+                    select(EasyWeekVoucherMailingWorkflow.campaign_run_id).where(
+                        EasyWeekVoucherMailingWorkflow.id == workflow_id
+                    )
+                )
+                if preview_run_id is None:
+                    return LaunchOutcome(workflow=None, reasons=(CHAIN_UNKNOWN,))
+                await lock_preview(session, preview_run_id=preview_run_id)
+                parent = await session.get(EasyWeekVoucherMailingWorkflow, workflow_id, with_for_update=True)
+                if parent is None:
+                    return LaunchOutcome(workflow=None, reasons=(CHAIN_UNKNOWN,))
+                if parent.batch_id is not None:
+                    state = await ledger_module.request_stop_in_session(
+                        session, batch_id=parent.batch_id, requested_by=principal.account
+                    )
+                    if not state.active or not state.terminal:
+                        return LaunchOutcome(workflow=None, reasons=(CHAIN_STAGE_NOT_PROVEN,))
+                    detail = state.as_safe_dict()
+                else:
+                    if parent.halted_reason == STOP_TERMINAL:
+                        return LaunchOutcome(workflow=_workflow(parent))
+                    if parent.status != VOUCHER_WORKFLOW_RUNNING:
+                        return LaunchOutcome(workflow=None, reasons=(CHAIN_STAGE_NOT_PROVEN,))
+                    now = utcnow()
+                    parent.status = VOUCHER_WORKFLOW_HALTED
+                    parent.halted_reason = STOP_TERMINAL
+                    parent.blocked_stage = STAGE_FREEZE
+                    parent.finished_at = parent.updated_at = now
+                    detail = {"stop_active": True, "stop_terminal": True}
+                    await session.flush()
+                stored = _workflow(parent)
+    except SQLAlchemyError:
+        return LaunchOutcome(workflow=None, reasons=(DATABASE_UNAVAILABLE,))
+
+    await operations_module.record_audit(
+        session_maker,
+        principal=principal,
+        action="stop",
+        outcome="stop_active",
+        campaign_run_id=stored.campaign_run_id,
+        batch_id=stored.batch_id,
+        detail={"workflow_id": stored.id, **detail},
+    )
+    return LaunchOutcome(workflow=stored)
 
 
 async def _preview_period(
@@ -1019,6 +1193,7 @@ async def _finish(
     status: str,
     reason: str | None,
     now: datetime,
+    blocked_stage: str | None = None,
 ) -> StoredWorkflow | None:
     """Record a terminal state, once. There is no transition back to running."""
     async with session_maker() as session:
@@ -1036,34 +1211,11 @@ async def _finish(
                 return _workflow(row)
             row.status = status
             row.halted_reason = reason
+            row.blocked_stage = blocked_stage
             row.finished_at = now
             row.updated_at = now
             await session.flush()
             return _workflow(row)
-
-
-async def _bind_batch(
-    session_maker: async_sessionmaker[AsyncSession],
-    *,
-    workflow_id: int,
-    batch_id: int,
-    now: datetime,
-) -> None:
-    """Write the batch FREEZE produced. Only ever filled in, never changed."""
-    async with session_maker() as session:
-        async with session.begin():
-            row = (
-                await session.execute(
-                    select(EasyWeekVoucherMailingWorkflow)
-                    .where(EasyWeekVoucherMailingWorkflow.id == workflow_id)
-                    .with_for_update()
-                )
-            ).scalar_one_or_none()
-            if row is None or row.batch_id is not None:
-                return
-            row.batch_id = batch_id
-            row.updated_at = now
-            await session.flush()
 
 
 @dataclass(frozen=True)
@@ -1207,8 +1359,10 @@ async def _advance_one(
         assert operation is not None
         finished_stage = str(approval.stage)
         if batch_id is None and operation.batch_id is not None:
-            batch_id = operation.batch_id
-            await _bind_batch(session_maker, workflow_id=chain.id, batch_id=batch_id, now=now)
+            # FREEZE may have committed after the executor read the parent.
+            # Refresh that binding, which was written with the batch itself.
+            refreshed = await load(session_maker, workflow_id=chain.id)
+            batch_id = refreshed.batch_id if refreshed is not None else None
         if operation.status != VOUCHER_PRODUCTION_OPERATION_COMPLETED or (operation.outcome_code not in _FULL_OUTCOMES):
             # Not a proven success. ``partial``, ``unknown``, ``stopped``,
             # ``refused``, ``expired`` and ``interrupted`` all land here, and the
@@ -1226,23 +1380,17 @@ async def _advance_one(
                 workflow_id=chain.id, action="expired" if expired else "halted", stage=finished_stage, reasons=reasons
             )
 
-        if batch_id is None:
-            batch_id = operation.batch_id
-            if batch_id is None:
-                await _finish(
-                    session_maker,
-                    workflow_id=chain.id,
-                    status=VOUCHER_WORKFLOW_HALTED,
-                    reason=CHAIN_STAGE_NOT_PROVEN,
-                    now=now,
-                )
-                return ChainStep(
-                    workflow_id=chain.id,
-                    action="halted",
-                    stage=finished_stage,
-                    reasons=(CHAIN_STAGE_NOT_PROVEN,),
-                )
-            await _bind_batch(session_maker, workflow_id=chain.id, batch_id=batch_id, now=now)
+        if batch_id is None or batch_id != operation.batch_id:
+            await _finish(
+                session_maker,
+                workflow_id=chain.id,
+                status=VOUCHER_WORKFLOW_HALTED,
+                reason=CHAIN_STAGE_NOT_PROVEN,
+                now=now,
+            )
+            return ChainStep(
+                workflow_id=chain.id, action="halted", stage=finished_stage, reasons=(CHAIN_STAGE_NOT_PROVEN,)
+            )
 
         if finished_stage == STAGE_DELIVER:
             await _finish(session_maker, workflow_id=chain.id, status=VOUCHER_WORKFLOW_COMPLETED, reason=None, now=now)
@@ -1260,10 +1408,9 @@ async def _advance_one(
                 status=VOUCHER_WORKFLOW_HALTED,
                 reason=COMPOSITION_DRIFTED,
                 now=now,
+                blocked_stage=next_stage,
             )
-            return ChainStep(
-                workflow_id=chain.id, action="halted", stage=finished_stage, reasons=(COMPOSITION_DRIFTED,)
-            )
+            return ChainStep(workflow_id=chain.id, action="halted", stage=next_stage, reasons=(COMPOSITION_DRIFTED,))
         if not _ledger_proves(snapshot, stage=next_stage, slots=chain.target_slots):
             await _finish(
                 session_maker,
@@ -1271,17 +1418,23 @@ async def _advance_one(
                 status=VOUCHER_WORKFLOW_HALTED,
                 reason=CHAIN_STAGE_NOT_PROVEN,
                 now=now,
+                blocked_stage=next_stage,
             )
-            return ChainStep(
-                workflow_id=chain.id, action="halted", stage=finished_stage, reasons=(CHAIN_STAGE_NOT_PROVEN,)
-            )
+            return ChainStep(workflow_id=chain.id, action="halted", stage=next_stage, reasons=(CHAIN_STAGE_NOT_PROVEN,))
 
     if batch_id is not None:
         stop = await ledger_module.stop_state(session_maker, batch_id=batch_id)
         safe_stop = stop.as_safe_dict()
         if safe_stop.get("stop_terminal") or safe_stop.get("stop_active"):
             reason = STOP_TERMINAL if safe_stop.get("stop_terminal") else STOP_ACTIVE
-            await _finish(session_maker, workflow_id=chain.id, status=VOUCHER_WORKFLOW_HALTED, reason=reason, now=now)
+            await _finish(
+                session_maker,
+                workflow_id=chain.id,
+                status=VOUCHER_WORKFLOW_HALTED,
+                reason=reason,
+                now=now,
+                blocked_stage=next_stage,
+            )
             return ChainStep(workflow_id=chain.id, action="halted", stage=next_stage, reasons=(reason,))
 
     moment = max(now, utcnow())
@@ -1292,8 +1445,9 @@ async def _advance_one(
             status=VOUCHER_WORKFLOW_EXPIRED,
             reason=PLAN_EXPIRED,
             now=moment,
+            blocked_stage=next_stage,
         )
-        return ChainStep(workflow_id=chain.id, action="expired", reasons=(PLAN_EXPIRED,))
+        return ChainStep(workflow_id=chain.id, action="expired", stage=next_stage, reasons=(PLAN_EXPIRED,))
 
     principal = operations_module.OpsPrincipal(
         account=chain.principal,
@@ -1326,6 +1480,7 @@ async def _advance_one(
             status=VOUCHER_WORKFLOW_EXPIRED if expired else VOUCHER_WORKFLOW_HALTED,
             reason=reasons[0][:128],
             now=max(now, utcnow()),
+            blocked_stage=next_stage,
         )
         return ChainStep(
             workflow_id=chain.id, action="expired" if expired else "halted", stage=next_stage, reasons=reasons
@@ -1374,6 +1529,7 @@ async def _consume(
             status=VOUCHER_WORKFLOW_EXPIRED if expired else VOUCHER_WORKFLOW_HALTED,
             reason=reasons[0][:128],
             now=now,
+            blocked_stage=approval.stage,
         )
         return ChainStep(
             workflow_id=chain.id, action="expired" if expired else "halted", stage=approval.stage, reasons=reasons
@@ -1403,6 +1559,7 @@ async def _consume(
 
 __all__ = [
     "CHAIN_COMPOSITION_UNPROVEN",
+    "CHAIN_CONFIRMATION_CONFLICT",
     "CHAIN_DERIVED_STAGE",
     "CHAIN_FOLLOWUP_TEMPLATE_UNPROVEN",
     "CHAIN_FOLLOWUP_UNAVAILABLE",
@@ -1425,4 +1582,5 @@ __all__ = [
     "launch",
     "live_for_preview",
     "load",
+    "stop_workflow",
 ]

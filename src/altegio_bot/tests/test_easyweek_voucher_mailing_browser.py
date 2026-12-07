@@ -31,6 +31,7 @@ from altegio_bot.campaigns.easyweek_voucher_production import dispatch as dispat
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
 from altegio_bot.campaigns.easyweek_voucher_production import operations as operations_module
 from altegio_bot.campaigns.easyweek_voucher_production import runner as production_runner
+from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
 from altegio_bot.easyweek_voucher_mutation import VoucherMutationResponse
 from altegio_bot.models.models import (
     CampaignRecipient,
@@ -5086,14 +5087,13 @@ async def _enable_followup_for_browser(session_maker, monkeypatch) -> None:
     monkeypatch.setattr(settings, "chatwoot_enabled", False)
 
 
-async def _drain_chain(session_maker, transports, reader, *, count: int) -> int:
-    """Carry a launched chain through all four stages with the real executor."""
-    from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
+async def _drain_chain_through_pay(session_maker, transports, reader, *, count: int) -> int:
     from altegio_bot.tests.easyweek_voucher_10eur_fixtures import marker_orders as gift_orders
 
     transports.use(reader=reader)
     frozen = await _drain(session_maker)
     assert frozen is not None and frozen.stage == "freeze", frozen
+    assert (frozen.status, frozen.outcome_code, frozen.reason_codes) == ("completed", "frozen", ())
     batch_id = int(frozen.batch_id or 0)
     reader.orders.update(await gift_orders(session_maker, batch_id=batch_id))
 
@@ -5105,6 +5105,12 @@ async def _drain_chain(session_maker, transports, reader, *, count: int) -> int:
         mutator=FakeMutator(pay_sequence=[_ok(i) for i in range(count)], reader=reader, settles=settles),
     )
     assert await _drain(session_maker) is not None
+    return batch_id
+
+
+async def _drain_chain(session_maker, transports, reader, *, count: int) -> int:
+    """Carry a launched chain through all four stages with the real executor."""
+    batch_id = await _drain_chain_through_pay(session_maker, transports, reader, count=count)
     transports.use(reader=reader, sender=FakeSender())
     assert await _drain(session_maker) is not None
     # One more pass is what notices DELIVER proved out and closes the chain.
@@ -5306,6 +5312,12 @@ async def test_the_new_unified_preview_keeps_its_followup_draft_and_checks_compo
     async with page.expect_request("**/voucher-mailings/api/composition"):
         await page.reload()
     assert await page.is_checked("#followup-any")
+    await page.goto("/ops/voucher-mailings/unified")
+    assert not await page.locator('input[name="followup-mode"]:checked').count()
+    for field in ("followup-start", "followup-end"):
+        assert await page.input_value(f"#{field}") == ""
+    assert await page.input_value("#period-first") == "2026-10-01"
+    assert await page.input_value("#period-last") == "2026-10-31"
     async with session_maker() as db:
         snapshot = (await db.scalars(select(CampaignRun))).one()
         assert snapshot.mode == "preview" and snapshot.provider == "easyweek"
@@ -5327,13 +5339,154 @@ async def test_the_unified_page_can_stop_the_batch_it_discovered_without_reloadi
     assert frozen is not None and frozen.stage == "freeze" and frozen.batch_id is not None
     await page.wait_for_selector("#btn-stop:not(.d-none)")
     page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
-    async with page.expect_response("**/voucher-mailings/api/stop") as result:
+    async with page.expect_response("**/voucher-mailings/api/chain/stop") as result:
         await page.click("#btn-stop")
     assert (await result.value).ok
     stop = await ledger_module.stop_state(session_maker, batch_id=frozen.batch_id)
     assert stop.as_safe_dict()["stop_terminal"]
     assert await _drain(session_maker) is None
     await page.wait_for_function("document.querySelector('#chain-state').textContent.includes('остановлена')")
+    assert_no_page_errors(page)
+
+
+async def test_a_page_opened_during_queued_freeze_can_stop_the_workflow_terminally(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    path = f"/ops/voucher-mailings/unified?preview_run_id={run_id}"
+    await page.goto(path)
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    async with page.expect_response("**/voucher-mailings/api/chain/launch") as first:
+        await page.click("#btn-chain-launch")
+    started = await (await first.value).json()
+    assert started["workflow"]["batch_id"] is None
+    steps = await workflow_module.advance(session_maker, transports=transports)
+    assert [(step.stage, step.action) for step in steps] == [("freeze", "derived")]
+
+    # Open a second page with a running workflow but no batch in the rendered response.
+    second = watch_for_errors(await page.context.new_page())
+    await second.goto(path)
+    await second.wait_for_selector("#btn-stop:not(.d-none)")
+    assert not await second.is_visible("#launch-panel")
+    second.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+    async with second.expect_response("**/voucher-mailings/api/chain/stop") as stopped:
+        await second.click("#btn-stop")
+    assert (await stopped.value).ok
+    assert (await (await stopped.value).json())["workflow"]["status"] == "halted"
+    await _drain(session_maker)
+    assert not (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists
+
+    await second.wait_for_function("document.querySelector('#chain-state').textContent.includes('остановлена')")
+    assert "Разрешение на запуск отозвано окончательно" in await second.inner_text("#chain-state")
+    assert not await second.is_visible("#launch-panel")
+    assert not await second.is_visible("#btn-stop")
+    assert_no_page_errors(page)
+    assert_no_page_errors(second)
+
+
+async def test_a_page_opened_during_a_running_workflow_offers_a_new_launch_after_a_freeze_refusal(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    path = f"/ops/voucher-mailings/unified?preview_run_id={run_id}"
+    await page.goto(path)
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    async with page.expect_response("**/voucher-mailings/api/chain/launch") as first:
+        await page.click("#btn-chain-launch")
+    assert (await first.value).ok
+    previous_id = (await first.value).request.post_data_json["confirmation_id"]
+
+    second = watch_for_errors(await page.context.new_page())
+    await second.goto(path)
+    await second.wait_for_selector("#btn-stop:not(.d-none)")
+    assert not await second.is_visible("#launch-panel")
+    templates, reader.meta_templates = reader.meta_templates, []
+    assert await _drain(session_maker) is None
+    reader.meta_templates = templates
+
+    await second.wait_for_selector('#chain-steps li[data-stage="freeze"][data-state="stopped"]')
+    await second.wait_for_selector("#composition-table")
+    await second.wait_for_selector("#btn-chain-launch:not([disabled])")
+    async with second.expect_response("**/voucher-mailings/api/chain/launch") as fresh:
+        await second.click("#btn-chain-launch")
+    assert (await fresh.value).ok
+    assert (await fresh.value).request.post_data_json["confirmation_id"] != previous_id
+    assert_no_page_errors(page)
+    assert_no_page_errors(second)
+
+
+async def test_the_unified_page_keeps_the_exact_launch_confirmation_after_an_ambiguous_response(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    launch_url = "**/voucher-mailings/api/chain/launch"
+    confirmed = []
+
+    async def lose_first_response(route):
+        confirmed.append(route.request.post_data_json)
+        if len(confirmed) == 1:
+            await route.fulfill(status=502, body="gateway error")
+        elif len(confirmed) == 2:
+            await route.fulfill(
+                status=409,
+                json={"accepted": False, "reasons": ["voucher_production_database_unavailable"], "workflow": None},
+            )
+        else:
+            await route.continue_()
+
+    await page.route(launch_url, lose_first_response)
+    await page.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    await page.click("#btn-chain-launch")
+    await page.get_by_text("Читаю состояние с сервера.", exact=False).wait_for()
+    await page.reload()
+    retry = page.get_by_role("button", name="Повторить то же подтверждение")
+    await retry.wait_for()
+    assert len(confirmed) == 1
+    assert await page.is_disabled("#followup-unread")
+    await retry.click()
+    await page.get_by_text("Исход подтверждения неизвестен.", exact=False).wait_for()
+    async with page.expect_response(launch_url) as response:
+        await retry.click()
+    assert (await response.value).ok
+    assert len(confirmed) == 3 and confirmed[0] == confirmed[1] == confirmed[2]
+    await page.wait_for_selector("#chain-state")
+    assert_no_page_errors(page)
+
+
+async def test_a_deliver_preparation_refusal_keeps_pay_done_and_links_to_the_refund(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    await page.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    await page.click("#btn-chain-launch")
+    await page.wait_for_selector("#chain-state")
+    batch_id = await _drain_chain_through_pay(session_maker, transports, reader, count=1)
+
+    # Meta stopped listing the approved template before the worker prepared DELIVER.
+    templates, reader.meta_templates = reader.meta_templates, []
+    sender = FakeSender()
+    transports.use(reader=reader, sender=sender)
+    assert await _drain(session_maker) is None
+    assert sender.calls == 0
+    await page.wait_for_selector('#chain-steps li[data-stage="deliver"][data-state="stopped"]')
+    assert await page.is_visible('#chain-steps li[data-stage="pay"][data-state="done"]')
+
+    reader.meta_templates = templates
+    await page.get_by_role("link", name="Возврат в карточке рассылки").click()
+    await page.wait_for_url(f"**/ops/voucher-mailings/{batch_id}#slots-panel")
+    await page.locator("#slots-table button[data-slot='1']").click()
+    await page.wait_for_selector("#confirm-panel:not(.d-none)")
+    assert "Synthetic Production 1" in await page.inner_text("#confirm-summary")
     assert_no_page_errors(page)
 
 

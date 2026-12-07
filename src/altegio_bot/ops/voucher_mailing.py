@@ -36,6 +36,7 @@ import asyncio
 import json
 from collections import Counter
 from typing import Any, Final
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -63,6 +64,7 @@ from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     OPS_SESSION_REQUIRED,
     PRODUCTION_STAGES,
     STAGE_CREATE,
+    STOP_TERMINAL,
 )
 from altegio_bot.campaigns.easyweek_voucher_production.issuer import (
     APPROVED_ISSUER_DISPLAY_NAME,
@@ -202,6 +204,7 @@ class ChainLaunchRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    confirmation_id: UUID
     preview_run_id: int = Field(gt=0)
     confirmed_count: int = Field(gt=0)
     confirmed_nominal_minor: int = Field(gt=0)
@@ -211,6 +214,12 @@ class ChainLaunchRequest(BaseModel):
 
 class StopRequest(BaseModel):
     batch_id: int
+
+
+class ChainStopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    workflow_id: int = Field(gt=0)
 
 
 class ReconcileRequest(BaseModel):
@@ -431,10 +440,8 @@ async def api_chain_launch(request: Request, payload: ChainLaunchRequest) -> JSO
     request. The executor derives each stage from the row this leaves behind, so
     the work neither starts in the browser nor depends on the tab staying open.
 
-    Idempotent for the operator. A double-click, a retried POST, a refresh and a
-    second tab all end with the SAME chain and ``created: false`` — never with a
-    second one, which the partial unique index makes true in PostgreSQL rather
-    than in a disabled button.
+    An exact retry of the same confirmation rediscovers its original chain.
+    A different confirmation cannot reuse it or start a second active chain.
     """
     principal, refusal = _principal_or_error(request)
     if refusal is not None or principal is None:
@@ -443,12 +450,28 @@ async def api_chain_launch(request: Request, payload: ChainLaunchRequest) -> JSO
     outcome = await workflow_module.launch(
         SessionLocal,
         principal=principal,
+        confirmation_id=payload.confirmation_id,
         preview_run_id=payload.preview_run_id,
         followup=payload.followup,
         confirmed_count=payload.confirmed_count,
         confirmed_nominal_minor=payload.confirmed_nominal_minor,
         confirmed_composition_digest=payload.composition_digest,
     )
+    return JSONResponse(
+        status_code=200 if outcome.accepted else 409,
+        content=outcome.as_safe_dict(),
+        headers=_PRIVATE_HEADERS,
+    )
+
+
+@router.post("/api/chain/stop")
+async def api_chain_stop(request: Request, payload: ChainStopRequest) -> JSONResponse:
+    """Stop the named workflow, including while FREEZE has yet to bind a batch."""
+    principal, refusal = _principal_or_error(request)
+    if refusal is not None or principal is None:
+        return refusal or _session_error(OpsSessionError("ops_session_invalid"))
+
+    outcome = await workflow_module.stop_workflow(SessionLocal, workflow_id=payload.workflow_id, principal=principal)
     return JSONResponse(
         status_code=200 if outcome.accepted else 409,
         content=outcome.as_safe_dict(),
@@ -1540,13 +1563,14 @@ async def page_unified(request: Request, preview_run_id: int | None = None) -> s
 </div>"""
     )
 
-    # A halted attempt can be authorised again on the same preview before a batch
-    # exists. Once frozen, recovery belongs to the existing batch.
+    # A pre-FREEZE refusal or expiry can be authorised again on the same preview.
+    # An operator STOP is final. Once frozen, recovery belongs to the batch.
+    workflow_locked = chain is not None and (chain.running or chain.halted_reason == STOP_TERMINAL)
     launch_block = (
         ""
-        if preview_run_id is None or batch_id is not None or (chain is not None and chain.status == "running")
-        else """
-<div class="card mb-3 border-primary" id="launch-panel">
+        if preview_run_id is None or batch_id is not None
+        else f"""
+<div class="card mb-3 border-primary{" d-none" if workflow_locked else ""}" id="launch-panel">
   <div class="card-header bg-primary-subtle">Запуск рассылки</div>
   <div class="card-body">
     <div id="chain-summary"></div>
@@ -1606,7 +1630,7 @@ async def page_unified(request: Request, preview_run_id: int | None = None) -> s
   <div id="delivery-panel"></div>
   <div id="copy-panel"></div>
   <div class="d-flex gap-2 flex-wrap my-3" id="chain-controls">
-    <button id="btn-stop" class="btn btn-warning btn-sm d-none" onclick="stopBatch(refreshUnified)">
+    <button id="btn-stop" class="btn btn-warning btn-sm d-none" onclick="stopUnified()">
       Остановить рассылку окончательно…
     </button>
     <button id="btn-reconcile" class="btn btn-outline-secondary btn-sm d-none" onclick="reconcile(refreshUnified)">
@@ -1628,6 +1652,9 @@ const PAYMENT_ACCOUNT_LABEL = {json.dumps(contract.payment_account_label)};
 const STOP_IS_TERMINAL = true;
 const COMPOSITION_BROWSER_WAIT_SECONDS = {dispatch_module.composition_browser_wait_seconds()};
 const FOLLOWUP_READY = {json.dumps(followup_ready)};
+const INITIAL_WORKFLOW_LOCKED = {json.dumps(workflow_locked)};
+const CHAIN_STOP_TERMINAL = {json.dumps(STOP_TERMINAL)};
+const CHAIN_DATABASE_UNAVAILABLE = {json.dumps(DATABASE_UNAVAILABLE)};
 const CAMPAIGN_COMPANY_ID = {production_runner.KARLSRUHE_COMPANY_ID};
 let OFFER = null;
 let COMPOSITION = null;
@@ -3154,12 +3181,11 @@ async function confirmStage() {
   return;
 }
 
-async function stopBatch(onStatus = refreshStatus) {
-  if (BATCH_ID === null) return;
+function confirmTerminalStop() {
   /* §45.4. On the fixed €10 contract this is not a pause, so the operator is told
      what they are about to make irreversible BEFORE it is written — and told what
      it does not do, so nobody presses it expecting a refund. */
-  if (STOP_IS_TERMINAL && !window.confirm(
+  return !STOP_IS_TERMINAL || window.confirm(
       "Остановить рассылку окончательно?\n\n"
       + "Выпуск, оплата и отправка этой партии больше не возобновятся: ни новым планом,"
       + " ни новым подтверждением, ни ранее поставленной в очередь операцией.\n\n"
@@ -3167,9 +3193,11 @@ async function stopBatch(onStatus = refreshStatus) {
       + " Запрос, уже отправленный в EasyWeek или Meta, может завершиться успешно —"
       + " его фактический исход будет показан.\n\n"
       + "Останутся доступны: чтение состояния, webhooks доставки, сверка"
-      + " и отдельно подтверждаемый возврат до отправки.")) {
-    return;
-  }
+      + " и отдельно подтверждаемый возврат до отправки.");
+}
+
+async function stopBatch(onStatus = refreshStatus) {
+  if (BATCH_ID === null || !confirmTerminalStop()) return;
   const result = await postJson("/ops/voucher-mailings/api/stop", {batch_id: BATCH_ID});
   if (result.undecided) {
     /* The stop is a durable write, so "no readable answer" must not be reported as
@@ -3234,6 +3262,9 @@ function reasonLabel(reason) {
   if (reason === "voucher_chain_followup_template_unproven") return "Шаблон follow-up не подтверждён";
   if (reason === "voucher_chain_stage_not_proven") return "Успех предыдущего шага не подтверждён";
   if (reason === "voucher_chain_preview_already_frozen") return "Состав уже зафиксирован";
+  if (reason === "voucher_chain_confirmation_conflict") {
+    return "Сохранённое подтверждение отличается от этого запроса. Проверьте состояние рассылки";
+  }
   /* §45.4: the term belongs to EasyWeek, so the only validity answer left is the
      provider having said this voucher is unusable. */
   if (reason === "followup_schedule_disabled") return "Автоматический follow-up отключён";
@@ -3253,6 +3284,16 @@ function refundSlot(slot) {
   /* The slot the button carries, and nothing derived from its position in the
      table: re-sorting or re-rendering must not change whose money comes back. */
   planStage("refund", {slot: slot});
+}
+
+function refundAction(item) {
+  if (!mayRefund(item)) return "";
+  if (document.getElementById("chain-controls")) {
+    return BATCH_ID === null ? "" : '<a class="btn btn-sm btn-outline-danger" href="/ops/voucher-mailings/' +
+      encodeURIComponent(BATCH_ID) + '#slots-panel">Возврат в карточке рассылки</a>';
+  }
+  return '<button class="btn btn-sm btn-outline-danger" data-slot="' + escapeHtml(item.slot) +
+    '" onclick="refundSlot(' + Number(item.slot) + ')">Вернуть оплату</button>';
 }
 
 /* Review R7: the individual refund confirmation names the same person. */
@@ -3609,10 +3650,6 @@ function renderStatus(state) {
          name comes from the authorised recipients endpoint and is escaped like
          every other value here. */
       const who = RECIPIENTS[item.slot] || null;
-      const action = mayRefund(item)
-        ? '<button class="btn btn-sm btn-outline-danger" data-slot="' + item.slot +
-          '" onclick="refundSlot(' + item.slot + ')">Вернуть оплату</button>'
-        : "";
       rows += '<tr data-slot="' + escapeHtml(item.slot) + '"><td>' + escapeHtml(item.slot) + "</td><td>" +
         (who ? escapeHtml(who.display_name) : "<span class=\"text-muted\">…</span>") + "</td><td>" +
         (who
@@ -3626,7 +3663,7 @@ function renderStatus(state) {
         escapeHtml(item.webhook_delivered ? "да" : "нет") + "</td><td>" +
         escapeHtml(item.webhook_read ? "да" : "нет") + "</td><td>" +
         escapeHtml(item.reconciliation_required ? "да" : "нет") + "</td><td>" +
-        action + "</td></tr>";
+        refundAction(item) + "</td></tr>";
     }
     slotsArea.innerHTML = rows
       ? "<table class=\"table table-sm align-middle\" id=\"slots-table\"><thead><tr><th>№</th>" +
@@ -3660,9 +3697,8 @@ function applyStageAvailability(state) {
 # ---------------------------------------------------------------------------
 # The unified page's own script
 # ---------------------------------------------------------------------------
-# Only this page loads it, on top of `_PAGE_SCRIPT` — which is included
-# verbatim and not edited, so every decision the numeric mailing page and the
-# prepare page already depend on keeps the exact bytes it had.
+# Only this page loads it, on top of the shared `_PAGE_SCRIPT` used by the
+# numeric mailing page and prepare page.
 #
 # What is here is the chain: the follow-up answer, the launch summary, the one
 # confirmation and the progress of a chain the SERVER is running. There is
@@ -3694,6 +3730,30 @@ function writeDraft(name, value, previewId = PREVIEW_RUN_ID) {
   } catch (err) {
     /* A browser with storage switched off still works; it simply forgets the
        draft on reload. Never a reason to block a launch. */
+  }
+}
+
+/* A lost launch response can be retried from the same tab, even after reload.
+   Keep the exact confirmed request apart from editable drafts. */
+function pendingLaunchFromStorage() {
+  try {
+    const raw = window.sessionStorage.getItem(draftKey("pending-launch"));
+    const request = JSON.parse(raw);
+    return request?.preview_run_id === PREVIEW_RUN_ID && typeof request.confirmation_id === "string"
+      ? request : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function rememberPendingLaunch(request) {
+  PENDING_LAUNCH = request;
+  try {
+    const key = draftKey("pending-launch");
+    if (request === null) window.sessionStorage.removeItem(key);
+    else window.sessionStorage.setItem(key, JSON.stringify(request));
+  } catch (err) {
+    /* The current tab still holds the exact request until it is closed. */
   }
 }
 
@@ -3776,9 +3836,10 @@ function saveDraftDates() {
 /* Why this launch cannot happen yet, in the operator's words. Empty means the
    button may be pressed. Pure, so the browser-level harness runs the shipped
    decision rather than a copy of it. */
-function chainBlockers(composition, selection, chain) {
+function chainBlockers(composition, selection) {
   const reasons = [];
-  if (BATCH_ID !== null || chain?.status === "running") return ["Рассылка уже запущена."];
+  if (chainLocked()) return ["Рассылка уже запущена."];
+  if (PENDING_LAUNCH) return [];
   if (composition === null) reasons.push("Состав ещё не проверен.");
   else if (!composition.composition_known) reasons.push("Состав сейчас неизвестен — повторите проверку.");
   else if (!composition.composition_proven)
@@ -3799,6 +3860,11 @@ function chainBlockers(composition, selection, chain) {
    list, the branch and period, N, the nominal sum, the issue price SEPARATELY,
    the message and the chosen follow-up. */
 function chainSummaryRows(composition, selection) {
+  if (PENDING_LAUNCH) return [
+    ["Получателей в подтверждении", String(PENDING_LAUNCH.confirmed_count)],
+    ["Номинальная сумма", moneyLabel(PENDING_LAUNCH.confirmed_nominal_minor)],
+    ["Follow-up", followupLabel(selection)]
+  ];
   if (composition === null) return [];
   return [
     ["Филиал", "Karlsruhe " + CAMPAIGN_COMPANY_ID],
@@ -3815,8 +3881,10 @@ function renderChainSummary() {
   const button = document.getElementById("btn-chain-launch");
   const blockerArea = document.getElementById("chain-blockers");
   if (!area || !button) return;
-  const selection = followupSelection();
-  const chain = CHAIN_STATE;
+  const selection = PENDING_LAUNCH?.followup || followupSelection();
+  for (const field of document.querySelectorAll('input[name="followup-mode"], #followup-window input')) {
+    field.disabled = PENDING_LAUNCH !== null;
+  }
   let rows = "";
   for (const pair of chainSummaryRows(COMPOSITION, selection)) {
     rows += "<tr><th class=\"text-nowrap\">" + escapeHtml(pair[0]) + "</th><td>" + escapeHtml(pair[1]) +
@@ -3825,23 +3893,31 @@ function renderChainSummary() {
   area.innerHTML = rows
     ? "<table class=\"table table-sm w-auto mb-2\" id=\"chain-summary-table\">" + rows + "</table>"
     : "<p class=\"text-muted small\">Проверьте состав, чтобы увидеть сводку.</p>";
-  const blockers = chainBlockers(COMPOSITION, selection, chain);
+  const blockers = chainBlockers(COMPOSITION, selection);
   if (blockerArea) {
     blockerArea.innerHTML = blockers.length
       ? '<ul class="mb-0 text-danger" id="chain-blocker-list"><li>' +
         blockers.map(escapeHtml).join("</li><li>") + "</li></ul>"
-      : "";
+      : (PENDING_LAUNCH ? "Можно повторить сохранённое подтверждение той же рассылки." : "");
   }
   const ready = blockers.length === 0 && !COMPOSITION_BUSY && !LAUNCH_IN_FLIGHT;
   button.disabled = !ready;
-  button.textContent = COMPOSITION && COMPOSITION.proven_count
-    ? "Отправить " + COMPOSITION.proven_count + " получателям"
-    : "Отправить";
+  if (PENDING_LAUNCH) button.textContent = "Повторить то же подтверждение";
+  else button.textContent = COMPOSITION && COMPOSITION.proven_count
+    ? "Отправить " + COMPOSITION.proven_count + " получателям" : "Отправить";
 }
 
 let LAUNCH_IN_FLIGHT = false;
 let CHAIN_STATE = null;
+let AWAITING_WORKFLOW_STATE = INITIAL_WORKFLOW_LOCKED;
+let PENDING_LAUNCH = PREVIEW_RUN_ID === null ? null : pendingLaunchFromStorage();
+let STOP_IN_FLIGHT = false;
 let STATUS_SEQUENCE = 0;
+
+function chainLocked() {
+  return BATCH_ID !== null || AWAITING_WORKFLOW_STATE || CHAIN_STATE?.status === "running" ||
+    CHAIN_STATE?.halted_reason === CHAIN_STOP_TERMINAL;
+}
 
 /* The composition READ this page runs itself, plus the summary refresh the
    shared script knows nothing about. */
@@ -3855,24 +3931,28 @@ function loadComposition() {
 async function launchChain() {
   if (LAUNCH_IN_FLIGHT || COMPOSITION_BUSY) return;
   const selection = followupSelection();
-  const blockers = chainBlockers(COMPOSITION, selection, CHAIN_STATE);
+  const blockers = chainBlockers(COMPOSITION, selection);
   if (blockers.length) {
     setAlert("warning", blockers[0]);
     return;
   }
-  LAUNCH_IN_FLIGHT = true;
-  renderChainSummary();
-  setAlert("secondary", "Подтверждаем запуск…");
-  const result = await postJson("/ops/voucher-mailings/api/chain/launch", {
+  const request = PENDING_LAUNCH || {
+    confirmation_id: window.crypto.randomUUID(),
     preview_run_id: PREVIEW_RUN_ID,
     confirmed_count: COMPOSITION.recipient_count,
     confirmed_nominal_minor: COMPOSITION.total_exposure_minor,
     composition_digest: COMPOSITION.composition_digest,
     followup: selection
-  });
+  };
+  rememberPendingLaunch(request);
+  LAUNCH_IN_FLIGHT = true;
+  renderChainSummary();
+  setAlert("secondary", "Подтверждаем запуск…");
+  const result = await postJson("/ops/voucher-mailings/api/chain/launch", request);
   LAUNCH_IN_FLIGHT = false;
   const refusal = refusalLabel(result);
   if (refusal !== null) {
+    renderChainSummary();
     setAlert("danger", refusal);
     await refreshUnified();
     return;
@@ -3881,20 +3961,24 @@ async function launchChain() {
   const accepted = data.accepted === true && isJsonObject(data.workflow) &&
     Number.isSafeInteger(data.workflow.workflow_id) && data.workflow.campaign_run_id === PREVIEW_RUN_ID;
   const refused = data.accepted === false && Array.isArray(data.reasons) && data.reasons.length > 0;
-  if (result.undecided || (!accepted && !refused)) {
+  if (result.undecided || (!accepted && !refused) || (refused && data.reasons.includes(CHAIN_DATABASE_UNAVAILABLE))) {
     /* Never reported as a refusal: the chain may be running. The page re-reads
        the server, which is the only thing that knows (§48.2). */
-    setAlert("warning", undecidedLabel(result) + " Читаю состояние с сервера.");
+    renderChainSummary();
+    const message = refused ? "База данных недоступна. Исход подтверждения неизвестен." : undecidedLabel(result) + ".";
+    setAlert("warning", message + " Читаю состояние с сервера.");
     await refreshUnified();
     return;
   }
+  rememberPendingLaunch(null);
+  renderChainSummary();
   if (refused) {
     if (data.reasons.includes("voucher_production_composition_drifted")) invalidateShownComposition();
     setAlert("danger", "Запуск отклонён: " + data.reasons.map(reasonLabel).join(" · "));
     await refreshUnified();
     return;
   }
-  CHAIN_STATE = data.workflow;
+  if (CHAIN_STATE === null || data.workflow.workflow_id >= CHAIN_STATE.workflow_id) CHAIN_STATE = data.workflow;
   renderChainSummary();
   setAlert(
     "success",
@@ -3902,6 +3986,33 @@ async function launchChain() {
       ? "Рассылка разрешена. Можно закрыть страницу — цепочка выполняется на сервере."
       : "Это подтверждение уже было принято: цепочка одна и та же."
   );
+  await refreshUnified();
+  if (!chainLocked() && COMPOSITION === null) loadComposition();
+}
+
+async function stopUnified() {
+  if (STOP_IN_FLIGHT) return;
+  if (CHAIN_STATE?.status !== "running") return stopBatch(refreshUnified);
+  const confirmed = BATCH_ID === null
+    ? window.confirm("Остановить рассылку окончательно? Уже начатая фиксация может завершиться,"
+      + " после неё выпуск, оплата и отправка не начнутся.")
+    : confirmTerminalStop();
+  if (!confirmed) return;
+  const button = document.getElementById("btn-stop");
+  if (button) button.disabled = true;
+  STOP_IN_FLIGHT = true;
+  const workflowId = CHAIN_STATE.workflow_id;
+  const result = await postJson("/ops/voucher-mailings/api/chain/stop", {workflow_id: workflowId});
+  const data = result.data || {};
+  if (result.undecided || (data.accepted === true && data.workflow?.workflow_id !== workflowId)) {
+    setAlert("warning", undecidedLabel(result) + ". Проверьте состояние ниже.");
+  } else if (data.accepted === true) {
+    setAlert("warning", "Запрос на остановку сохранён.");
+  } else {
+    const reasons = (data.reasons || []).map(reasonLabel).join(" · ");
+    setAlert("warning", refusalLabel(result) || "Остановка не принята" + (reasons ? ": " + reasons : "."));
+  }
+  STOP_IN_FLIGHT = false;
   await refreshUnified();
 }
 
@@ -3962,6 +4073,9 @@ async function createPreview() {
   writeDraft("followup-mode", selected?.value || null, data.id);
   writeDraft("followup-start", document.getElementById("followup-start").value || null, data.id);
   writeDraft("followup-end", document.getElementById("followup-end").value || null, data.id);
+  for (const name of ["followup-mode", "followup-start", "followup-end"]) {
+    writeDraft(name, null);
+  }
   window.location.href = "/ops/voucher-mailings/unified?preview_run_id=" + encodeURIComponent(data.id);
 }
 
@@ -3991,7 +4105,7 @@ function chainStageLabel(stage) {
 function chainStageStates(chain) {
   const order = ["freeze", "create", "pay", "deliver"];
   if (!chain) return [];
-  const current = chain.current_stage;
+  const current = chain.blocked_stage || chain.current_stage;
   const index = order.indexOf(current);
   return order.map(function (stage, position) {
     if (chain.status === "completed") return {stage: stage, state: "done"};
@@ -4018,7 +4132,10 @@ function renderChainProgress(chain) {
   }
   const kind = chain.status === "running" ? "primary" : (chain.status === "completed" ? "success" : "danger");
   const reason = chain.halted_reason
-    ? "<div class=\"mt-1\">" + escapeHtml("Причина остановки: " + reasonLabel(chain.halted_reason)) + "</div>"
+    ? "<div class=\"mt-1\">" + escapeHtml("Причина остановки: " + (
+      chain.halted_reason === CHAIN_STOP_TERMINAL && BATCH_ID === null
+        ? "Разрешение на запуск отозвано окончательно" : reasonLabel(chain.halted_reason)
+    )) + "</div>"
     : "";
   area.innerHTML = '<div class="alert alert-' + kind + '" id="chain-state">' +
     "<b>" + escapeHtml("Цепочка " + chainStatusLabel(chain.status)) + "</b>" +
@@ -4136,11 +4253,13 @@ async function refreshUnified() {
     renderStatusUnavailable();
     return;
   }
+  const wasLocked = chainLocked();
+  AWAITING_WORKFLOW_STATE = false;
   CHAIN_STATE = state.workflow || CHAIN_STATE;
   const resolved = state.scope.batch_id;
   const newBatch = BATCH_ID === null && Number.isSafeInteger(resolved) && resolved > 0;
   if (newBatch) BATCH_ID = resolved;
-  const locked = BATCH_ID !== null || CHAIN_STATE?.status === "running";
+  const locked = chainLocked();
   document.getElementById("progress-panel").classList.toggle("d-none", CHAIN_STATE === null && BATCH_ID === null);
   document.getElementById("chain-followup").classList.toggle("d-none", locked);
   const composition = document.getElementById("composition-panel");
@@ -4152,7 +4271,10 @@ async function refreshUnified() {
   const stop = document.getElementById("btn-stop");
   const reconcileButton = document.getElementById("btn-reconcile");
   const scoped = BATCH_ID !== null;
-  if (stop) stop.classList.toggle("d-none", !scoped);
+  if (stop) {
+    stop.classList.toggle("d-none", !scoped && CHAIN_STATE?.status !== "running");
+    stop.disabled = STOP_IN_FLIGHT || Boolean(state.stop_active);
+  }
   if (reconcileButton) reconcileButton.classList.toggle("d-none", !scoped);
   const detail = document.getElementById("batch-detail");
   if (detail) {
@@ -4162,6 +4284,7 @@ async function refreshUnified() {
   const launch = document.getElementById("launch-panel");
   if (launch) launch.classList.toggle("d-none", locked);
   renderChainSummary();
+  if (launch && wasLocked && !locked) loadComposition();
   if (newBatch) {
     await loadRecipients();
     if (sequence === STATUS_SEQUENCE) {
@@ -4180,7 +4303,10 @@ function startUnifiedPage() {
   renderComposition();
   /* The composition check starts by itself as soon as the preview exists
      (§48.3). It is a READ: it freezes nothing and reaches no customer. */
-  if (document.getElementById("launch-panel")) loadComposition();
+  if (chainLocked()) {
+    document.getElementById("chain-followup").classList.add("d-none");
+    document.getElementById("composition-panel").classList.add("d-none");
+  } else if (PENDING_LAUNCH === null) loadComposition();
   loadRecipients().then(refreshUnified, refreshUnified);
   setInterval(refreshUnified, 5000);
 }

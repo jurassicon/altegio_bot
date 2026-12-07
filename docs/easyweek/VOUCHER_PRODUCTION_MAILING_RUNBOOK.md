@@ -2708,6 +2708,12 @@ Open **Ваучерные рассылки → Новая рассылка — �
 Pressing the button twice, reloading, closing the tab, opening a second tab or
 restarting the browser cannot produce a second chain, a second batch, a second
 schedule or a second external attempt. The work runs in the dedicated executor.
+The page gives each explicit confirmation its own identifier. If the launch
+response is lost, a retry from that confirmation uses the same identifier.
+The same confirmation returns the existing chain even after it stops or
+expires. A different confirmation submitted while the chain is active is
+refused. A pre-FREEZE expiry or refusal allows a fresh composition check and
+a new explicit confirmation. An operator STOP is final for that preview.
 
 ### 20.3 What the single confirmation binds
 
@@ -2720,8 +2726,13 @@ follow-up answer and one expiry.
 The authority expires after 30 minutes. It covers the start of every derived
 stage and each new mutation claim. An in-flight request keeps its independently
 recorded result. Further work stops with `voucher_production_plan_expired`.
-Continuing is a readback plus a new explicit decision on the same batch — the
-numeric mailing page's existing reconcile and per-stage confirmations.
+After FREEZE, continuing is a readback plus a new explicit decision on the
+same batch through the numeric mailing page's existing reconcile and per-stage
+confirmations. The workflow's batch link is recorded with FREEZE, so it is
+available even if the executor exits before reporting the outcome. STOP is
+available as soon as a chain exists. Before FREEZE it stops the chain directly.
+After FREEZE it uses the batch's existing STOP and recovery path. Review and
+confirm any refund on the numeric mailing page.
 
 The next stage is derived only when the previous one's operation completed with
 a full outcome **and** the ledger independently shows every authorised slot in
@@ -2729,7 +2740,8 @@ the state the next stage reads from. A terminal operation status alone is not
 proof. `partial`, `unknown`, `stopped`, `refused`, `expired` and `interrupted`
 stop the chain, as do STOP, an expired authority and material drift. The chain
 has no path back to running: nothing retries a CREATE, a PAY or a Meta POST, and
-nothing refunds automatically.
+nothing refunds automatically. When the next stage is refused before it starts,
+the unified page shows the blocked stage separately from the last attempt.
 
 ### 20.4 Administrator: the Chatwoot context of these messages
 
@@ -2746,12 +2758,17 @@ Copy state is durable and shown in Ops separately from delivery:
 * `создано` — Chatwoot answered with both ids and the exact Meta message id is
   recorded in the existing mirror registry;
 * `ожидает записи` — the note is owed and not yet attempted;
-* `не удалось` — a named refusal, for example an unconfigured Chatwoot;
+* `не удалось` — a named refusal, for example an unconfigured Chatwoot. If no
+  note POST was armed, the executor can retry after a persisted delay;
 * `не подтверждено` — Chatwoot may or may not hold the note. **Nothing reposts
   on this state.** Before POST the executor records the Chatwoot scope, inbox and
   conversation. A lost response or a worker exit leaves that state available for
   a registry check and a bounded scan of the same conversation. Missing proof
   leaves the copy unknown. Matching readback restores the exact registry link.
+
+Retry delay starts at 30 seconds and doubles up to one hour. An unknown note
+can continue to be checked after transient read failures and executor restarts.
+Once POST intent is recorded, recovery only reads the pinned conversation.
 
 A Chatwoot failure never replays a Meta POST, a CREATE or a PAY, and never turns
 a successful send into a delivery error. Reprocessing the same acceptance finds
@@ -2760,7 +2777,13 @@ the existing row instead of creating a second note.
 Copy readiness requires a usable Chatwoot installation scope and a valid
 branch inbox or the configured default inbox when the branch map is empty.
 Copy processing verifies the recipient against the actual Meta attempt before
-opening a Chatwoot conversation.
+opening a Chatwoot conversation. Contact and conversation lookups must succeed
+before it uses an existing conversation. It requires an exact contact match
+and a unique open conversation in the selected inbox. If none is open, it can
+reopen the uniquely most recent thread after confirming the server's response.
+Failed or ambiguous lookups cannot cause it to create a conversation.
+The voucher path logs the status of Chatwoot failures without the provider
+response body.
 
 ### 20.5 Administrator: Compose topology
 

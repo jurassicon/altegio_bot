@@ -58,6 +58,7 @@ from altegio_bot.chatwoot_client import (
     outbound_mirror_content_attributes,
 )
 from altegio_bot.chatwoot_mirror_registry import find_recorded_mirror_message_id, record_outbound_mirror
+from altegio_bot.easyweek_log_redaction import redact_easyweek_url_logging
 from altegio_bot.models.models import (
     PROVIDER_EASYWEEK,
     VOUCHER_NOTE_FAILED,
@@ -92,10 +93,10 @@ VOUCHER_CODE_PLACEHOLDER: Final = "XXXX-XXXX-XXXX"
 # How long one executor may hold a row before a sweep calls the lease lapsed.
 LEASE: Final = timedelta(minutes=5)
 
-# How many times a copy may be ATTEMPTED. Only ``pending``/``failed`` rows are
-# ever attempted; an ``unknown`` one is reconciled, never posted again, so this
-# bounds retries of a copy that provably did not happen and nothing else.
-MAX_ATTEMPTS: Final = 5
+# A temporary outage must not exhaust recovery before the route returns.
+# Each unsuccessful claim schedules the next one, with bounded backoff.
+_RETRY_BASE_SECONDS: Final = 30
+_RETRY_MAX_SECONDS: Final = 3600
 
 # PostgreSQL's "undefined table". The one database error this module answers
 # with "no copy is owed", because it is the one that PROVES it.
@@ -469,7 +470,9 @@ def _client_for(
 
 
 def _default_factory(inbox_id: int | None) -> ChatwootClient:
-    return ChatwootClient() if inbox_id is None else ChatwootClient(inbox_id=inbox_id)
+    # Contact search URLs carry the recipient's phone number.
+    redact_easyweek_url_logging()
+    return ChatwootClient(inbox_id=inbox_id, strict_note_routing=True)
 
 
 async def _claim(
@@ -492,7 +495,8 @@ async def _claim(
                         EasyWeekVoucherChatwootNote.status.in_(
                             [VOUCHER_NOTE_PENDING, VOUCHER_NOTE_FAILED, VOUCHER_NOTE_UNKNOWN]
                         ),
-                        EasyWeekVoucherChatwootNote.attempts < MAX_ATTEMPTS,
+                        (EasyWeekVoucherChatwootNote.next_attempt_at.is_(None))
+                        | (EasyWeekVoucherChatwootNote.next_attempt_at <= now),
                         (EasyWeekVoucherChatwootNote.lease_expires_at.is_(None))
                         | (EasyWeekVoucherChatwootNote.lease_expires_at <= now),
                     )
@@ -619,6 +623,11 @@ async def _settle(
         row.last_reason = reason
         row.lease_owner = None
         row.lease_expires_at = None
+        if result == "posted":
+            row.next_attempt_at = None
+        else:
+            delay = min(_RETRY_BASE_SECONDS * 2 ** min(note.attempts - 1, 7), _RETRY_MAX_SECONDS)
+            row.next_attempt_at = now + timedelta(seconds=delay)
         row.updated_at = now
         return result
 
@@ -646,10 +655,13 @@ async def process_once(
             if not client.scope_id:
                 return await _settle(session_maker, note=row, reason=REASON_NOT_CONFIGURED, now=moment)
             if row.status == VOUCHER_NOTE_UNKNOWN:
-                return await _reconcile(session_maker, row=row, client=client, inbox_id=inbox_id, now=moment)
+                return await _reconcile(session_maker, row=row, client=client, inbox_id=inbox_id, now=now)
             return await _post(session_maker, row=row, client=client, inbox_id=inbox_id, now=now)
         finally:
-            await client.aclose()
+            try:
+                await client.aclose()
+            except Exception as exc:  # noqa: BLE001 - closing must not log transport details
+                logger.warning("voucher Chatwoot connection close failed error=%s", type(exc).__name__)
     except SQLAlchemyError as exc:
         # Preserve a committed POST intent even if recording the outcome fails.
         logger.warning("voucher Chatwoot copy storage unavailable error=%s", type(exc).__name__)
@@ -712,11 +724,11 @@ async def _reconcile(
     row: ClaimedNote,
     client: ChatwootClient,
     inbox_id: int,
-    now: datetime,
+    now: datetime | None,
 ) -> str:
     """Read the exact pinned conversation. Never create/reopen a conversation."""
     if not row.scope_id or row.scope_id != client.scope_id or row.inbox_id != inbox_id or not row.conversation_id:
-        return await _settle(session_maker, note=row, reason=REASON_ROUTE_UNRESOLVED, now=now)
+        return await _settle(session_maker, note=row, reason=REASON_ROUTE_UNRESOLVED, now=now or utcnow())
 
     async with session_maker() as session:
         found = await find_recorded_mirror_message_id(
@@ -732,14 +744,13 @@ async def _reconcile(
         except Exception as exc:  # noqa: BLE001 - keep the durable unknown state
             logger.warning("voucher Chatwoot copy readback failed error=%s", type(exc).__name__)
     return await _settle(
-        session_maker, note=row, reason=None if found else REASON_POST_AMBIGUOUS, now=now, message_id=found
+        session_maker, note=row, reason=None if found else REASON_POST_AMBIGUOUS, now=now or utcnow(), message_id=found
     )
 
 
 __all__ = [
     "LEASE",
     "ClaimedNote",
-    "MAX_ATTEMPTS",
     "REASON_NOT_CONFIGURED",
     "REASON_POST_AMBIGUOUS",
     "REASON_RECIPIENT_UNRESOLVED",

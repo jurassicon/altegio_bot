@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import select, text
@@ -88,6 +89,7 @@ from altegio_bot.tests.easyweek_voucher_production_fixtures import (
 from altegio_bot.workers import easyweek_voucher_production_worker as worker_module
 
 LAUNCH_URL = "/ops/voucher-mailings/api/chain/launch"
+CHAIN_STOP_URL = "/ops/voucher-mailings/api/chain/stop"
 COMPOSITION_URL = "/ops/voucher-mailings/api/composition"
 STATUS_URL = "/ops/voucher-mailings/api/status"
 PLAN_URL = "/ops/voucher-mailings/api/plan"
@@ -151,6 +153,7 @@ async def _launch(
     """Press the one button, echoing the server's own numbers back as the page does."""
     payload: dict[str, Any] = {
         "preview_run_id": run_id,
+        "confirmation_id": str(uuid4()),
         "confirmed_count": view["recipient_count"],
         "confirmed_nominal_minor": view["total_exposure_minor"],
         "composition_digest": view["composition_digest"],
@@ -173,7 +176,7 @@ async def _drain(session_maker, transports: StubTransports, reader: FakeReader, 
     transports.use(reader=reader)
     finished.append(await worker_module.run_once(session_maker, owner="test-executor"))
     batch_id = (await ledger_module.load_for_preview(session_maker, campaign_run_id=_run_of(finished))).batch_id
-    assert batch_id is not None
+    assert batch_id is not None, finished[0].reason_codes
     reader.orders.update(await marker_orders(session_maker, batch_id=batch_id))
     # create
     transports.use(reader=reader, mutator=FakeMutator(create_sequence=[_ok(i) for i in range(count)]))
@@ -312,11 +315,13 @@ async def test_one_confirmation_runs_the_whole_chain_without_a_browser(
     # The two sums are reported apart, and the gift costs nothing to issue.
     assert view["total_issue_price_minor"] == 0
 
+    confirmation_id = str(uuid4())
     status, body = await _launch(
         ui_client,
         view,
         run_id=run_id,
         followup={"mode": "delivered_unread", "start_days": 7, "end_days": 10},
+        confirmation_id=confirmation_id,
     )
     assert status == 200, body
     assert body["created"] is True
@@ -397,6 +402,16 @@ async def test_one_confirmation_runs_the_whole_chain_without_a_browser(
     assert status_body["chatwoot_copy_posted"] == count
     assert status_body["chatwoot_copy_unknown"] == 0
     assert status_body["workflow"]["status"] == VOUCHER_WORKFLOW_COMPLETED
+    status, replay = await _launch(
+        ui_client,
+        view,
+        run_id=run_id,
+        followup={"mode": "delivered_unread", "start_days": 7, "end_days": 10},
+        confirmation_id=confirmation_id,
+    )
+    assert status == 200 and replay["created"] is False
+    assert replay["workflow"]["workflow_id"] == chain["workflow_id"]
+    assert replay["workflow"]["status"] == VOUCHER_WORKFLOW_COMPLETED
 
 
 async def test_no_followup_is_an_answer_and_creates_no_schedule(
@@ -463,6 +478,7 @@ async def test_a_launch_body_without_a_followup_answer_is_refused(
         LAUNCH_URL,
         json={
             "preview_run_id": run_id,
+            "confirmation_id": str(uuid4()),
             "confirmed_count": view["recipient_count"],
             "confirmed_nominal_minor": view["total_exposure_minor"],
             "composition_digest": view["composition_digest"],
@@ -498,19 +514,60 @@ async def test_a_chosen_followup_that_is_disabled_refuses_the_launch(
 
 
 async def test_a_second_press_of_the_button_does_not_create_a_second_chain(
-    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
 ):
-    """§48.5 item 2: a double-click, a retried POST and a second tab act once."""
+    """§48.5 item 2: a retry must identify both the original decision and session."""
+    from types import SimpleNamespace
+
+    from altegio_bot.ops import auth
+    from altegio_bot.tests.easyweek_voucher_mailing_ui_fixtures import csrf_for, session_cookie
+
     run_id, reader = await _seed(session_maker, count=1)
     transports.use(reader=reader)
     view = await _check(ui_client, run_id)
-    first = await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"})
+    confirmation_id = str(uuid4())
+    first = await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"}, confirmation_id=confirmation_id)
     assert first[0] == 200 and first[1]["created"] is True
-    second = await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"})
+    second = await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"}, confirmation_id=confirmation_id)
     assert second[0] == 200, second[1]
     assert second[1]["created"] is False
     assert second[1]["workflow"]["workflow_id"] == first[1]["workflow"]["workflow_id"]
-    assert second[1]["reasons"] == [workflow_module.CHAIN_IN_FLIGHT]
+    assert second[1]["reasons"] == []
+
+    for overrides in (
+        {"confirmation_id": str(uuid4())},
+        {"confirmation_id": confirmation_id, "confirmed_count": 100},
+        {"confirmation_id": confirmation_id, "composition_digest": "0" * 64},
+    ):
+        status, conflict = await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"}, **overrides)
+        assert status == 409
+        assert conflict["workflow"] is None
+        assert conflict["reasons"] == [workflow_module.CHAIN_CONFIRMATION_CONFLICT]
+
+    status, conflict = await _launch(
+        ui_client,
+        view,
+        run_id=run_id,
+        followup={"mode": "delivered_unread", "start_days": 7, "end_days": 10},
+        confirmation_id=confirmation_id,
+    )
+    assert status == 409
+    assert conflict["reasons"] == [workflow_module.CHAIN_CONFIRMATION_CONFLICT]
+
+    original_cookie = ui_client.cookies.get(auth.SESSION_COOKIE)
+    assert original_cookie
+    timestamp = int(original_cookie.split(":")[1])
+    monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: timestamp + 1))
+    new_cookie = session_cookie()
+    assert new_cookie != original_cookie
+    ui_client.cookies.set(auth.SESSION_COOKIE, new_cookie)
+    ui_client.headers.update({"X-Ops-CSRF": csrf_for(new_cookie)})
+    status, conflict = await _launch(
+        ui_client, view, run_id=run_id, followup={"mode": "off"}, confirmation_id=confirmation_id
+    )
+    assert status == 409
+    assert conflict["workflow"] is None
+    assert conflict["reasons"] == [workflow_module.CHAIN_CONFIRMATION_CONFLICT]
     async with session_maker() as session:
         rows = list((await session.execute(select(EasyWeekVoucherMailingWorkflow))).scalars().all())
     assert len(rows) == 1
@@ -639,14 +696,18 @@ async def test_a_wrong_count_or_sum_cannot_launch(
 
 
 async def test_the_thirty_minute_horizon_stops_the_chain_and_is_not_extended(
-    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
 ):
     """§48.2: the primary horizon is not widened, silently or otherwise."""
     count = 1
     run_id, reader = await _seed(session_maker, count=count)
     transports.use(reader=reader)
     view = await _check(ui_client, run_id)
-    assert (await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"}))[0] == 200
+    confirmation_id = str(uuid4())
+    status, first = await _launch(
+        ui_client, view, run_id=run_id, followup={"mode": "off"}, confirmation_id=confirmation_id
+    )
+    assert status == 200
 
     chain = await _chain(session_maker, run_id)
     assert chain is not None
@@ -668,10 +729,25 @@ async def test_the_thirty_minute_horizon_stops_the_chain_and_is_not_extended(
     assert stopped is not None
     assert stopped.status == VOUCHER_WORKFLOW_EXPIRED
     assert stopped.halted_reason == PLAN_EXPIRED
+    assert stopped.blocked_stage == "freeze"
     # Nothing was derived, so nothing was frozen.
     assert (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists is False
     # And a later pass does not resurrect it.
     assert await workflow_module.advance(session_maker, transports=transports) == []
+    with monkeypatch.context() as fenced:
+        fenced.setattr(settings, "easyweek_voucher_production_mailing_enabled", False)
+        status, replay = await _launch(
+            ui_client, view, run_id=run_id, followup={"mode": "off"}, confirmation_id=confirmation_id
+        )
+    assert status == 200
+    assert replay["created"] is False
+    assert replay["workflow"]["workflow_id"] == first["workflow"]["workflow_id"]
+    assert replay["workflow"]["status"] == VOUCHER_WORKFLOW_EXPIRED
+    assert replay["workflow"]["expires_at"] == stopped.expires_at.isoformat()
+
+    status, fresh = await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"})
+    assert status == 200 and fresh["created"] is True
+    assert fresh["workflow"]["workflow_id"] != first["workflow"]["workflow_id"]
 
 
 async def test_a_queued_stage_cannot_outlive_the_parent_authority(
@@ -764,9 +840,60 @@ async def test_a_terminal_stop_halts_the_chain_before_the_next_stage(
     assert chain is not None
     assert chain.status == VOUCHER_WORKFLOW_HALTED
     assert chain.halted_reason == STOP_TERMINAL
+    assert chain.current_stage == "freeze"
+    assert chain.blocked_stage == "create"
     # No CREATE was ever derived, so no mutation transport was opened.
     snapshot = await ledger_module.load(session_maker, batch_id=batch_id)
     assert [item.status for item in snapshot.items] == ["planned"]
+
+
+async def test_stop_while_freeze_is_running_blocks_the_batch_write(
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
+):
+    run_id, reader = await _seed(session_maker, count=1)
+    transports.use(reader=reader)
+    view = await _check(ui_client, run_id)
+    confirmation_id = str(uuid4())
+    status, launch = await _launch(
+        ui_client, view, run_id=run_id, followup={"mode": "off"}, confirmation_id=confirmation_id
+    )
+    assert status == 200
+    workflow_id = launch["workflow"]["workflow_id"]
+
+    freeze_batch = ledger_module.freeze_batch
+    before_batch_write = asyncio.Event()
+    release_batch_write = asyncio.Event()
+
+    async def paused_freeze(*args, **kwargs):
+        before_batch_write.set()
+        await release_batch_write.wait()
+        return await freeze_batch(*args, **kwargs)
+
+    monkeypatch.setattr(ledger_module, "freeze_batch", paused_freeze)
+    worker = asyncio.create_task(worker_module.run_once(session_maker, owner="test-executor"))
+    try:
+        await asyncio.wait_for(before_batch_write.wait(), timeout=10)
+        response = await ui_client.post(CHAIN_STOP_URL, json={"workflow_id": workflow_id})
+        assert response.status_code == 200, response.text
+        stopped = response.json()["workflow"]
+        assert stopped["batch_id"] is None
+        assert stopped["status"] == VOUCHER_WORKFLOW_HALTED
+        assert stopped["halted_reason"] == STOP_TERMINAL
+        assert stopped["blocked_stage"] == "freeze"
+    finally:
+        release_batch_write.set()
+        operation = await worker
+
+    assert operation is not None and operation.reason_codes == (STOP_TERMINAL,)
+    assert not (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists
+    assert await workflow_module.advance(session_maker, transports=transports) == []
+    status, replay = await _launch(
+        ui_client, view, run_id=run_id, followup={"mode": "off"}, confirmation_id=confirmation_id
+    )
+    assert status == 200 and replay["created"] is False
+    assert replay["workflow"] == stopped
+    status, fresh = await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"})
+    assert status == 409 and fresh["reasons"] == [STOP_TERMINAL]
 
 
 async def test_an_unknown_send_outcome_halts_the_chain_without_a_second_attempt(
@@ -826,6 +953,7 @@ async def test_an_unproven_composition_cannot_launch(
             "preview_run_id": run_id,
             "confirmed_count": 1,
             "confirmed_nominal_minor": CONTRACT.face_value_minor,
+            "confirmation_id": str(uuid4()),
             "composition_digest": "a" * 64,
             "followup": {"mode": "off"},
         },
@@ -883,6 +1011,52 @@ async def test_a_crash_between_deriving_and_queueing_a_stage_is_recovered(
     async with session_maker() as session:
         batches = list((await session.execute(select(EasyWeekVoucherProductionBatch))).scalars().all())
     assert len(batches) == 1
+
+
+async def test_interrupted_freeze_preserves_batch_ownership_and_uses_batch_stop(
+    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
+):
+    run_id, reader = await _seed(session_maker, count=1)
+    transports.use(reader=reader)
+    view = await _check(ui_client, run_id)
+    status, launch = await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"})
+    assert status == 200
+    workflow_id = launch["workflow"]["workflow_id"]
+    steps = await workflow_module.advance(session_maker, transports=transports)
+    assert [step.action for step in steps] == ["derived"]
+    claimed = await operations_module.claim_next_operation(session_maker, owner="lost-executor")
+    assert claimed is not None and claimed.batch_id is None
+
+    async def lose_process_after_commit(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as crashing:
+        crashing.setattr(operations_module, "finish_operation", lose_process_after_commit)
+        with pytest.raises(asyncio.CancelledError):
+            await dispatch_module.execute_operation(
+                session_maker, operation=claimed, owner="lost-executor", transports=transports
+            )
+
+    batch = await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)
+    assert batch.exists and batch.batch_id is not None
+    bound = await workflow_module.for_batch(session_maker, batch_id=batch.batch_id)
+    assert bound is not None and bound.id == workflow_id
+    stored = await operations_module.load_operation(session_maker, operation_id=claimed.id)
+    assert stored is not None and stored.batch_id == batch.batch_id
+
+    # STOP reaches the existing batch before the executor even records that it
+    # lost the lease, because the association was settled with FREEZE.
+    response = await ui_client.post(CHAIN_STOP_URL, json={"workflow_id": workflow_id})
+    assert response.status_code == 200, response.text
+    persisted_stop = await ledger_module.stop_state(session_maker, batch_id=batch.batch_id)
+    assert persisted_stop.active and persisted_stop.terminal
+    (interrupted,) = await operations_module.interrupt_abandoned(session_maker, include_all_running=True)
+    assert interrupted.id == claimed.id and interrupted.batch_id == batch.batch_id
+    (step,) = await workflow_module.advance(session_maker, transports=transports)
+    assert step.action == "halted" and step.stage == "freeze"
+    after = await workflow_module.for_batch(session_maker, batch_id=batch.batch_id)
+    assert after is not None and after.status == VOUCHER_WORKFLOW_HALTED
+    assert await operations_module.claim_next_operation(session_maker, owner="new-executor") is None
 
 
 # ===========================================================================
@@ -1149,9 +1323,12 @@ async def test_an_ambiguous_chatwoot_answer_is_unknown_and_never_reposted(
     if worker_lost:
         with pytest.raises(asyncio.CancelledError):
             await chatwoot_notes.process_once(session_maker, owner="test-executor", now=moment)
+        assert await chatwoot_notes.process_once(session_maker, owner="replacement", now=moment) is None
         moment += chatwoot_notes.LEASE + timedelta(seconds=1)
     else:
         assert await chatwoot_notes.process_once(session_maker, owner="test-executor", now=moment) == "unknown"
+        assert await chatwoot_notes.process_once(session_maker, owner="replacement", now=moment) is None
+        moment = (await _notes(session_maker))[0].next_attempt_at
     assert [note.status for note in await _notes(session_maker)] == [VOUCHER_NOTE_UNKNOWN]
     assert len(chatwoot.posted) == 1
 
@@ -1160,7 +1337,14 @@ async def test_an_ambiguous_chatwoot_answer_is_unknown_and_never_reposted(
     monkeypatch.setattr(settings, "chatwoot_enabled", False)
     assert await chatwoot_notes.process_once(session_maker, owner="replacement", now=moment) == "unknown"
     monkeypatch.setattr(settings, "chatwoot_enabled", True)
-    assert await chatwoot_notes.process_once(session_maker, owner="replacement", now=moment) == "unknown"
+    assert await chatwoot_notes.process_once(session_maker, owner="replacement", now=moment) is None
+    assert not chatwoot.scanned
+    moment = (await _notes(session_maker))[0].next_attempt_at
+    for _ in range(6):
+        assert await chatwoot_notes.process_once(session_maker, owner="replacement", now=moment) == "unknown"
+        (note,) = await _notes(session_maker)
+        assert note.next_attempt_at == moment + timedelta(seconds=min(30 * 2 ** (note.attempts - 1), 3600))
+        moment = note.next_attempt_at
     # Reconciled, not reposted: still exactly one attempted post.
     assert len(chatwoot.posted) == 1
     assert chatwoot.scanned
@@ -1183,9 +1367,25 @@ async def test_an_ambiguous_chatwoot_answer_is_unknown_and_never_reposted(
 
 
 async def test_a_chatwoot_configuration_problem_is_shown_and_sends_nothing_twice(
-    session_maker, production_configuration, binding_key, executor_enabled, ui_client, transports, monkeypatch
+    session_maker,
+    production_configuration,
+    binding_key,
+    executor_enabled,
+    chatwoot_configured,
+    ui_client,
+    transports,
+    monkeypatch,
+    caplog,
 ):
-    """§48.4: a configuration problem is visible before launch and fails the copy only."""
+    """A durable note survives more than the old five failed claims and recovers."""
+    import json
+    import logging
+
+    import httpx
+    import respx
+
+    from altegio_bot.utils import utcnow
+
     monkeypatch.setattr(settings, "chatwoot_enabled", False, raising=False)
     count = 1
     run_id, reader = await _seed(session_maker, count=count)
@@ -1196,14 +1396,56 @@ async def test_a_chatwoot_configuration_problem_is_shown_and_sends_nothing_twice
     view = await _check(ui_client, run_id)
     assert (await _launch(ui_client, view, run_id=run_id, followup={"mode": "off"}))[0] == 200
     await _drain(session_maker, transports, reader, count=count)
-    while await chatwoot_notes.process_once(session_maker, owner="test-executor") is not None:
-        pass
-    notes = await _notes(session_maker)
-    assert [note.status for note in notes] == [VOUCHER_NOTE_FAILED]
-    assert notes[0].last_reason == chatwoot_notes.REASON_NOT_CONFIGURED
-    # The delivery is untouched: a failed copy is not a failed send.
-    snapshot = await ledger_module.load(session_maker, batch_id=int(notes[0].source_batch_id or 0))
+    moment = utcnow()
+    for attempt in range(1, 7):
+        assert await chatwoot_notes.process_once(session_maker, owner="test-executor", now=moment) == "refused"
+        (note,) = await _notes(session_maker)
+        assert (note.status, note.last_reason) == (VOUCHER_NOTE_FAILED, chatwoot_notes.REASON_NOT_CONFIGURED)
+        assert note.attempts == attempt
+        assert note.next_attempt_at == moment + timedelta(seconds=30 * 2 ** (attempt - 1))
+        assert await chatwoot_notes.process_once(session_maker, owner="replacement", now=moment) is None
+        moment = note.next_attempt_at
+
+    monkeypatch.setattr(settings, "chatwoot_enabled", True)
+    prefix = "http://rails:3000/api/v1/accounts/1"
+    marker = "SYNTHETIC-PRIVATE-PROVIDER-REPLY"
+
+    def search_exact_phone(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"payload": [{"id": 11, "phone_number": request.url.params["q"]}]})
+
+    with respx.mock(assert_all_called=False) as router:
+        phone_search = router.get(f"{prefix}/contacts/search").mock(side_effect=search_exact_phone)
+        discover = router.get(f"{prefix}/contacts/11/conversations").mock(
+            return_value=httpx.Response(503, json={"error": marker})
+        )
+        create = router.post(f"{prefix}/conversations").mock(return_value=httpx.Response(201, json={"id": 22}))
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            assert await chatwoot_notes.process_once(session_maker, owner="replacement", now=moment) == "refused"
+        assert not create.called
+        assert marker not in caplog.text
+        assert phone_search.calls.last.request.url.params["q"] not in caplog.text
+        assert "%2B" not in caplog.text
+        (note,) = await _notes(session_maker)
+        assert note.next_attempt_at == moment + timedelta(minutes=32)
+
+        discover.mock(
+            return_value=httpx.Response(200, json={"payload": [{"id": 901, "inbox_id": 5, "status": "open"}]})
+        )
+        post = router.post(f"{prefix}/conversations/901/messages").mock(
+            return_value=httpx.Response(200, json={"id": 4242})
+        )
+        result = await chatwoot_notes.process_once(session_maker, owner="replacement", now=note.next_attempt_at)
+        assert result == "posted"
+        assert post.call_count == 1
+        assert json.loads(post.calls.last.request.content)["private"] is True
+        assert not create.called
+
+    (note,) = await _notes(session_maker)
+    assert note.status == VOUCHER_NOTE_POSTED
+    assert note.next_attempt_at is None
+    snapshot = await ledger_module.load(session_maker, batch_id=int(note.source_batch_id or 0))
     assert [item.status for item in snapshot.items] == [VOUCHER_PRODUCTION_ITEM_PROVIDER_ACCEPTED]
+    assert [item.send_attempt_count for item in snapshot.items] == [1]
 
 
 async def test_a_followup_acceptance_gets_its_own_note_bound_to_its_own_message(

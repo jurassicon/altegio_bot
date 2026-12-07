@@ -971,6 +971,13 @@ class FreezeOutcome:
     snapshot: BatchSnapshot
 
 
+@dataclass(frozen=True)
+class WorkflowFreezeClaim:
+    workflow_id: int
+    operation_id: int
+    owner: str
+
+
 async def freeze_batch(
     session_maker: async_sessionmaker[AsyncSession],
     *,
@@ -979,6 +986,7 @@ async def freeze_batch(
     approved_exposure_minor: int,
     freeze_plan_digest: str,
     authorization_deadline: datetime | None = None,
+    workflow_claim: WorkflowFreezeClaim | None = None,
 ) -> FreezeOutcome:
     """Write one batch header and its slots, atomically, or refuse.
 
@@ -1010,6 +1018,8 @@ async def freeze_batch(
     it, and the CHECK constraints would then reject the write with a constraint
     name instead of a reason an operator can read.
     """
+    from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
+
     try:
         contract = identity.contract
     except ValueError:
@@ -1041,7 +1051,7 @@ async def freeze_batch(
                 # other: a resumed crash must find its own batch, and a second
                 # freeze of a preview must find a wall.
                 snapshot = await _snapshot(session, existing)
-                if identity.matches(snapshot):
+                if workflow_claim is None and identity.matches(snapshot):
                     return FreezeOutcome(False, FREEZE_APPLIED, snapshot)
                 return FreezeOutcome(False, FREEZE_REFUSED_EXISTS, snapshot)
 
@@ -1139,6 +1149,15 @@ async def freeze_batch(
             if keys is None:
                 return FreezeOutcome(False, FREEZE_REFUSED_ENTITLEMENT, BatchSnapshot(exists=False))
 
+            parent, operation, refused = await workflow_module.lock_freeze_authority(
+                session,
+                claim=workflow_claim,
+                preview_run_id=identity.campaign_run_id,
+                frozen_digest=identity.frozen_digest,
+                plan_digest=freeze_plan_digest,
+            )
+            if refused is not None:
+                return FreezeOutcome(False, refused, BatchSnapshot(exists=False))
             now = utcnow()
             if authorization_deadline is not None and now >= authorization_deadline:
                 return FreezeOutcome(False, PLAN_EXPIRED, BatchSnapshot(exists=False))
@@ -1176,6 +1195,10 @@ async def freeze_batch(
             )
             session.add(header)
             await session.flush()
+            if parent is not None and operation is not None:
+                parent.batch_id = header.id
+                operation.batch_id = header.id
+                parent.updated_at = operation.updated_at = now
 
             for entry in identity.items:
                 entitlement_start, entitlement_end = keys[entry.easyweek_customer_uuid]
@@ -1614,46 +1637,42 @@ async def request_stop(
     What this still does NOT do, on any schema, is cancel a request already on the
     wire, refund anything, delete anything or free an entitlement.
     """
-    now = utcnow()
     async with session_maker() as session:
         async with session.begin():
-            header = await _header_by_id(session, batch_id, for_update=True)
-            if header is None:
-                return StopState(active=False)
-            # Read under the header lock this transaction already holds, so the
-            # answer handed back cannot disagree with the row just written.
-            terminal = await _stop_is_terminal_schema(session, batch_id=batch_id)
-            row = await _stop_row(session, batch_id=batch_id, for_update=True)
-            if row is None:
-                row = EasyWeekVoucherProductionStopRequest(
-                    batch_id=batch_id,
-                    requested_by=requested_by,
-                    requested_at=now,
-                    stop_count=1,
-                )
-                session.add(row)
-                await session.flush()
-                return StopState(
-                    active=True,
-                    requested_at=now,
-                    requested_by=requested_by,
-                    stop_count=1,
-                    terminal=terminal,
-                )
-            row.stop_count = int(row.stop_count or 0) + 1
-            row.requested_at = now
-            row.requested_by = requested_by
-            row.cleared_at = None
-            row.cleared_by = None
-            row.updated_at = now
-            await session.flush()
-            return StopState(
-                active=True,
-                requested_at=now,
-                requested_by=requested_by,
-                stop_count=int(row.stop_count),
-                terminal=terminal,
-            )
+            return await request_stop_in_session(session, batch_id=batch_id, requested_by=requested_by)
+
+
+async def request_stop_in_session(session: AsyncSession, *, batch_id: int, requested_by: str) -> StopState:
+    """Use the batch's usual STOP inside a transaction that already owns the workflow lock."""
+    header = await _header_by_id(session, batch_id, for_update=True)
+    if header is None:
+        return StopState(active=False)
+    terminal = await _stop_is_terminal_schema(session, batch_id=batch_id)
+    row = await _stop_row(session, batch_id=batch_id, for_update=True)
+    now = utcnow()
+    if row is None:
+        row = EasyWeekVoucherProductionStopRequest(
+            batch_id=batch_id,
+            requested_by=requested_by,
+            requested_at=now,
+            stop_count=1,
+        )
+        session.add(row)
+    else:
+        row.stop_count = int(row.stop_count or 0) + 1
+        row.requested_at = now
+        row.requested_by = requested_by
+        row.cleared_at = None
+        row.cleared_by = None
+        row.updated_at = now
+    await session.flush()
+    return StopState(
+        active=True,
+        requested_at=now,
+        requested_by=requested_by,
+        stop_count=int(row.stop_count),
+        terminal=terminal,
+    )
 
 
 async def clear_stop_locked(

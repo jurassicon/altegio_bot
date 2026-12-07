@@ -5178,6 +5178,12 @@ class EasyWeekVoucherMailingWorkflow(Base):
             "(status IN ('completed', 'halted', 'expired')) = (finished_at IS NOT NULL)",
             name="ck_ew_voucher_workflow_finished",
         ),
+        CheckConstraint(
+            "blocked_stage IS NULL OR "
+            "(blocked_stage IN ('freeze', 'create', 'pay', 'deliver') AND status IN ('halted', 'expired'))",
+            name="ck_ew_voucher_workflow_blocked_stage",
+        ),
+        UniqueConstraint("confirmation_id", name="uq_ew_voucher_workflow_confirmation"),
         ForeignKeyConstraint(
             ["campaign_run_id", "provider"],
             ["campaign_runs.id", "campaign_runs.provider"],
@@ -5241,6 +5247,7 @@ class EasyWeekVoucherMailingWorkflow(Base):
     followup_end_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # -- the authorisation itself -------------------------------------------
+    confirmation_id: Mapped[uuid.UUID | None] = mapped_column(PostgresUUID(as_uuid=True), nullable=True)
     authority_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     authorized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -5249,6 +5256,7 @@ class EasyWeekVoucherMailingWorkflow(Base):
     # Which stage the chain is on, as the executor last left it. A label for the
     # page; what authorises anything is the derived approval.
     current_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    blocked_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
     halted_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -5402,6 +5410,7 @@ class EasyWeekVoucherChatwootNote(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     last_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     chatwoot_scope_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     chatwoot_route: Mapped[str | None] = mapped_column(String(16), nullable=True)

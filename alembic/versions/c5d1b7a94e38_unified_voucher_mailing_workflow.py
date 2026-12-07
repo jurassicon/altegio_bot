@@ -87,11 +87,13 @@ def upgrade() -> None:
         sa.Column("followup_choice", sa.String(length=32), nullable=False),
         sa.Column("followup_start_days", sa.Integer(), nullable=True),
         sa.Column("followup_end_days", sa.Integer(), nullable=True),
+        sa.Column("confirmation_id", postgresql.UUID(as_uuid=True), nullable=True),
         sa.Column("authority_digest", sa.String(length=64), nullable=False),
         sa.Column("authorized_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("status", sa.String(length=32), nullable=False),
         sa.Column("current_stage", sa.String(length=32), nullable=True),
+        sa.Column("blocked_stage", sa.String(length=32), nullable=True),
         sa.Column("halted_reason", sa.String(length=128), nullable=True),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
@@ -131,6 +133,12 @@ def upgrade() -> None:
             "(status IN ('completed', 'halted', 'expired')) = (finished_at IS NOT NULL)",
             name="ck_ew_voucher_workflow_finished",
         ),
+        sa.CheckConstraint(
+            "blocked_stage IS NULL OR "
+            "(blocked_stage IN ('freeze', 'create', 'pay', 'deliver') AND status IN ('halted', 'expired'))",
+            name="ck_ew_voucher_workflow_blocked_stage",
+        ),
+        sa.UniqueConstraint("confirmation_id", name="uq_ew_voucher_workflow_confirmation"),
         sa.ForeignKeyConstraint(
             ["campaign_run_id", "provider"],
             ["campaign_runs.id", "campaign_runs.provider"],
@@ -173,6 +181,7 @@ def upgrade() -> None:
         sa.Column("status", sa.String(length=16), nullable=False),
         sa.Column("attempts", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("last_reason", sa.String(length=64), nullable=True),
+        sa.Column("next_attempt_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("chatwoot_scope_id", sa.String(length=200), nullable=True),
         sa.Column("chatwoot_route", sa.String(length=16), nullable=True),
         sa.Column("chatwoot_inbox_id", sa.Integer(), nullable=True),
@@ -227,7 +236,8 @@ def downgrade() -> None:
                 RAISE EXCEPTION 'Unified voucher mailing authorisations exist; downgrade would erase them';
             END IF;
             IF EXISTS (SELECT 1 FROM easyweek_voucher_mailing_workflow_stages) THEN
-                RAISE EXCEPTION 'Derived stage approvals exist; downgrade would misrepresent them as operator-confirmed';
+                RAISE EXCEPTION
+                    'Derived stage approvals exist; downgrade would misrepresent them as operator-confirmed';
             END IF;
             IF EXISTS (SELECT 1 FROM easyweek_voucher_chatwoot_notes) THEN
                 RAISE EXCEPTION 'Voucher Chatwoot copy states exist; downgrade would erase them';

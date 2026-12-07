@@ -1532,9 +1532,12 @@ async def execute_operation(
 
     from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
 
-    workflow_deadline, workflow_sender_digest, workflow_refusal = await workflow_module.execution_authority(
-        session_maker, approval_id=approval.id, now=moment
-    )
+    (
+        workflow_id,
+        workflow_deadline,
+        workflow_sender_digest,
+        workflow_refusal,
+    ) = await workflow_module.execution_authority(session_maker, approval_id=approval.id, now=moment)
     if workflow_refusal is not None:
         return await operations_module.finish_operation(
             session_maker,
@@ -1629,6 +1632,8 @@ async def execute_operation(
                 common["order_reader"] = reader
                 entered = True
                 if approval.stage == STAGE_FREEZE:
+                    if workflow_id is not None:
+                        common["workflow_claim"] = ledger_module.WorkflowFreezeClaim(workflow_id, operation.id, owner)
                     report = await runner_module.run_freeze(session, session_maker, approval=numbers, **common)
                 elif approval.stage == STAGE_DELIVER:
                     async with carrier.sender() as sender:
@@ -1684,6 +1689,9 @@ async def execute_operation(
 
     safe = report.as_safe_dict()
     created_batch = (safe.get("batch") or {}).get("batch_id")
+    if workflow_id is not None and approval.stage == STAGE_FREEZE:
+        # The derived FREEZE's transaction alone proves which batch it wrote.
+        created_batch = None
     return await operations_module.finish_operation(
         session_maker,
         operation_id=operation.id,
@@ -1692,8 +1700,7 @@ async def execute_operation(
         outcome_code=report.outcome,
         reason_codes=list(report.reasons),
         result=safe,
-        # A freeze is the one stage whose batch is born during it, so the link is
-        # written here rather than at approval time.
+        # Manual FREEZE still binds its batch at completion.
         batch_id=int(created_batch) if isinstance(created_batch, int) else None,
     )
 

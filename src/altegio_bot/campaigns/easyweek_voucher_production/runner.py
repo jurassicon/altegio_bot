@@ -1384,6 +1384,7 @@ async def run_freeze(
     supplied_phrase: str,
     enabled: bool | None = None,
     authorization_deadline: datetime | None = None,
+    workflow_claim: ledger_module.WorkflowFreezeClaim | None = None,
 ) -> StageReport:
     """Write one batch and its slots. Local only — nothing leaves this process.
 
@@ -1427,19 +1428,23 @@ async def run_freeze(
         identity=identity,
         approved_recipient_count=approval.expected_recipient_count,
         approved_exposure_minor=approval.approved_exposure_minor,
-        freeze_plan_digest=plan.digest,
+        # The derived batch binds the digest verified at the original issuance
+        # time, even though the rebuilt plan carries this executor's read time.
+        freeze_plan_digest=supplied_digest if workflow_claim is not None else plan.digest,
         authorization_deadline=authorization_deadline,
+        workflow_claim=workflow_claim,
     )
     if not outcome.applied and outcome.reason != ledger_module.FREEZE_APPLIED:
         reason = {
             ledger_module.FREEZE_REFUSED_EXISTS: PREVIEW_ALREADY_FROZEN,
             ledger_module.FREEZE_REFUSED_APPROVAL: COMPOSITION_DRIFTED,
+            ledger_module.FREEZE_REFUSED_SNAPSHOT: SNAPSHOT_NOT_FROZEN,
             PLAN_EXPIRED: PLAN_EXPIRED,
             # The same named refusal the plan gives, so losing the race reads as
             # "this person already has their voucher for these days" rather than
             # as a snapshot that mysteriously would not freeze.
             ledger_module.FREEZE_REFUSED_ENTITLEMENT: ENTITLEMENT_ALREADY_EXISTS,
-        }.get(outcome.reason, SNAPSHOT_NOT_FROZEN)
+        }.get(outcome.reason, outcome.reason)
         return _refusal(STAGE_FREEZE, [reason], outcome.snapshot, baseline=baseline, delivery_blockers=blockers)
 
     return StageReport(
