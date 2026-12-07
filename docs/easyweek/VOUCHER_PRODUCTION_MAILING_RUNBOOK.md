@@ -1541,10 +1541,9 @@ Three things this does **not** change:
   invalidating the plan. Where an approval no longer matches a freshly rebuilt
   plan, it is refused as before and the operator confirms again in Ops.
 
-Canonical plan §46.1 adopts §45.1's product facts for schema `4`, 43 services
-included. This coverage rule is the one point where the live check for that schema
-departs from them; it requires a separate, additive owner amendment and does not
-rewrite §45.1 or any earlier decision.
+The owner-approved amendment of 07.12.2026 in canonical plan §46.1 defines this
+live coverage rule for the primary Karlsruhe mailing path under schema `4`.
+The historical rules in §45.1 remain in place.
 
 ### 15.1 Two amounts, not a discount or an accounting promise
 
