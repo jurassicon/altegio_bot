@@ -1072,6 +1072,12 @@ _COMPOSITION_FUNCTIONS = (
     "renderComposition",
     "plannedComposition",
     "compositionDigest",
+    # The voucher-product refusal, which is the one refused freeze plan that says
+    # nothing about the audience. Pulled by name like everything else here, so the
+    # harness runs the shipped bytes of the decision and of its message.
+    "voucherSettingsAreTheOnlyRefusal",
+    "voucherSettingsRefusalText",
+    "voucherFieldLabel",
     "markCompositionStale",
     "hideConfirm",
     "moneyLabel",

@@ -32,12 +32,14 @@ from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_m
 from altegio_bot.campaigns.easyweek_voucher_production import operations as operations_module
 from altegio_bot.campaigns.easyweek_voucher_production import runner as production_runner
 from altegio_bot.easyweek_voucher_mutation import VoucherMutationResponse
-from altegio_bot.models.models import CampaignRecipient, Client
+from altegio_bot.models.models import CampaignRecipient, Client, EasyWeekVoucherProductionApproval
 from altegio_bot.tests import easyweek_booking_report_fixtures as report_fixtures
 from altegio_bot.tests.easyweek_voucher_10eur_fixtures import (
     FakeReader,
     marker_orders,
+    meta_template,
     seed_template_and_sender,
+    template_payload,
 )
 from altegio_bot.tests.easyweek_voucher_mailing_browser_fixtures import (
     WAIT_MS,
@@ -1249,6 +1251,152 @@ async def test_a_refused_plan_marks_the_composition_instead_of_zeroing_it(
     await page.fill("#f-euro", f"{count * 1000 / 100:.2f}")
     await page.click("#btn-plan-freeze")
     await page.wait_for_selector("#confirm-panel:not(.d-none)")
+    assert (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists is False
+    assert_no_page_errors(page)
+
+
+async def test_a_voucher_settings_refusal_keeps_the_checked_composition(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    """Preview #48, in a browser: five recipients, €50, and a product refusal.
+
+    The reported case. The server confirmed the audience and the money and then
+    refused to prepare the freeze, because the live voucher product did not pass
+    its check. The page answered with the bare code
+    ``voucher_production_baseline_drift`` and marked the list it had just proven as
+    stale — so the operator was told to re-read the whole audience to clear a
+    setting in EasyWeek, which re-reading cannot clear.
+
+    What is asserted here is the whole operator path: the refusal names WHICH
+    voucher setting failed, the proven list and sum stay proven, nothing is armed
+    and nothing is written, and once the cause is gone the step can be prepared
+    again without re-checking the composition.
+
+    Two things about the wording are asserted because they are easy to get wrong.
+    A named setting is reported as a REQUIREMENT, not as a reading: the page is
+    never given the observed values, and the counters' own name covers an absent
+    count, a fractional one, a zero and two counts that disagree, so "they do not
+    match" would be a guess. And a product that could not be READ names nothing
+    and asks for the step to be prepared again, because there is no setting for an
+    operator to correct and the next read may well succeed.
+
+    The grown catalogue the later attempts read is a SYNTHETIC size, picked only
+    because it is larger than the pin; no count was recorded from the preview. What
+    the positive half says is that the pinned size is no longer a condition of this
+    path, whatever the live number happens to be.
+    """
+    count = 5
+    run_id, reader = await _seed(session_maker, count=count)
+    # A real product edit, and the one §45.1 records as actually observed in this
+    # workspace: the product stopped being single-charge. Not a counter, so it
+    # refuses both before and after this change.
+    reader.template = template_payload(is_single_charge=False)
+    transports.use(reader=reader)
+    await page.goto(f"/ops/voucher-mailings/prepare?preview_run_id={run_id}")
+
+    await page.click("#btn-load")
+    await page.wait_for_selector("#composition-table")
+    checked = await _composition_on_screen(page)
+    assert checked["rows"] == count
+    assert checked["count"] == str(count)
+    assert "50.00" in str(checked["total"]), checked
+
+    await page.fill("#f-count", str(count))
+    await page.fill("#f-euro", "50.00")
+    await page.click("#btn-plan-freeze")
+    await page.wait_for_function(
+        "() => { const el = document.querySelector('#alert-area');"
+        " return el && el.innerText.includes('настройки ваучера'); }"
+    )
+
+    # The message is about the VOUCHER, by the server's own field name, and it says
+    # what the operator does next — which is not "check the list again".
+    told = await page.inner_text("#alert-area")
+    assert "is_single_charge" in told, told
+    assert "одноразовое списание" in told, told
+    assert "состав перепроверять не нужно" in told, told
+    assert "Список и сумма остаются проверенными" in told, told
+
+    # The list is still the proven one, and it is not marked stale.
+    assert await _composition_on_screen(page) == checked
+    assert await page.is_hidden("#composition-stale")
+    # A proven list is still not an authorisation: nothing is armed.
+    assert await page.is_hidden("#confirm-panel")
+
+    # And nothing was written: no approval, no batch, no operation.
+    async with session_maker() as session:
+        assert (await session.scalars(select(EasyWeekVoucherProductionApproval))).all() == []
+    assert (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists is False
+    assert await operations_module.list_operations(session_maker, campaign_run_id=run_id) == []
+
+    # A counter the check cannot accept — two sizes that disagree. Pressed without
+    # re-reading the composition, as every attempt in this test is.
+    reader.template = template_payload(services_count=5, all_services_count=7)
+    await page.click("#btn-plan-freeze")
+    await page.wait_for_function(
+        "() => { const el = document.querySelector('#alert-area');"
+        " return el && el.innerText.includes('счётчики услуг'); }"
+    )
+    told = await page.inner_text("#alert-area")
+    # The requirement, by name, with no claim about what the two counts were: this
+    # one code also covers an absent, fractional or zero count.
+    assert "services_count_vs_all_services_count" in told, told
+    assert "требуются целые значения больше нуля, равные между собой" in told, told
+    assert "не совпада" not in told, told
+    # Neither observed count is quoted back, because the page is never given any.
+    assert "5" not in told and "7" not in told, told
+    assert "Список и сумма остаются проверенными" in told, told
+    assert await _composition_on_screen(page) == checked
+    assert await page.is_hidden("#composition-stale")
+    assert await page.is_hidden("#confirm-panel")
+
+    # The product could not be READ at all. Nothing is named, and what the operator
+    # is asked for is another attempt at the step — not a fix they cannot make.
+    reader.template = RuntimeError("EasyWeek did not answer")
+    await page.click("#btn-plan-freeze")
+    await page.wait_for_function(
+        "() => { const el = document.querySelector('#alert-area');"
+        " return el && el.innerText.includes('не удалось проверить'); }"
+    )
+    told = await page.inner_text("#alert-area")
+    assert "Настройки ваучера не удалось проверить" in told, told
+    assert "Повторите подготовку шага" in told, told
+    assert "Список и сумма остаются проверенными" in told, told
+    # Nothing is named and nothing is blamed: no field name, and no demand to go
+    # and correct a setting nobody was shown to have broken.
+    assert "is_single_charge" not in told and "services_count" not in told, told
+    assert "Исправьте настройки ваучера" not in told, told
+    assert await _composition_on_screen(page) == checked
+    assert await page.is_hidden("#composition-stale")
+    assert await page.is_hidden("#confirm-panel")
+    assert (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists is False
+
+    # The administrator fixed the product in EasyWeek. The catalogue it reads back
+    # is a SYNTHETIC grown one, which the old pinned baseline would still have
+    # refused; the number itself carries no meaning beyond being bigger than the pin.
+    reader.template = template_payload(services_count=47, all_services_count=47)
+
+    # Pressed WITHOUT re-reading the composition, which is the point of the fix.
+    await page.click("#btn-plan-freeze")
+    await page.wait_for_selector("#confirm-panel:not(.d-none)")
+    summary = await page.inner_text("#confirm-summary")
+    assert str(count) in summary and "50.00" in summary, summary
+    assert await _composition_on_screen(page) == checked
+    assert await page.is_hidden("#composition-stale")
+    # Preparing is still not freezing: the batch appears only after a confirmation.
+    assert (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists is False
+
+    # A MIXED refusal keeps the older protection, unchanged. The product drifts
+    # again AND the approved Meta template is no longer approved, so the product is
+    # not the only thing that failed — and a reason code cannot say what the others
+    # were about. The stated numbers stay correct here deliberately: the audience
+    # itself is re-proved, so what makes this stale is the second reason and
+    # nothing else.
+    reader.template = template_payload(is_single_charge=False)
+    reader.meta_templates = [meta_template(status="REJECTED")]
+    await page.click("#btn-plan-freeze")
+    await page.wait_for_selector("#composition-stale")
+    assert await page.is_hidden("#confirm-panel")
     assert (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists is False
     assert_no_page_errors(page)
 
