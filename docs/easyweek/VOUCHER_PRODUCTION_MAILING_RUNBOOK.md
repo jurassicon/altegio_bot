@@ -626,22 +626,31 @@ page says which voucher settings did not pass, **by field name**:
 > снова — состав перепроверять не нужно.
 
 The names are the server's own; no observed value is shown, because the value
-belongs on EasyWeek's screen and not in a ticket. `services_count_vs_all_services_count`
-means the two service counts disagree with each other.
+belongs on EasyWeek's screen and not in a ticket. Each gloss states what the check
+**requires**, never what it saw — the page is not given the values, so it cannot
+say which way a setting is wrong. `services_count_vs_all_services_count` covers an
+absent count, a count that is not a whole number, a count of zero and two counts
+that disagree, and reads:
+
+> счётчики услуг: требуются целые значения больше нуля, равные между собой
+> (services_count_vs_all_services_count)
 
 If the product could not be read at all — EasyWeek unreachable, an unusable
 answer, unreadable counters — no setting is named, because none was shown to have
-failed:
+failed, and the page asks for the step to be prepared again rather than for a fix:
 
-> Настройки ваучера не удалось проверить.
+> Настройки ваучера не удалось проверить. Список и сумма остаются проверенными,
+> подтверждение фиксации недоступно. Повторите подготовку шага — нажмите
+> «Проверить и зафиксировать» снова; состав перепроверять не нужно.
 
 In both cases the checked list and its total **stay checked**: nothing about the
-audience was called into question, so an operator fixing a product setting does
-not have to re-read thirty-odd recipients to get back to where they were. There is
-still nothing to confirm — a checked list is not an authorisation — and no
-approval, batch or operation is created. Correct the setting in EasyWeek, then
-press **«Проверить и зафиксировать»** again; the step is prepared from the list
-already on screen.
+audience was called into question, so an operator does not have to re-read
+thirty-odd recipients to get back to where they were. There is still nothing to
+confirm — a checked list is not an authorisation — and no approval, batch or
+operation is created. With a named setting, correct it in EasyWeek first; with a
+read that failed, simply press **«Проверить и зафиксировать»** again, since the
+next read may succeed. Either way the step is prepared from the list already on
+screen.
 
 The older protection is unchanged for everything else. A refusal that names any
 further reason, a list the server did not re-prove, and a digest that does not
@@ -1498,12 +1507,17 @@ to show full coverage, and the catalogue SIZE is no longer pinned:
 | `all_services_count` | present, exact positive integer |
 | the two counts | equal to each other |
 
-Preview #48 is why. The server re-proved five recipients and €50, the live read
-said `is_connected_all_services=true` with `services_count=all_services_count=47`,
-and the pinned 43 of 27.09.2026 turned a grown catalogue into a refusal nothing an
-operator could do would clear. The gift voucher is valid against the **whole**
-catalogue, so the owner's rule is coverage; a branch that gained four services is
-the salon working, not a product somebody edited.
+Preview #48 is why. The server re-proved five recipients and €50 and then refused
+to prepare the freeze on the voucher check alone: the product was fully connected,
+but the live catalogue no longer held the number of services pinned on 27.09.2026,
+and nothing an operator could do would clear that — the product was not edited,
+and a count is not a setting anybody can put back. The gift voucher is valid
+against the **whole** catalogue, so the owner's rule is coverage; a branch that
+gained a service is the salon working, not a product somebody edited.
+
+Where this document and the tests write `47/47` for a grown catalogue, that is a
+**synthetic example**, picked only because it is larger than the pin. It is not a
+reading taken from preview #48, and no rule below depends on its value.
 
 Everything else still pins. A partial product refuses whatever the counts say, an
 absent or unreadable count is **unknown** rather than unlimited, a count of zero or

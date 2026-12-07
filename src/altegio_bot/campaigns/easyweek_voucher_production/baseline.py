@@ -37,9 +37,15 @@ The primary mailing path of the free gift certificate — request schema ``4`` �
 asks the two service counters a RELATIONSHIP instead of a literal, and nothing
 else about this module changes. The owner's rule for that product is coverage,
 not arithmetic: the voucher is valid against the whole catalogue, so a branch
-that gained four services is the salon working. Preview #48 is why: a live read
-of ``is_connected_all_services=true`` with 47/47 was refused as a product edit,
-and no operator action could clear it.
+that gained a service is the salon working.
+
+Preview #48 is why. The server confirmed the composition — five recipients and
+50 EUR — and then refused to prepare the freeze on the voucher check alone,
+because the live catalogue no longer held the pinned number of services. No
+operator action could clear that: the product was not edited, and a count is not
+a setting anybody can put back. The number this module's tests use for a grown
+catalogue, 47/47, is a SYNTHETIC example chosen to be larger than the pin; it is
+not a reading taken from that preview and nothing here depends on its value.
 
 So on that path ``is_connected_all_services`` must be exactly ``True``, both
 counters must be present, exact, positive and equal, and their size is

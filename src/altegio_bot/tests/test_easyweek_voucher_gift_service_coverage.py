@@ -3,16 +3,19 @@
 Why this group exists
 ---------------------
 Preview #48 is the reported case. The server re-proved five recipients and €50,
-and then refused to prepare the freeze: the live product read said
-``is_connected_all_services=true`` with ``services_count=all_services_count=47``,
-because the salon's catalogue had grown since 27.09.2026. The voucher is valid
-against the WHOLE catalogue, so a bigger catalogue is the product working, not a
-product somebody edited — and yet the pinned 43 turned it into a refusal that
-nothing an operator could do would clear.
+and then refused to prepare the freeze on the voucher check alone: the product was
+fully connected, but the salon's catalogue no longer held the number of services
+pinned on 27.09.2026. The voucher is valid against the WHOLE catalogue, so a
+bigger catalogue is the product working, not a product somebody edited — and yet
+the pin turned it into a refusal that nothing an operator could do would clear.
+
+``GROWN_CATALOGUE`` below is a SYNTHETIC example, picked only because it is larger
+than the pin. No observed count from that preview is recorded here, and nothing in
+this group depends on the particular number.
 
 What this group proves, on the server path only
 -----------------------------------------------
-* matching positive counters pass, at 43 and at 47 alike;
+* matching positive counters pass, at the pinned size and at a larger one alike;
 * both counters moving between the preparation and the execution of a plan does
   not invalidate that plan;
 * incomplete coverage, a malformed answer, a counter that is not a positive exact
@@ -62,8 +65,11 @@ from altegio_bot.tests.test_easyweek_voucher_production_mailing import _apply, _
 
 GIFT = GIFT_PRODUCTION_CONTRACT
 
-# The catalogue size the owner approved on 27.09.2026, and the one preview #48
-# actually read. Both are a FULL catalogue; neither is a product edit.
+# The catalogue size the owner approved on 27.09.2026, and a SYNTHETIC larger one
+# standing in for a catalogue that has grown since. 47 is an example chosen only
+# because it is bigger than the pin — no count was recorded from preview #48, and
+# every case below would read the same with any other larger number. Both sizes
+# are a FULL catalogue; neither is a product edit.
 APPROVED_CATALOGUE = 43
 GROWN_CATALOGUE = 47
 
@@ -99,9 +105,9 @@ async def test_the_whole_primary_mailing_path_accepts_a_grown_catalogue(
     """Preview #48, end to end on the server path: five recipients, €50, ready.
 
     The positive control for the group. Five is the reported size and €50 the
-    reported nominal, and the product read carries the catalogue the operator
-    actually had — 47/47 — so a green plan here is the reported refusal gone
-    rather than a refusal nobody triggered.
+    reported nominal, and the product read carries a catalogue larger than the pin
+    — the synthetic ``GROWN_CATALOGUE`` — so a green plan here is the reported
+    refusal gone rather than a refusal nobody triggered.
     """
     count = 5
     run_id, _ = await old.seed_production_preview(session_maker, count=count)
@@ -153,7 +159,7 @@ def test_both_counters_moving_leaves_the_live_fingerprint_alone():
 
 
 async def test_a_prepared_plan_survives_both_counters_changing(session_maker, production_configuration, binding_key):
-    """Prepare at 43/43, execute against 47/47: the same authorisation.
+    """Prepare at the pinned size, execute against a larger one: same authorisation.
 
     Rebuilt the way the executor rebuilds it — a fresh live read, then the plan's
     own ``issued_at`` — so the comparison is the one that actually guards a stage.

@@ -1272,9 +1272,18 @@ async def test_a_voucher_settings_refusal_keeps_the_checked_composition(
     and nothing is written, and once the cause is gone the step can be prepared
     again without re-checking the composition.
 
-    The product the second attempt reads carries the catalogue preview #48 really
-    had — 47 of 47 services, fully connected — so the positive half of this
-    regression also says the pinned 43 is no longer a condition of this path.
+    Two things about the wording are asserted because they are easy to get wrong.
+    A named setting is reported as a REQUIREMENT, not as a reading: the page is
+    never given the observed values, and the counters' own name covers an absent
+    count, a fractional one, a zero and two counts that disagree, so "they do not
+    match" would be a guess. And a product that could not be READ names nothing
+    and asks for the step to be prepared again, because there is no setting for an
+    operator to correct and the next read may well succeed.
+
+    The grown catalogue the later attempts read is a SYNTHETIC size, picked only
+    because it is larger than the pin; no count was recorded from the preview. What
+    the positive half says is that the pinned size is no longer a condition of this
+    path, whatever the live number happens to be.
     """
     count = 5
     run_id, reader = await _seed(session_maker, count=count)
@@ -1320,8 +1329,51 @@ async def test_a_voucher_settings_refusal_keeps_the_checked_composition(
     assert (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists is False
     assert await operations_module.list_operations(session_maker, campaign_run_id=run_id) == []
 
+    # A counter the check cannot accept — two sizes that disagree. Pressed without
+    # re-reading the composition, as every attempt in this test is.
+    reader.template = template_payload(services_count=5, all_services_count=7)
+    await page.click("#btn-plan-freeze")
+    await page.wait_for_function(
+        "() => { const el = document.querySelector('#alert-area');"
+        " return el && el.innerText.includes('счётчики услуг'); }"
+    )
+    told = await page.inner_text("#alert-area")
+    # The requirement, by name, with no claim about what the two counts were: this
+    # one code also covers an absent, fractional or zero count.
+    assert "services_count_vs_all_services_count" in told, told
+    assert "требуются целые значения больше нуля, равные между собой" in told, told
+    assert "не совпада" not in told, told
+    # Neither observed count is quoted back, because the page is never given any.
+    assert "5" not in told and "7" not in told, told
+    assert "Список и сумма остаются проверенными" in told, told
+    assert await _composition_on_screen(page) == checked
+    assert await page.is_hidden("#composition-stale")
+    assert await page.is_hidden("#confirm-panel")
+
+    # The product could not be READ at all. Nothing is named, and what the operator
+    # is asked for is another attempt at the step — not a fix they cannot make.
+    reader.template = RuntimeError("EasyWeek did not answer")
+    await page.click("#btn-plan-freeze")
+    await page.wait_for_function(
+        "() => { const el = document.querySelector('#alert-area');"
+        " return el && el.innerText.includes('не удалось проверить'); }"
+    )
+    told = await page.inner_text("#alert-area")
+    assert "Настройки ваучера не удалось проверить" in told, told
+    assert "Повторите подготовку шага" in told, told
+    assert "Список и сумма остаются проверенными" in told, told
+    # Nothing is named and nothing is blamed: no field name, and no demand to go
+    # and correct a setting nobody was shown to have broken.
+    assert "is_single_charge" not in told and "services_count" not in told, told
+    assert "Исправьте настройки ваучера" not in told, told
+    assert await _composition_on_screen(page) == checked
+    assert await page.is_hidden("#composition-stale")
+    assert await page.is_hidden("#confirm-panel")
+    assert (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists is False
+
     # The administrator fixed the product in EasyWeek. The catalogue it reads back
-    # is the grown one, which the old pinned baseline would still have refused.
+    # is a SYNTHETIC grown one, which the old pinned baseline would still have
+    # refused; the number itself carries no meaning beyond being bigger than the pin.
     reader.template = template_payload(services_count=47, all_services_count=47)
 
     # Pressed WITHOUT re-reading the composition, which is the point of the fix.

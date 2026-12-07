@@ -1947,29 +1947,39 @@ function voucherSettingsAreTheOnlyRefusal(offer, codes) {
 /* WHICH voucher settings failed, by the server's own field names.
  *
  * Names only — the plan carries no observed values and this page must not invent
- * any: an operator compares the named setting against EasyWeek's own screen. When
- * the product could not be read at all there are no names to give, and saying
- * "settings failed" would accuse a product nobody looked at, so that case says
- * what actually happened instead. */
+ * any: an operator compares the named setting against EasyWeek's own screen.
+ *
+ * The two cases ask for different next moves, so they do not share a closing
+ * sentence. Named settings are something to CORRECT in EasyWeek. A product that
+ * could not be read is not a product anybody looked at — naming no setting, the
+ * page asks for the step to be prepared again, because the next read may well
+ * succeed and there is nothing here for an operator to fix. */
 function voucherSettingsRefusalText(offer) {
   const plan = (offer && offer.plan) || null;
   const snapshot = (plan && plan.snapshot) || null;
   const baseline = (snapshot && snapshot.baseline) || null;
   const fields = (baseline && Array.isArray(baseline.mismatched_fields)) ? baseline.mismatched_fields : [];
-  const tail = " Список и сумма остаются проверенными, подтверждение фиксации недоступно."
-    + " Исправьте настройки ваучера в EasyWeek и нажмите «Проверить и зафиксировать» снова —"
-    + " состав перепроверять не нужно.";
+  const kept = " Список и сумма остаются проверенными, подтверждение фиксации недоступно.";
   if (fields.length) {
-    return "Проверку не прошли настройки ваучера: " + fields.map(voucherFieldLabel).join(", ") + "." + tail;
+    return "Проверку не прошли настройки ваучера: " + fields.map(voucherFieldLabel).join(", ") + "." + kept
+      + " Исправьте настройки ваучера в EasyWeek и нажмите «Проверить и зафиксировать» снова —"
+      + " состав перепроверять не нужно.";
   }
-  return "Настройки ваучера не удалось проверить." + tail;
+  return "Настройки ваучера не удалось проверить." + kept
+    + " Повторите подготовку шага — нажмите «Проверить и зафиксировать» снова;"
+    + " состав перепроверять не нужно.";
 }
 
 /* One safe field name, with a Russian gloss where there is one.
  *
  * The technical name is always kept: it is what goes into a ticket and what an
  * administrator greps for, and a name this page does not recognise is shown as
- * it came rather than dropped. */
+ * it came rather than dropped.
+ *
+ * A gloss states the REQUIREMENT, never a reading. The counters' name is the
+ * reason why: it covers an absent count, a count that is not a whole number, a
+ * count of zero and two counts that disagree, so "they do not match" would be a
+ * guess at which of those happened — and the page is not shown the values. */
 function voucherFieldLabel(name) {
   const glossary = {
     uuid: "идентификатор продукта",
@@ -1989,7 +1999,7 @@ function voucherFieldLabel(name) {
     services_count: "число подключённых услуг",
     all_services_count: "общее число услуг",
     goods_count: "число товаров",
-    services_count_vs_all_services_count: "число услуг не совпадает с общим числом услуг"
+    services_count_vs_all_services_count: "счётчики услуг: требуются целые значения больше нуля, равные между собой"
   };
   const gloss = glossary[name];
   return gloss ? gloss + " (" + name + ")" : String(name);
