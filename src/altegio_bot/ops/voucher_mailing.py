@@ -1,10 +1,8 @@
 """The operator's whole voucher mailing, in a browser (§43).
 
-Four screens and a narrow API. What an operator does here is the entire working
-process: curate the audience in the existing preview editor, check the period, the
-list, the count and the money, freeze that exact snapshot, then create, pay and
-deliver as three separately confirmed stages, watching progress and recovering
-when something goes wrong.
+The §48 unified page lets the operator review a preview, select follow-up and
+confirm the full mailing in one action. The existing §43 screens retain individual
+stage confirmations and recovery.
 
 What an operator never does here
 -------------------------------
@@ -21,13 +19,8 @@ header, requires a same-origin request, and then hands the work to
 and re-verify it before anything leaves the process. A GET renders and reads; no
 GET here creates, pays, sends or refunds.
 
-Why the stages are four buttons and not one
--------------------------------------------
-There is deliberately no control that walks create → pay → deliver. The stop
-between stages IS the control, and the larger the list the more that matters: a
-human looking at what the last stage actually did, and deciding to go on, is the
-thing that catches the bad day. Finishing a stage therefore does not authorise the
-next one; it offers a plan for it.
+The unified workflow derives stage permissions from its single stored authority.
+Individual stage approvals continue to permit only the stage they name.
 
 What is never on these pages
 ----------------------------
@@ -41,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from typing import Any, Final
 
 from fastapi import APIRouter, Depends, Request
@@ -52,12 +46,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from altegio_bot.campaigns import easyweek_manual_batch
 from altegio_bot.campaigns.easyweek_campaign_period import campaign_period_label
 from altegio_bot.campaigns.easyweek_preview_history import HISTORY_CHECK_ABSENT_TEXT
+from altegio_bot.campaigns.easyweek_voucher_followup import schedule as followup_schedule
 from altegio_bot.campaigns.easyweek_voucher_followup import schedule_authorisation as scheduling
+from altegio_bot.campaigns.easyweek_voucher_production import chatwoot_notes, template_contract
 from altegio_bot.campaigns.easyweek_voucher_production import dispatch as dispatch_module
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
 from altegio_bot.campaigns.easyweek_voucher_production import operations as operations_module
 from altegio_bot.campaigns.easyweek_voucher_production import runner as production_runner
-from altegio_bot.campaigns.easyweek_voucher_production import template_contract
+from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
 from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     API_UNAVAILABLE,
     DATABASE_UNAVAILABLE,
@@ -92,6 +88,7 @@ from altegio_bot.models.models import (
     RECIPIENT_BASIS_MANUAL,
     CampaignRecipient,
     CampaignRun,
+    EasyWeekVoucherChatwootNote,
 )
 from altegio_bot.ops.auth import (
     CSRF_HEADER,
@@ -188,6 +185,28 @@ class RecipientConfirmRequest(BaseModel):
     preview_run_id: int = Field(gt=0)
     plan_id: str = Field(min_length=1, max_length=128)
     confirmed_count: int = Field(gt=0, le=100)
+
+
+class ChainLaunchRequest(BaseModel):
+    """The single confirmation of a whole mailing (§48.2).
+
+    Every number in it is ECHOED, never used: the server re-proves the audience
+    live and compares. What they prove is that a human agreed to this exact
+    list, this count and this nominal sum — so an audience edited in another tab
+    since the check produces a different digest and this launch refuses.
+
+    ``extra="forbid"`` and no defaults, including for ``followup``: a body that
+    forgot the follow-up answer is refused by name rather than launching with an
+    invented one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    preview_run_id: int = Field(gt=0)
+    confirmed_count: int = Field(gt=0)
+    confirmed_nominal_minor: int = Field(gt=0)
+    composition_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    followup: workflow_module.ChainFollowup
 
 
 class StopRequest(BaseModel):
@@ -402,6 +421,41 @@ async def api_confirm(request: Request, payload: ConfirmRequest) -> JSONResponse
     return JSONResponse(status_code=200 if outcome.accepted else 409, content=body)
 
 
+@router.post("/api/chain/launch")
+async def api_chain_launch(request: Request, payload: ChainLaunchRequest) -> JSONResponse:
+    """The ONE explicit confirmation of FREEZE → CREATE → PAY → DELIVER (§48.2).
+
+    What this request does: re-proves the audience on the server, compares it
+    against what the operator was shown, and writes one durable authority. What
+    it does NOT do: freeze, create, pay, send, or run any stage inside this HTTP
+    request. The executor derives each stage from the row this leaves behind, so
+    the work neither starts in the browser nor depends on the tab staying open.
+
+    Idempotent for the operator. A double-click, a retried POST, a refresh and a
+    second tab all end with the SAME chain and ``created: false`` — never with a
+    second one, which the partial unique index makes true in PostgreSQL rather
+    than in a disabled button.
+    """
+    principal, refusal = _principal_or_error(request)
+    if refusal is not None or principal is None:
+        return refusal or _session_error(OpsSessionError("ops_session_invalid"))
+
+    outcome = await workflow_module.launch(
+        SessionLocal,
+        principal=principal,
+        preview_run_id=payload.preview_run_id,
+        followup=payload.followup,
+        confirmed_count=payload.confirmed_count,
+        confirmed_nominal_minor=payload.confirmed_nominal_minor,
+        confirmed_composition_digest=payload.composition_digest,
+    )
+    return JSONResponse(
+        status_code=200 if outcome.accepted else 409,
+        content=outcome.as_safe_dict(),
+        headers=_PRIVATE_HEADERS,
+    )
+
+
 @router.post("/api/stop")
 async def api_stop(request: Request, payload: StopRequest) -> JSONResponse:
     """Stop after the current request, for this batch. Durable, repeatable."""
@@ -498,6 +552,44 @@ async def _status_snapshot(*, batch_id: int | None, preview_run_id: int | None) 
     state["active_operation"] = active.as_safe_dict() if active is not None else None
     state.update(stop)
     state["readiness"] = await _readiness()
+    # §48.2–§48.4, on the same scoped answer the page already polls, so the
+    # single page shows the chain, its stage and the administrator copies
+    # without a second poller that could disagree with this one.
+    chain = (
+        await workflow_module.latest_for_preview(SessionLocal, preview_run_id=int(preview_run_id))
+        if preview_run_id is not None
+        else None
+    )
+    if chain is None and resolved is not None:
+        chain = await workflow_module.for_batch(SessionLocal, batch_id=int(resolved))
+    state["workflow"] = chain.as_safe_dict() if chain is not None else None
+    if chain is not None and chain.followup_selection() is not None:
+        reports = []
+        if resolved is not None:
+            async with SessionLocal() as session:
+                reports = await followup_schedule.schedule_reports(session, batch_id=int(resolved))
+        state["workflow_schedules"] = [
+            {key: report[key] for key in ("id", "stopped_at", "counters", "attempts")} for report in reports
+        ]
+        state["workflow_scheduling_enabled"] = scheduling.enabled()
+    copy_counts = chatwoot_notes.CopyCounts()
+    if chain is not None and resolved is not None:
+        note = EasyWeekVoucherChatwootNote
+        async with SessionLocal() as session:
+            copies = await session.execute(
+                select(note.source_slot, note.message_kind, note.status, note.last_reason)
+                .where(note.workflow_id == chain.id, note.source_batch_id == int(resolved))
+                .order_by(note.source_slot, note.id)
+            )
+            state["workflow_chatwoot_copies"] = copy_rows = [dict(row) for row in copies.mappings()]
+        counts = Counter(row["status"] for row in copy_rows)
+        copy_counts = chatwoot_notes.CopyCounts(
+            pending=counts["pending"], posted=counts["posted"], failed=counts["failed"], unknown=counts["unknown"]
+        )
+    # Reported SEPARATELY from delivery, deliberately: whether an administrator
+    # can see the offer is a different fact from whether the customer got it.
+    state.update(copy_counts.as_safe_dict())
+    state["chatwoot_copy_blocker"] = chatwoot_notes.configuration_blocker()
     # Which per-item stages each slot is in a state to be planned for, derived from
     # the ledger's own contract rather than re-decided in JavaScript (review R6).
     if resolved is not None:
@@ -845,6 +937,47 @@ def _readiness_block(facts: dict[str, Any]) -> str:
 """
 
 
+def _compact_readiness_block(facts: dict[str, Any]) -> str:
+    """The same readiness, compact (§48.3).
+
+    What stays VISIBLE is the blocking reason and nothing else dressed up as
+    one: a mailing that cannot act says so in a coloured block, exactly as
+    before. What moves into "Подробнее" is the standing explanation — which
+    checks run live, who answers for the voucher's term, what this application
+    does not claim to prove — because it is identical on every load and said at
+    full volume it crowds out the one line that changes.
+
+    Nothing is removed. The sentences below are the same ones
+    :func:`_readiness_block` prints; they are one click away instead of always
+    open, and the refusal codes are never among them.
+    """
+    reasons = [str(value) for value in (facts.get("reasons") or [])]
+    executor = "включён" if facts.get("executor_enabled") else "не включён"
+    details = f"""
+<details class="small text-muted mt-1">
+  <summary>Подробнее о проверках</summary>
+  <div class="mt-1">
+    Исполнитель стадий: {_esc(executor)}. Значения секретов и UUID здесь не показываются.
+    Принадлежность мастера филиалу проверяется живым чтением при подготовке шага.
+    Точный APPROVED-шаблон Meta проверяется живым чтением перед каждым шагом.
+    Срок действия и погашение контролируются EasyWeek. Приложение не подтверждает дату активации
+    и дату окончания срока каждого выданного кода и не выдаёт такое подтверждение за выполненное.
+  </div>
+</details>"""
+    if not reasons:
+        return f"""
+<div class="small text-muted mb-2" id="readiness-ok">
+  Локальные проверки пройдены.
+  {details}
+</div>"""
+    return f"""
+<div class="alert alert-warning" id="readiness-blockers">
+  <b>Запуск заблокирован:</b>
+  <ul class="mb-1 mt-1">{_reason_rows(reasons)}</ul>
+  {details}
+</div>"""
+
+
 @router.get("", response_class=HTMLResponse)
 async def page_index(request: Request) -> str:
     """Every mailing, plus the previews that could become one.
@@ -959,8 +1092,11 @@ async def page_index(request: Request) -> str:
         f"<td>{entry['count']} (automatic: {entry['automatic']}, manual: {entry['manual']})</td>"
         + (
             "<td><a class='btn btn-sm btn-primary' "
+            f"href='/ops/voucher-mailings/unified?preview_run_id={entry['run_id']}'>"
+            "Подготовить и отправить</a> "
+            "<a class='btn btn-sm btn-outline-secondary' "
             f"href='/ops/voucher-mailings/prepare?preview_run_id={entry['run_id']}'>"
-            "Подготовить рассылку</a></td>"
+            "Пошагово</a></td>"
             if entry["supported_basis"] and entry["scope_supported"]
             else (
                 "<td><span class='text-muted small'>Только Karlsruhe / new_clients_monthly</span></td>"
@@ -985,15 +1121,18 @@ async def page_index(request: Request) -> str:
 
     body = f"""
 <h1 class="h4 mb-3">Ваучерные рассылки</h1>
-<p><a href="/ops/voucher-gift-test">Изолированный тест бесплатного сертификата</a></p>
+<p>
+  <a class="btn btn-sm btn-primary" href="/ops/voucher-mailings/unified">Новая рассылка — одна страница</a>
+  <a href="/ops/voucher-gift-test">Изолированный тест бесплатного сертификата</a>
+</p>
 {_issuer_banner()}
 {_readiness_block(await _readiness())}
 <h2 class="h5 mt-4">Рассылки</h2>
 {batch_table}
 <h2 class="h5 mt-4">Можно подготовить</h2>
 <p class="text-muted small">
-  Состав готовится в редакторе preview. Здесь рассылка только фиксируется и выполняется —
-  по одному подтверждённому шагу.
+  «Подготовить и отправить» — одна страница с проверкой состава, выбором follow-up и одним
+  подтверждением всей цепочки. «Пошагово» — прежний путь с отдельным подтверждением каждого шага.
 </p>
 {candidate_table}
 <div class="alert alert-secondary small mt-4">
@@ -1192,6 +1331,319 @@ def _scheduled_followup_inputs() -> str:
 </div>"""
 
 
+def _unified_followup_block(ready: bool, reason: str | None) -> str:
+    """The follow-up question, visible from the very start of preparation (§48.3).
+
+    Its own ids, deliberately NOT the numeric mailing page's
+    ``schedule-controls``: that block is hidden until DELIVER is the next stage,
+    which is exactly the behaviour §48.3 replaces. Here the choice is asked
+    before anything is frozen, because it is bound to the one confirmation.
+
+    An explicit answer is required and there is no pre-selected option: "off"
+    and "nobody answered yet" must never look the same.
+    """
+    blocked = (
+        ""
+        if ready
+        else (
+            "<div class='alert alert-warning py-2 small mb-2' id='followup-unavailable'>"
+            "Автоматический follow-up недоступен. Выберите «Без follow-up» для запуска без повтора. "
+            f"<code>{_esc(reason or '')}</code>"
+            "</div>"
+        )
+    )
+    return f"""
+<div class="card mb-3" id="chain-followup">
+  <div class="card-header">Повторное сообщение (follow-up)</div>
+  <div class="card-body" oninput="followupChanged()" onchange="followupChanged()">
+    {blocked}
+    <div class="form-check">
+      <input class="form-check-input" type="radio" name="followup-mode" id="followup-off" value="off">
+      <label class="form-check-label" for="followup-off">Без follow-up</label>
+    </div>
+    <div class="form-check">
+      <input class="form-check-input" type="radio" name="followup-mode" id="followup-unread"
+             value="delivered_unread">
+      <label class="form-check-label" for="followup-unread">Доставлено, прочтение не подтверждено</label>
+    </div>
+    <div class="form-check">
+      <input class="form-check-input" type="radio" name="followup-mode" id="followup-any"
+             value="delivered_unread_or_read">
+      <label class="form-check-label" for="followup-any">Доставлено или прочитано</label>
+    </div>
+    <fieldset id="followup-window" class="row g-2 mt-2 d-none">
+      <div class="col-auto">
+        <label class="form-label small mb-1" for="followup-start">От, дней включительно</label>
+        <input id="followup-start" class="form-control form-control-sm" type="number"
+               min="1" max="364" step="1">
+      </div>
+      <div class="col-auto">
+        <label class="form-label small mb-1" for="followup-end">До, дней исключительно</label>
+        <input id="followup-end" class="form-control form-control-sm" type="number"
+               min="2" max="365" step="1">
+      </div>
+    </fieldset>
+    <div id="followup-note" class="small mt-2"></div>
+    <details class="mt-2">
+      <summary class="small">Подробнее о правилах follow-up</summary>
+      <div class="small text-muted mt-1">
+        Срок отсчитывается от исходной отправки каждому получателю. От 7 до 10 дней означает,
+        что сообщение можно отправить спустя 7 суток и до истечения 10 суток. Обычный ответ клиента
+        возможность отправки сохраняет; отписка STOP/СТОП и новая запись — исключают.
+        Одна дополнительная попытка на получателя, маршрут и подписанные статусы проверяются заново.
+      </div>
+    </details>
+  </div>
+</div>"""
+
+
+@router.get("/unified", response_class=HTMLResponse)
+async def page_unified(request: Request, preview_run_id: int | None = None) -> str:
+    """The whole mailing on ONE page (§48.3): parameters, list, follow-up, launch, progress.
+
+    What an operator does here, in one place and in this order: pick the period
+    and create the preview, read the audience the server just re-proved with
+    every refusal on its own row, answer the follow-up question, read the
+    summary, and press one button that authorises FREEZE → CREATE → PAY →
+    DELIVER. Then watch the same page.
+
+    What this page does NOT do: orchestrate the stages. There is no JavaScript
+    here that confirms a stage, and none that walks two of them — the single
+    POST writes one authority and the dedicated executor derives each stage from
+    it. Closing the tab, reloading, pressing again or opening a second tab
+    therefore cannot lose confirmed work or cause a second effect.
+
+    A GET creates nothing. Reopening with the same ``preview_run_id`` rediscovers
+    the same preview, batch and chain from the server rather than from anything
+    the browser kept.
+    """
+    csrf = _csrf_for(request)
+    contract = new_mailing_contract()
+    message = _message_preview(NEW_MAILING_SCHEMA_VERSION)
+    registry = configured_easyweek_locations()
+    location = registry.locations.get(production_runner.KARLSRUHE_COMPANY_ID) if registry.ready else None
+    branch = (location.name or "Karlsruhe") if location is not None else "Karlsruhe"
+
+    followup_ready = False
+    followup_reason: str | None = None
+    try:
+        async with SessionLocal() as session:
+            followup_ready, followup_reason = await workflow_module.followup_available(session)
+    except SQLAlchemyError:
+        followup_reason = DATABASE_UNAVAILABLE
+
+    chain = None
+    batch_id: int | None = None
+    period_label = "—"
+    if preview_run_id is not None:
+        try:
+            async with SessionLocal() as session:
+                run = await session.get(CampaignRun, preview_run_id)
+            if (
+                run is None
+                or run.mode != "preview"
+                or run.provider != PROVIDER_EASYWEEK
+                or run.campaign_code != "new_clients_monthly"
+                or run.company_ids != [production_runner.KARLSRUHE_COMPANY_ID]
+            ):
+                return _page(
+                    "Preview недоступен",
+                    "<p>Выберите preview ваучерной рассылки EasyWeek для Karlsruhe.</p>"
+                    "<a href='/ops/voucher-mailings'>Все рассылки</a>",
+                )
+            chain = await workflow_module.latest_for_preview(SessionLocal, preview_run_id=preview_run_id)
+            existing = await ledger_module.load_for_preview(SessionLocal, campaign_run_id=preview_run_id)
+            batch_id = existing.batch_id if existing.exists else None
+            if run.period_start and run.period_end:
+                period_label = campaign_period_label(run.period_start, run.period_end)
+        except SQLAlchemyError:
+            return _page("Состояние недоступно", "Не удалось прочитать состояние. Обновите страницу.")
+
+    batch_link = (
+        f"<a href='/ops/voucher-mailings/{int(batch_id)}'>Карточка рассылки #{int(batch_id)}</a>."
+        if batch_id is not None
+        else ""
+    )
+    copy_blocker = chatwoot_notes.configuration_blocker()
+    copy_warning = (
+        ""
+        if copy_blocker is None
+        else (
+            "<div class='alert alert-warning py-2 small' id='copy-config-blocker'>"
+            "Контекст отправок не попадёт администратору в Chatwoot: "
+            f"<code>{_esc(copy_blocker)}</code>. Отправку это не блокирует; "
+            "состояние копий видно отдельно от доставки."
+            "</div>"
+        )
+    )
+
+    preview_block = (
+        f"""
+<div class="card mb-3" id="preview-panel">
+  <div class="card-header">Период и филиал</div>
+  <div class="card-body">
+    <p class="small text-muted mb-2">
+      Филиал <b>{_esc(branch)}</b>
+    </p>
+    <div class="row g-2 align-items-end">
+      <div class="col-auto">
+        <label class="form-label small mb-1" for="period-first">Период, первый день</label>
+      <input id="period-first" type="date" class="form-control form-control-sm" onchange="saveDraftDates()">
+      </div>
+      <div class="col-auto">
+        <label class="form-label small mb-1" for="period-last">Период, последний день</label>
+      <input id="period-last" type="date" class="form-control form-control-sm" onchange="saveDraftDates()">
+      </div>
+      <div class="col-auto">
+        <button id="btn-create-preview" class="btn btn-primary btn-sm" onclick="createPreview()">
+          Создать preview
+        </button>
+      </div>
+    </div>
+    <div id="preview-status" class="mt-2 small" role="status" aria-live="polite"></div>
+  </div>
+</div>"""
+        if preview_run_id is None
+        else f"""
+<div class="card mb-3" id="preview-panel">
+  <div class="card-header">Период и филиал</div>
+  <div class="card-body">
+    <p class="mb-1">
+      Preview <a href="/ops/campaigns/{int(preview_run_id)}">#{int(preview_run_id)}</a>,
+      филиал <b>{_esc(branch)}</b> ({production_runner.KARLSRUHE_COMPANY_ID}),
+      период кампании <b>{_esc(period_label)}</b>.
+    </p>
+  </div>
+</div>"""
+    )
+
+    composition_block = (
+        ""
+        if preview_run_id is None
+        else """
+<style>
+  @media (prefers-reduced-motion: reduce) {
+    #composition-status .spinner-border { animation: none; border-right-color: currentColor; }
+  }
+</style>
+<div id="composition-panel" class="card mb-3" aria-busy="false">
+  <div class="card-header">Состав и суммы</div>
+  <div class="card-body">
+    <button id="btn-load" class="btn btn-outline-primary btn-sm" onclick="loadComposition()">
+      Перепроверить состав
+    </button>
+    <a class="btn btn-outline-secondary btn-sm ms-1" id="edit-composition">Редактировать состав</a>
+    <div id="composition-status" class="mt-2" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="composition-summary" class="mt-3"></div>
+    <div id="composition-slots" class="mt-3"></div>
+  </div>
+</div>"""
+    )
+
+    # A halted attempt can be authorised again on the same preview before a batch
+    # exists. Once frozen, recovery belongs to the existing batch.
+    launch_block = (
+        ""
+        if preview_run_id is None or batch_id is not None or (chain is not None and chain.status == "running")
+        else """
+<div class="card mb-3 border-primary" id="launch-panel">
+  <div class="card-header bg-primary-subtle">Запуск рассылки</div>
+  <div class="card-body">
+    <div id="chain-summary"></div>
+    <button id="btn-chain-launch" class="btn btn-danger" onclick="launchChain()" disabled>
+      Отправить
+    </button>
+    <div id="chain-blockers" class="small mt-2"></div>
+    <p class="small text-muted mt-2 mb-0">
+      Кнопка подтверждает фиксацию состава, выпуск и оплату ваучеров, отправку и выбранный follow-up.
+      Разрешение действует 30 минут.
+    </p>
+  </div>
+</div>"""
+    )
+
+    body = f"""
+<h1 class="h4 mb-1">Ваучерная рассылка</h1>
+<p class="text-muted small mb-3">
+  Подготовка и запуск на одной странице. Ваучеры оформляются от
+  <b>{_esc(APPROVED_ISSUER_DISPLAY_NAME_GENITIVE)}</b>; мастер задан на сервере.
+  {batch_link}
+  <a href="/ops/voucher-mailings">Все рассылки</a>.
+</p>
+<div id="blocking-area"></div>
+{copy_warning}
+{_compact_readiness_block(await _readiness(NEW_MAILING_SCHEMA_VERSION))}
+{preview_block}
+{composition_block}
+{_unified_followup_block(followup_ready, followup_reason)}
+<div class="card mb-3">
+  <div class="card-header">Сообщение и условия ваучера</div>
+  <div class="card-body">
+    <p class="voucher-terms">{_esc(message["terms"])}</p>
+    <pre class="border rounded p-2 bg-white mb-2">{_esc(message["body"])}</pre>
+    <details>
+      <summary class="small">Подробнее: шаблон, placeholder, суммы</summary>
+      <div class="small text-muted mt-1">
+        Шаблон <code>{_esc(message["meta_template_name"])}</code>, язык
+        <code>{_esc(message["language"])}</code>. Вместо реального кода — placeholder
+        <code>{_esc(message["voucher_code_placeholder"])}</code>: настоящий код не показывается
+        нигде и не сохраняется в заметках, базе и логах.
+        Номинал {_esc(_money(contract.face_value_minor))} на получателя, цена выпуска
+        {_esc(_money(contract.issue_price_minor))}, касса
+        {_esc(contract.payment_account_label)}.
+        Срок действия и погашение контролирует EasyWeek.
+      </div>
+    </details>
+  </div>
+</div>
+{launch_block}
+<div id="progress-panel" class="d-none">
+  <h2 class="h5 mt-4">Прогресс</h2>
+  <div id="stop-banner"></div>
+  <div id="chain-progress"></div>
+  <div id="followup-progress"></div>
+  <div id="operation-panel"></div>
+  <div id="delivery-panel"></div>
+  <div id="copy-panel"></div>
+  <div class="d-flex gap-2 flex-wrap my-3" id="chain-controls">
+    <button id="btn-stop" class="btn btn-warning btn-sm d-none" onclick="stopBatch(refreshUnified)">
+      Остановить рассылку окончательно…
+    </button>
+    <button id="btn-reconcile" class="btn btn-outline-secondary btn-sm d-none" onclick="reconcile(refreshUnified)">
+      Сверить с EasyWeek
+    </button>
+    <a class="btn btn-outline-secondary btn-sm d-none" id="batch-detail">Карточка рассылки</a>
+  </div>
+  <div id="slots-panel"></div>
+</div>
+<div id="status-health"></div>
+<div id="alert-area"></div>
+<script>
+const CSRF = {json.dumps(csrf)};
+const PREVIEW_RUN_ID = {int(preview_run_id) if preview_run_id is not None else "null"};
+let BATCH_ID = {int(batch_id) if batch_id is not None else "null"};
+const UNIT_PRICE_MINOR = {contract.face_value_minor};
+const ISSUE_PRICE_MINOR = {contract.issue_price_minor};
+const PAYMENT_ACCOUNT_LABEL = {json.dumps(contract.payment_account_label)};
+const STOP_IS_TERMINAL = true;
+const COMPOSITION_BROWSER_WAIT_SECONDS = {dispatch_module.composition_browser_wait_seconds()};
+const FOLLOWUP_READY = {json.dumps(followup_ready)};
+const CAMPAIGN_COMPANY_ID = {production_runner.KARLSRUHE_COMPANY_ID};
+let OFFER = null;
+let COMPOSITION = null;
+let RECIPIENTS = {{}};
+let TRACKED_OPERATION = null;
+
+{_PAGE_SCRIPT}
+
+{_UNIFIED_SCRIPT}
+
+startUnifiedPage();
+</script>
+"""
+    return _page("Ваучерная рассылка", body)
+
+
 @router.get("/{batch_id}", response_class=HTMLResponse)
 async def page_mailing(request: Request, batch_id: int) -> str:
     """One mailing: stages, progress, per-recipient results, recovery."""
@@ -1210,6 +1662,29 @@ async def page_mailing(request: Request, batch_id: int) -> str:
         )
 
     preview_run_id = int(batch.get("campaign_run_id") or 0)
+    # §48.2. A batch a chain is driving keeps this page for reading, reconciling
+    # and stopping, but its per-stage offers are refused: two authorities never
+    # act on one mailing. Said here rather than left to a refusal an operator
+    # would meet only after pressing a button.
+    # Scoped by the PREVIEW rather than by the batch id: a chain binds the batch
+    # only on the pass after its FREEZE finished, and this page has to be right
+    # in between — which is exactly when an operator is most likely to open it.
+    # One batch per preview makes the two the same mailing.
+    try:
+        chain = await workflow_module.live_for_preview(SessionLocal, preview_run_id=preview_run_id)
+    except SQLAlchemyError:
+        chain = None
+    chain_note = (
+        ""
+        if chain is None or not chain.running
+        else (
+            "<div class='alert alert-info py-2' id='chain-owns-batch'>"
+            "Эта рассылка выполняется по единому подтверждению на "
+            f"<a href='/ops/voucher-mailings/unified?preview_run_id={preview_run_id}'>одной странице</a>. "
+            "Отдельные шаги здесь сервер отклонит; чтение, сверка и остановка доступны."
+            "</div>"
+        )
+    )
     schema_version = str(batch.get("schema_version") or "1")
     # §45.4 applies to the fixed €10 contract alone; a historical €15 mailing keeps
     # the §43.6 pause, and this page keeps saying so.
@@ -1241,6 +1716,7 @@ async def page_mailing(request: Request, batch_id: int) -> str:
   <a href="/ops/voucher-mailings/{batch_id}/followup">Повторное сообщение: предпросмотр и расписания</a>.
 </p>
 {_issuer_banner()}
+{chain_note}
 {_readiness_block(await _readiness(schema_version))}
 <table class="table table-sm w-auto">{header_table}</table>
 
@@ -1451,6 +1927,7 @@ function confirmSummary(offer) {
 function nextAction(state) {
   if (!state || !state.batch || !state.batch.exists) return null;
   if (state.active_operation) return null;
+  if (state.workflow?.status === "running") return null;
   /* §45.4: a terminally stopped mailing has no next stage, so the page offers
      none. Reconciliation and an allowed pre-send refund are deliberately NOT
      routed through here and stay available below. */
@@ -1789,6 +2266,7 @@ function setCompositionBusy(busy, label) {
   for (const button of document.querySelectorAll("button[data-exclude-recipient]")) {
     button.disabled = busy;
   }
+  if (typeof renderChainSummary === "function") renderChainSummary();
 }
 
 /* The shown result stops being an authorisation, right now, before any answer is
@@ -2192,6 +2670,7 @@ function renderComposition() {
         escapeHtml(COMPOSITION_NOTE || "Состав ещё не проверен.") + "</p>";
     }
     if (slotsArea) slotsArea.innerHTML = "";
+    if (typeof renderChainSummary === "function") renderChainSummary();
     return;
   }
   const stale = COMPOSITION_STALE
@@ -2270,6 +2749,7 @@ function renderComposition() {
         "<th>Состояние</th><th>Номинал</th><th></th></tr></thead><tbody>" + rows + "</tbody></table>"
       : "<p class=\"text-muted\">Состав пуст.</p>";
   }
+  if (typeof renderChainSummary === "function") renderChainSummary();
 }
 
 /* The blockers that belong to the BATCH, listed where they cannot be mistaken for
@@ -2674,7 +3154,7 @@ async function confirmStage() {
   return;
 }
 
-async function stopBatch() {
+async function stopBatch(onStatus = refreshStatus) {
   if (BATCH_ID === null) return;
   /* §45.4. On the fixed €10 contract this is not a pause, so the operator is told
      what they are about to make irreversible BEFORE it is written — and told what
@@ -2696,7 +3176,7 @@ async function stopBatch() {
        "not accepted": it may well have been saved. The poll below is what settles it. */
     setAlert("warning", undecidedLabel(result) + ". Результат не подтверждён —"
       + " проверьте состояние ниже.");
-    refreshStatus();
+    onStatus();
     return;
   }
   const data = result.data || {};
@@ -2704,10 +3184,10 @@ async function stopBatch() {
     data.stop_active
       ? "Запрос на остановку сохранён."
       : "Остановка не принята.");
-  refreshStatus();
+  onStatus();
 }
 
-async function reconcile() {
+async function reconcile(onStatus = refreshStatus) {
   if (BATCH_ID === null) return;
   const result = await postJson("/ops/voucher-mailings/api/reconcile",
     {batch_id: BATCH_ID, preview_run_id: PREVIEW_RUN_ID});
@@ -2715,14 +3195,14 @@ async function reconcile() {
     /* A readback may have happened. Saying "сверка недоступна" would be a claim about
        the outside world that this answer does not support. */
     setAlert("warning", undecidedLabel(result) + ". Результат сверки не подтверждён.");
-    refreshStatus();
+    onStatus();
     return;
   }
   const data = result.data || {};
   setAlert(data.accepted ? "info" : "warning", data.accepted
     ? "Сверка выполнена."
     : "Сверка недоступна.");
-  refreshStatus();
+  onStatus();
 }
 
 async function loadRecipients() {
@@ -2748,6 +3228,12 @@ async function loadRecipients() {
 }
 
 function reasonLabel(reason) {
+  if (reason === "voucher_chain_composition_unproven") return "Состав не подтверждён. Повторите проверку";
+  if (reason === "voucher_production_composition_drifted") return "Состав изменился. Повторите проверку";
+  if (reason === "voucher_chain_followup_unavailable") return "Выбранный follow-up недоступен";
+  if (reason === "voucher_chain_followup_template_unproven") return "Шаблон follow-up не подтверждён";
+  if (reason === "voucher_chain_stage_not_proven") return "Успех предыдущего шага не подтверждён";
+  if (reason === "voucher_chain_preview_already_frozen") return "Состав уже зафиксирован";
   /* §45.4: the term belongs to EasyWeek, so the only validity answer left is the
      provider having said this voucher is unusable. */
   if (reason === "followup_schedule_disabled") return "Автоматический follow-up отключён";
@@ -3170,5 +3656,534 @@ function applyStageAvailability(state) {
 }
 """.replace("__HISTORY_CHECK_ABSENT_TEXT__", json.dumps(HISTORY_CHECK_ABSENT_TEXT))
 
+
+# ---------------------------------------------------------------------------
+# The unified page's own script
+# ---------------------------------------------------------------------------
+# Only this page loads it, on top of `_PAGE_SCRIPT` — which is included
+# verbatim and not edited, so every decision the numeric mailing page and the
+# prepare page already depend on keeps the exact bytes it had.
+#
+# What is here is the chain: the follow-up answer, the launch summary, the one
+# confirmation and the progress of a chain the SERVER is running. There is
+# deliberately nothing here that confirms a stage, and nothing that walks two
+# of them: a single POST writes one authority, and the executor derives each
+# stage from it with no browser involved.
+_UNIFIED_SCRIPT = r"""
+/* Where the page keeps what the operator has typed but not yet confirmed. A
+   draft, scoped to this preview, so a refresh or a second tab finds the same
+   answer instead of an empty form — and so the follow-up choice is visible
+   before the launch summary rather than being asked for at the end. */
+function draftKey(name, previewId = PREVIEW_RUN_ID) {
+  const scope = previewId === null ? "new" : String(previewId);
+  return "voucher-chain:" + scope + ":" + name;
+}
+
+function readDraft(name) {
+  try {
+    return window.localStorage.getItem(draftKey(name));
+  } catch (err) {
+    return null;
+  }
+}
+
+function writeDraft(name, value, previewId = PREVIEW_RUN_ID) {
+  try {
+    if (value === null) window.localStorage.removeItem(draftKey(name, previewId));
+    else window.localStorage.setItem(draftKey(name, previewId), value);
+  } catch (err) {
+    /* A browser with storage switched off still works; it simply forgets the
+       draft on reload. Never a reason to block a launch. */
+  }
+}
+
+/* The operator's follow-up answer, or null when they have not given one.
+
+   Three states and not two: null is "not answered yet", {mode: "off"} is
+   "answered, no follow-up". §48.3 forbids treating the first as the second,
+   because that would let the page launch a mailing with a choice nobody made. */
+function followupSelection() {
+  const picked = document.querySelector('input[name="followup-mode"]:checked');
+  if (!picked) return null;
+  if (picked.value === "off") return {mode: "off", start_days: null, end_days: null};
+  const start = document.getElementById("followup-start").valueAsNumber;
+  const end = document.getElementById("followup-end").valueAsNumber;
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return null;
+  if (start < 1 || end > 365 || start >= end) return null;
+  return {mode: picked.value, start_days: start, end_days: end};
+}
+
+function followupLabel(selection) {
+  if (selection === null) return "не выбран";
+  if (selection.mode === "off") return "Без follow-up";
+  const group = selection.mode === "delivered_unread"
+    ? "Доставлено, прочтение не подтверждено"
+    : "Доставлено или прочитано";
+  return group + ", от " + selection.start_days + " до " + selection.end_days + " дней";
+}
+
+function followupChanged() {
+  const picked = document.querySelector('input[name="followup-mode"]:checked');
+  const window_ = document.getElementById("followup-window");
+  const chosen = Boolean(picked) && picked.value !== "off";
+  if (window_) window_.classList.toggle("d-none", !chosen);
+  writeDraft("followup-mode", picked ? picked.value : null);
+  const start = document.getElementById("followup-start");
+  const end = document.getElementById("followup-end");
+  writeDraft("followup-start", start && start.value ? start.value : null);
+  writeDraft("followup-end", end && end.value ? end.value : null);
+  const note = document.getElementById("followup-note");
+  if (note) {
+    const selection = followupSelection();
+    /* A chosen-but-unavailable follow-up is NOT quietly turned off: the note
+       says the launch will refuse, and the operator either clears the choice
+       themselves or fixes the configuration (§48.3). */
+    if (selection !== null && selection.mode !== "off" && !FOLLOWUP_READY) {
+      note.innerHTML = '<span class="text-danger">' +
+        escapeHtml("Эта группа выбрана, но follow-up не настроен — запуск будет отклонён.") + "</span>";
+    } else {
+      note.innerHTML = '<span class="text-muted">' + escapeHtml("Выбрано: " + followupLabel(selection)) +
+        "</span>";
+    }
+  }
+  renderChainSummary();
+}
+
+function restoreDrafts() {
+  const mode = readDraft("followup-mode");
+  if (mode) {
+    const input = Array.from(document.querySelectorAll('input[name="followup-mode"]'))
+      .find((choice) => choice.value === mode);
+    if (input) input.checked = true;
+  }
+  const start = document.getElementById("followup-start");
+  const end = document.getElementById("followup-end");
+  if (start && readDraft("followup-start")) start.value = readDraft("followup-start");
+  if (end && readDraft("followup-end")) end.value = readDraft("followup-end");
+  const first = document.getElementById("period-first");
+  const last = document.getElementById("period-last");
+  if (first && readDraft("period-first")) first.value = readDraft("period-first");
+  if (last && readDraft("period-last")) last.value = readDraft("period-last");
+}
+
+function saveDraftDates() {
+  for (const id of ["period-first", "period-last"]) {
+    const field = document.getElementById(id);
+    if (field) writeDraft(id, field.value || null);
+  }
+}
+
+/* Why this launch cannot happen yet, in the operator's words. Empty means the
+   button may be pressed. Pure, so the browser-level harness runs the shipped
+   decision rather than a copy of it. */
+function chainBlockers(composition, selection, chain) {
+  const reasons = [];
+  if (BATCH_ID !== null || chain?.status === "running") return ["Рассылка уже запущена."];
+  if (composition === null) reasons.push("Состав ещё не проверен.");
+  else if (!composition.composition_known) reasons.push("Состав сейчас неизвестен — повторите проверку.");
+  else if (!composition.composition_proven)
+    reasons.push("Состав не подтверждён: ниже показана причина по каждой строке.");
+  else if (COMPOSITION_STALE) reasons.push("Состав изменился после проверки — перепроверьте его.");
+  else if (!composition.recipient_count) reasons.push("В составе нет получателей.");
+  if (selection === null) {
+    const picked = document.querySelector('input[name="followup-mode"]:checked');
+    reasons.push(picked
+      ? "Укажите границы окна целыми числами от 1 до 365 дней. Конец должен быть позже начала."
+      : "Выберите follow-up или «Без follow-up».");
+  }
+  else if (selection.mode !== "off" && !FOLLOWUP_READY) reasons.push("Выбранный follow-up недоступен.");
+  return reasons;
+}
+
+/* What the operator reads immediately above the one button (§48.2): the checked
+   list, the branch and period, N, the nominal sum, the issue price SEPARATELY,
+   the message and the chosen follow-up. */
+function chainSummaryRows(composition, selection) {
+  if (composition === null) return [];
+  return [
+    ["Филиал", "Karlsruhe " + CAMPAIGN_COMPANY_ID],
+    ["Период кампании", composition.campaign_period || "—"],
+    ["Получателей (проверено)", String(composition.proven_count) + " из " + String(composition.observed_active_count)],
+    ["Номинальная сумма", moneyLabel(composition.total_exposure_minor)],
+    ["Цена выпуска", moneyLabel(composition.total_issue_price_minor) + " (касса " + PAYMENT_ACCOUNT_LABEL + ")"],
+    ["Follow-up", followupLabel(selection)]
+  ];
+}
+
+function renderChainSummary() {
+  const area = document.getElementById("chain-summary");
+  const button = document.getElementById("btn-chain-launch");
+  const blockerArea = document.getElementById("chain-blockers");
+  if (!area || !button) return;
+  const selection = followupSelection();
+  const chain = CHAIN_STATE;
+  let rows = "";
+  for (const pair of chainSummaryRows(COMPOSITION, selection)) {
+    rows += "<tr><th class=\"text-nowrap\">" + escapeHtml(pair[0]) + "</th><td>" + escapeHtml(pair[1]) +
+      "</td></tr>";
+  }
+  area.innerHTML = rows
+    ? "<table class=\"table table-sm w-auto mb-2\" id=\"chain-summary-table\">" + rows + "</table>"
+    : "<p class=\"text-muted small\">Проверьте состав, чтобы увидеть сводку.</p>";
+  const blockers = chainBlockers(COMPOSITION, selection, chain);
+  if (blockerArea) {
+    blockerArea.innerHTML = blockers.length
+      ? '<ul class="mb-0 text-danger" id="chain-blocker-list"><li>' +
+        blockers.map(escapeHtml).join("</li><li>") + "</li></ul>"
+      : "";
+  }
+  const ready = blockers.length === 0 && !COMPOSITION_BUSY && !LAUNCH_IN_FLIGHT;
+  button.disabled = !ready;
+  button.textContent = COMPOSITION && COMPOSITION.proven_count
+    ? "Отправить " + COMPOSITION.proven_count + " получателям"
+    : "Отправить";
+}
+
+let LAUNCH_IN_FLIGHT = false;
+let CHAIN_STATE = null;
+let STATUS_SEQUENCE = 0;
+
+/* The composition READ this page runs itself, plus the summary refresh the
+   shared script knows nothing about. */
+function loadComposition() {
+  return inspectComposition();
+}
+
+/* The ONE explicit confirmation. It POSTs the values the operator was shown and
+   nothing else; the server re-proves the audience and compares them, so a
+   screen that went stale refuses here rather than launching. */
+async function launchChain() {
+  if (LAUNCH_IN_FLIGHT || COMPOSITION_BUSY) return;
+  const selection = followupSelection();
+  const blockers = chainBlockers(COMPOSITION, selection, CHAIN_STATE);
+  if (blockers.length) {
+    setAlert("warning", blockers[0]);
+    return;
+  }
+  LAUNCH_IN_FLIGHT = true;
+  renderChainSummary();
+  setAlert("secondary", "Подтверждаем запуск…");
+  const result = await postJson("/ops/voucher-mailings/api/chain/launch", {
+    preview_run_id: PREVIEW_RUN_ID,
+    confirmed_count: COMPOSITION.recipient_count,
+    confirmed_nominal_minor: COMPOSITION.total_exposure_minor,
+    composition_digest: COMPOSITION.composition_digest,
+    followup: selection
+  });
+  LAUNCH_IN_FLIGHT = false;
+  const refusal = refusalLabel(result);
+  if (refusal !== null) {
+    setAlert("danger", refusal);
+    await refreshUnified();
+    return;
+  }
+  const data = result.data || {};
+  const accepted = data.accepted === true && isJsonObject(data.workflow) &&
+    Number.isSafeInteger(data.workflow.workflow_id) && data.workflow.campaign_run_id === PREVIEW_RUN_ID;
+  const refused = data.accepted === false && Array.isArray(data.reasons) && data.reasons.length > 0;
+  if (result.undecided || (!accepted && !refused)) {
+    /* Never reported as a refusal: the chain may be running. The page re-reads
+       the server, which is the only thing that knows (§48.2). */
+    setAlert("warning", undecidedLabel(result) + " Читаю состояние с сервера.");
+    await refreshUnified();
+    return;
+  }
+  if (refused) {
+    if (data.reasons.includes("voucher_production_composition_drifted")) invalidateShownComposition();
+    setAlert("danger", "Запуск отклонён: " + data.reasons.map(reasonLabel).join(" · "));
+    await refreshUnified();
+    return;
+  }
+  CHAIN_STATE = data.workflow;
+  renderChainSummary();
+  setAlert(
+    "success",
+    data.created
+      ? "Рассылка разрешена. Можно закрыть страницу — цепочка выполняется на сервере."
+      : "Это подтверждение уже было принято: цепочка одна и та же."
+  );
+  await refreshUnified();
+}
+
+/* Create the preview through the existing endpoint, then REOPEN this page with
+   its id. A reload then rediscovers the same preview instead of making another. */
+async function createPreview() {
+  const first = document.getElementById("period-first");
+  const last = document.getElementById("period-last");
+  const status = document.getElementById("preview-status");
+  const button = document.getElementById("btn-create-preview");
+  if (!first || !last) return;
+  saveDraftDates();
+  if (!first.value || !last.value) {
+    if (status) status.innerHTML = '<span class="text-danger">' +
+      escapeHtml("Укажите первый и последний день периода.") + "</span>";
+    return;
+  }
+  if (first.value > last.value) {
+    status.textContent = "Последний день периода должен быть не раньше первого.";
+    return;
+  }
+  if (button) button.disabled = true;
+  if (status) status.innerHTML = escapeHtml("Создаю preview — это читает EasyWeek и может занять минуту…");
+  let response = null;
+  try {
+    response = await fetch("/ops/campaigns/new-clients/preview", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        provider: "easyweek",
+        company_id: CAMPAIGN_COMPANY_ID,
+        period_first_day: first.value,
+        period_last_day: last.value,
+        period_start: first.value + "T00:00:00Z",
+        period_end: last.value + "T23:59:59Z"
+      })
+    });
+  } catch (err) {
+    if (button) button.disabled = false;
+    if (status) status.innerHTML = '<span class="text-danger">' +
+      escapeHtml("Сеть не ответила. Preview мог быть создан — откройте список рассылок.") + "</span>";
+    return;
+  }
+  let data = null;
+  try {
+    data = await response.json();
+  } catch (err) {
+    data = null;
+  }
+  if (!response.ok || !data || !data.id) {
+    if (button) button.disabled = false;
+    if (status) status.innerHTML = '<span class="text-danger">' +
+      escapeHtml("Preview не создан. Проверьте период и готовность филиала.") + "</span>";
+    return;
+  }
+  const selected = document.querySelector('input[name="followup-mode"]:checked');
+  writeDraft("followup-mode", selected?.value || null, data.id);
+  writeDraft("followup-start", document.getElementById("followup-start").value || null, data.id);
+  writeDraft("followup-end", document.getElementById("followup-end").value || null, data.id);
+  window.location.href = "/ops/voucher-mailings/unified?preview_run_id=" + encodeURIComponent(data.id);
+}
+
+function chainStatusLabel(status) {
+  const labels = {
+    running: "выполняется",
+    completed: "завершена",
+    halted: "остановлена",
+    expired: "срок разрешения истёк"
+  };
+  return labels[status] || status;
+}
+
+function chainStageLabel(stage) {
+  const labels = {
+    freeze: "фиксация списка",
+    create: "выпуск ваучеров",
+    pay: "оплата",
+    deliver: "отправка сообщений"
+  };
+  return labels[stage] || stage;
+}
+
+/* Which stages are done, which one is current and which have not started, as
+   the SERVER's chain says. Pure, and derived from one answer, so the page can
+   never show a stage as finished because a button looked pressed. */
+function chainStageStates(chain) {
+  const order = ["freeze", "create", "pay", "deliver"];
+  if (!chain) return [];
+  const current = chain.current_stage;
+  const index = order.indexOf(current);
+  return order.map(function (stage, position) {
+    if (chain.status === "completed") return {stage: stage, state: "done"};
+    if (index < 0) return {stage: stage, state: "pending"};
+    if (position < index) return {stage: stage, state: "done"};
+    if (position > index) return {stage: stage, state: "pending"};
+    if (chain.status === "running") return {stage: stage, state: "running"};
+    return {stage: stage, state: "stopped"};
+  });
+}
+
+function renderChainProgress(chain) {
+  const area = document.getElementById("chain-progress");
+  if (!area) return;
+  if (!chain) {
+    area.innerHTML = '<p class="text-muted small">Рассылка ещё не разрешена.</p>';
+    return;
+  }
+  const marks = {done: "✓", running: "…", pending: "·", stopped: "■"};
+  let steps = "";
+  for (const entry of chainStageStates(chain)) {
+    steps += '<li data-stage="' + escapeHtml(entry.stage) + '" data-state="' + escapeHtml(entry.state) + '">' +
+      escapeHtml(marks[entry.state] + " " + chainStageLabel(entry.stage)) + "</li>";
+  }
+  const kind = chain.status === "running" ? "primary" : (chain.status === "completed" ? "success" : "danger");
+  const reason = chain.halted_reason
+    ? "<div class=\"mt-1\">" + escapeHtml("Причина остановки: " + reasonLabel(chain.halted_reason)) + "</div>"
+    : "";
+  area.innerHTML = '<div class="alert alert-' + kind + '" id="chain-state">' +
+    "<b>" + escapeHtml("Цепочка " + chainStatusLabel(chain.status)) + "</b>" +
+    '<ul class="mb-1 mt-1" id="chain-steps">' + steps + "</ul>" +
+    escapeHtml("Follow-up: " + followupLabel(
+      chain.followup && chain.followup.mode
+        ? {mode: chain.followup.mode, start_days: chain.followup.start_days, end_days: chain.followup.end_days}
+        : null
+    )) +
+    "<div class=\"small\">" + escapeHtml("Разрешение действует до " + (chain.expires_at || "—")) + "</div>" +
+    reason + "</div>";
+}
+
+/* The administrator copies, SEPARATELY from delivery (§48.4). "Не подтверждено"
+   is its own line on purpose: it means Chatwoot may or may not hold the note and
+   nothing will post a second one to find out. */
+function copyStateRows(state) {
+  if (!state || !state.chatwoot_copy_total) return [];
+  return [
+    ["Контекст в Chatwoot — создано", String(state.chatwoot_copy_posted || 0)],
+    ["Ожидает записи", String(state.chatwoot_copy_pending || 0)],
+    ["Не удалось", String(state.chatwoot_copy_failed || 0)],
+    ["Не подтверждено", String(state.chatwoot_copy_unknown || 0)]
+  ];
+}
+
+function renderCopyState(state) {
+  const area = document.getElementById("copy-panel");
+  if (!area) return;
+  const open = area.querySelector("details")?.open;
+  const rows = copyStateRows(state);
+  if (!rows.length) {
+    area.innerHTML = "";
+    return;
+  }
+  let html = "";
+  for (const pair of rows) {
+    html += "<tr><th class=\"text-nowrap\">" + escapeHtml(pair[0]) + "</th><td>" + escapeHtml(pair[1]) +
+      "</td></tr>";
+  }
+  area.innerHTML = '<table class="table table-sm w-auto" id="copy-table">' + html + "</table>";
+  const copies = state.workflow_chatwoot_copies || [];
+  if (copies.length) {
+    const statuses = {pending: "Ожидает записи", posted: "Записана", failed: "Не удалось", unknown: "Не подтверждена"};
+    const rows = copies.map((copy) => {
+      const who = RECIPIENTS[copy.source_slot];
+      const label = copy.message_kind === "primary" ? "Исходное" : "Follow-up";
+      return "<tr><td>" + escapeHtml(who ? who.display_name : "№" + copy.source_slot) +
+        "</td><td>" + label + "</td><td>" + escapeHtml(statuses[copy.status] || copy.status) +
+        "</td><td>" + escapeHtml(copy.last_reason || "—") + "</td></tr>";
+    }).join("");
+    area.insertAdjacentHTML("beforeend",
+      "<details" + (open ? " open" : "") + "><summary>Заметки Chatwoot по получателям</summary>" +
+      '<table class="table table-sm w-auto"><thead><tr><th>Клиент</th><th>Сообщение</th>' +
+      "<th>Заметка</th><th>Причина</th></tr></thead><tbody>" + rows + "</tbody></table></details>");
+  }
+}
+
+function renderFollowupProgress(state) {
+  const area = document.getElementById("followup-progress");
+  const rule = CHAIN_STATE && CHAIN_STATE.followup;
+  if (!rule || rule.mode === "off") {
+    area.textContent = "";
+    return;
+  }
+  const schedules = state.workflow_schedules || [];
+  if (schedules.length === 0) {
+    area.textContent = CHAIN_STATE.status === "running"
+      ? "Расписание появится при подготовке отправки."
+      : "Расписание не создано.";
+    return;
+  }
+  const states = {
+    waiting: "ожидают", checking: "проверяются", excluded: "исключены",
+    unknown: "не определены", expired: "окно истекло", stopped: "остановлены"
+  };
+  const summary = schedules.map((schedule) => {
+    const counts = Object.entries(states)
+      .filter(([key]) => schedule.counters[key])
+      .map(([key, label]) => label + ": " + Number(schedule.counters[key]));
+    counts.push("попыток: " + Number(schedule.attempts));
+    const paused = schedule.stopped_at ? "остановлено" :
+      (state.workflow_scheduling_enabled ? "" : "автоотправка отключена");
+    return "Расписание №" + Number(schedule.id) + " — " + (paused ? paused + " · " : "") + counts.join(" · ");
+  });
+  area.innerHTML = '<a href="/ops/voucher-mailings/' + encodeURIComponent(BATCH_ID) + '/followup">' +
+    escapeHtml(summary.join(" | ")) + "</a>";
+}
+
+/* Poll by preview so this page can follow FREEZE before the batch exists. */
+async function refreshUnified() {
+  if (PREVIEW_RUN_ID === null) return;
+  const sequence = ++STATUS_SEQUENCE;
+  let response = null;
+  try {
+    response = await fetch("/ops/voucher-mailings/api/status?preview_run_id=" +
+      encodeURIComponent(PREVIEW_RUN_ID), {credentials: "same-origin"});
+  } catch (err) {
+    if (sequence === STATUS_SEQUENCE) renderStatusUnavailable();
+    return;
+  }
+  if (!response.ok) {
+    if (sequence === STATUS_SEQUENCE) renderStatusUnavailable();
+    return;
+  }
+  let state = null;
+  try {
+    state = await response.json();
+  } catch (err) {
+    if (sequence === STATUS_SEQUENCE) renderStatusUnavailable();
+    return;
+  }
+  if (sequence !== STATUS_SEQUENCE) return;
+  if (!answersAbout(state, "preview_run_id", PREVIEW_RUN_ID)) {
+    renderStatusUnavailable();
+    return;
+  }
+  CHAIN_STATE = state.workflow || CHAIN_STATE;
+  const resolved = state.scope.batch_id;
+  const newBatch = BATCH_ID === null && Number.isSafeInteger(resolved) && resolved > 0;
+  if (newBatch) BATCH_ID = resolved;
+  const locked = BATCH_ID !== null || CHAIN_STATE?.status === "running";
+  document.getElementById("progress-panel").classList.toggle("d-none", CHAIN_STATE === null && BATCH_ID === null);
+  document.getElementById("chain-followup").classList.toggle("d-none", locked);
+  const composition = document.getElementById("composition-panel");
+  if (composition) composition.classList.toggle("d-none", locked);
+  renderStatus(state);
+  renderChainProgress(CHAIN_STATE);
+  renderFollowupProgress(state);
+  renderCopyState(state);
+  const stop = document.getElementById("btn-stop");
+  const reconcileButton = document.getElementById("btn-reconcile");
+  const scoped = BATCH_ID !== null;
+  if (stop) stop.classList.toggle("d-none", !scoped);
+  if (reconcileButton) reconcileButton.classList.toggle("d-none", !scoped);
+  const detail = document.getElementById("batch-detail");
+  if (detail) {
+    detail.classList.toggle("d-none", !scoped);
+    if (scoped) detail.href = "/ops/voucher-mailings/" + encodeURIComponent(BATCH_ID);
+  }
+  const launch = document.getElementById("launch-panel");
+  if (launch) launch.classList.toggle("d-none", locked);
+  renderChainSummary();
+  if (newBatch) {
+    await loadRecipients();
+    if (sequence === STATUS_SEQUENCE) {
+      renderStatus(state);
+      renderCopyState(state);
+    }
+  }
+}
+
+function startUnifiedPage() {
+  restoreDrafts();
+  followupChanged();
+  if (PREVIEW_RUN_ID === null) return;
+  const edit = document.getElementById("edit-composition");
+  if (edit) edit.href = "/ops/campaigns/new-clients?from_preview=" + encodeURIComponent(PREVIEW_RUN_ID);
+  renderComposition();
+  /* The composition check starts by itself as soon as the preview exists
+     (§48.3). It is a READ: it freezes nothing and reaches no customer. */
+  if (document.getElementById("launch-panel")) loadComposition();
+  loadRecipients().then(refreshUnified, refreshUnified);
+  setInterval(refreshUnified, 5000);
+}
+"""
 
 __all__ = ["CSRF_HEADER", "VOUCHER_CODE_PLACEHOLDER", "router"]

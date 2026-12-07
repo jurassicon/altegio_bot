@@ -50,8 +50,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from altegio_bot.campaigns import easyweek_voucher_owner_test as owner_test
+from altegio_bot.campaigns.easyweek_voucher_production import chatwoot_notes
 from altegio_bot.campaigns.easyweek_voucher_production import dispatch as dispatch_module
 from altegio_bot.campaigns.easyweek_voucher_production import operations as operations_module
+from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
 from altegio_bot.db import SessionLocal
 from altegio_bot.easyweek_log_redaction import redact_easyweek_url_logging
 from altegio_bot.settings import settings
@@ -101,12 +103,26 @@ async def run_once(
     one operation per call, deliberately: a worker that drained a queue in a loop
     without going back through the sweep would keep a stale view of the world.
     """
+    # §48.2. Before claiming, give every running chain the chance to derive its
+    # next stage — with no browser open and nothing depending on a tab. It queues
+    # at most one operation per chain and runs no stage itself, so the claim
+    # below picks a derived operation up exactly as it picks up a manually
+    # confirmed one. Durable by construction: a crash between a finished stage
+    # and the derivation of the next one costs nothing, because the next pass
+    # reads the same state and reaches the same conclusion.
+    await workflow_module.advance(session_maker, transports=transports)
+
     claimed = await operations_module.claim_next_operation(session_maker, owner=owner)
     if claimed is None:
         # The isolated gift test uses the same dedicated process but never a
         # production batch or Meta transport. A queued test remains durable even
         # when its browser closes; its singleton can never replenish an attempt.
         await owner_test.execute_next(session_maker)
+        # §48.4. The administrator-facing copy of an accepted message, posted
+        # here rather than inside a send loop: a Chatwoot outage then delays a
+        # note instead of stalling a mailing, and nothing in this path can
+        # replay a Meta POST, a CREATE or a PAY.
+        await chatwoot_notes.process_once(session_maker, owner=owner)
         return None
 
     logger.info(

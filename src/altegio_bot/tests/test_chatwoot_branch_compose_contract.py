@@ -31,6 +31,15 @@ ACTIVATION_RUNBOOK = REPO_ROOT / "docs/easyweek/durlach_activation_runbook.md"
 ENV_EXAMPLE = REPO_ROOT / ".env.example"
 CHATWOOT_CONSUMERS = ("altegio-outbox-worker", "altegio-whatsapp-inbox-worker")
 
+# §48.4 added one more Chatwoot API caller: the dedicated voucher executor posts
+# the administrator-facing private note of an accepted voucher message. It is
+# checked separately from the pair above, whose activation runbook steps are
+# their own contract.
+VOUCHER_CHATWOOT_CONSUMER = "altegio-easyweek-voucher-executor"
+# And the one service that must NOT have gained the network: it writes the copy
+# state for its own accepted follow-ups and never calls Chatwoot itself.
+VOUCHER_NON_CONSUMER = "altegio-easyweek-voucher-followup-executor"
+
 
 def test_base_compose_does_not_require_external_chatwoot_network() -> None:
     config = yaml.safe_load(BASE_COMPOSE.read_text())
@@ -47,6 +56,31 @@ def test_production_override_attaches_both_workers_to_both_networks() -> None:
     assert config["networks"]["chatwoot_internal"]["external"] is True
     for service_name in CHATWOOT_CONSUMERS:
         assert config["services"][service_name]["networks"] == ["default", "chatwoot_internal"]
+
+
+def test_the_voucher_executor_is_on_the_internal_route_and_nothing_else_moved() -> None:
+    """§48.4: attach only the voucher service that actually calls Chatwoot.
+
+    The executor posts the private note of an accepted voucher message, so it
+    needs the internal route. The follow-up executor does not call Chatwoot at
+    all — it records the copy state its own accepted messages owe — and the
+    overlay must not have quietly given it a network it does not need.
+    """
+    base = yaml.safe_load(BASE_COMPOSE.read_text())
+    override = yaml.safe_load(CHATWOOT_OVERRIDE.read_text())
+
+    # The base file still works with no Chatwoot network present anywhere.
+    assert "networks" not in base["services"][VOUCHER_CHATWOOT_CONSUMER]
+    assert override["services"][VOUCHER_CHATWOOT_CONSUMER]["networks"] == ["default", "chatwoot_internal"]
+    assert VOUCHER_NON_CONSUMER not in override["services"]
+    # And no service gained the network beyond the documented set.
+    assert set(override["services"]) == {
+        *CHATWOOT_CONSUMERS,
+        "altegio-api",
+        "altegio-inbox-worker",
+        "altegio-campaign-worker",
+        VOUCHER_CHATWOOT_CONSUMER,
+    }
 
 
 def test_activation_runbook_preserves_production_compose_file_set() -> None:

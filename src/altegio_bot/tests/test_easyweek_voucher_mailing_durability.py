@@ -1076,6 +1076,241 @@ async def test_upgrading_a_database_that_already_holds_a_production_batch(
     assert after.staffer_uuid == snapshot.staffer_uuid
 
 
+# ===========================================================================
+# §48 — the chain authority and its Chatwoot copy state
+# ===========================================================================
+
+# The revision §48's two tables and one column were added ON TOP OF. Named, so
+# "undo the migration that created them" keeps meaning that however many
+# revisions follow.
+WORKFLOW_PARENT_REVISION = "b39fa5e682d1"
+
+WORKFLOW_TABLES = (
+    "easyweek_voucher_mailing_workflows",
+    "easyweek_voucher_mailing_workflow_stages",
+    "easyweek_voucher_chatwoot_notes",
+)
+
+
+async def test_the_chain_tables_upgrade_and_downgrade_on_an_empty_database(disposable_database: str):
+    """§48.5 item 6: a new migration upgrades PostgreSQL 16 and comes back cleanly.
+
+    Addressed by REVISION rather than by "-1", for the reason the §42 tests had
+    to learn: a later revision makes "one step back" mean something else.
+    """
+    assert _alembic(disposable_database, "upgrade", "head").returncode == 0
+    assert await _tables(disposable_database, WORKFLOW_TABLES) == set(WORKFLOW_TABLES)
+    # §48 adds only new tables: the historical approvals table is NOT altered,
+    # which is what keeps every code path that reads an approval working against
+    # a schema that predates this phase. The link to a derived stage lives in
+    # its own child table instead.
+    approval_columns = await _columns(disposable_database, "easyweek_voucher_production_approvals")
+    assert "workflow_id" not in approval_columns
+    assert {"approval_id", "workflow_id", "stage"} <= await _columns(
+        disposable_database, "easyweek_voucher_mailing_workflow_stages"
+    )
+
+    assert _alembic(disposable_database, "downgrade", WORKFLOW_PARENT_REVISION).returncode == 0
+    assert await _tables(disposable_database, WORKFLOW_TABLES) == set()
+    # And the rollback leaves that table exactly as it found it.
+    assert await _columns(disposable_database, "easyweek_voucher_production_approvals") == approval_columns
+    # Every §42/§43 table is untouched by that rollback.
+    historical = (
+        "easyweek_voucher_production_batches",
+        "easyweek_voucher_production_approvals",
+        "easyweek_voucher_production_operations",
+        "easyweek_voucher_followup_sends",
+        "chatwoot_outbound_mirrors",
+    )
+    assert await _tables(disposable_database, historical) == set(historical)
+
+    assert _alembic(disposable_database, "upgrade", "head").returncode == 0
+    assert await _tables(disposable_database, WORKFLOW_TABLES) == set(WORKFLOW_TABLES)
+    current = _alembic(disposable_database, "current")
+    assert current.returncode == 0 and "(head)" in current.stdout
+
+
+async def test_a_downgrade_refuses_while_a_chain_authorisation_exists(disposable_database: str):
+    """§48.5 item 6: a destructive rollback refuses with new evidence, before any DDL.
+
+    A chain an operator authorised, a stage derived from one and a recorded copy
+    state are all facts about real decisions and real messages. The older reader
+    has no concept of any of them, so the rollback has to refuse rather than
+    erase them — and it has to refuse without having dropped anything first.
+    """
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    assert _alembic(disposable_database, "upgrade", "head").returncode == 0
+    engine = create_async_engine(disposable_database)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO campaign_runs (provider, company_ids, location_id, period_start, period_end,"
+                    " mode, status, campaign_code, meta, created_at)"
+                    " VALUES ('easyweek', '[322579]'::jsonb, 322579, now() - interval '60 days',"
+                    " now() - interval '30 days', 'preview', 'completed', 'new_clients_monthly',"
+                    " '{}'::jsonb, now())"
+                )
+            )
+            run_id = (await conn.execute(text("SELECT id FROM campaign_runs ORDER BY id DESC LIMIT 1"))).scalar_one()
+            await conn.execute(
+                text(
+                    "INSERT INTO easyweek_voucher_mailing_workflows ("
+                    " batch_scope, provider, company_id, request_schema_version, product_contract_version,"
+                    " principal, session_fingerprint, identification_limit, campaign_run_id,"
+                    " campaign_period_start, campaign_period_end, composition_digest, target_identities,"
+                    " recipient_count, nominal_total_minor, issue_price_total_minor, issuer_fingerprint,"
+                    " payment_account_digest, sender_digest, message_contract_digest, followup_choice,"
+                    " authority_digest, authorized_at, expires_at, status"
+                    ") VALUES ("
+                    " 'easyweek_voucher_production_mailing_v1', 'easyweek', 322579, '4',"
+                    " 'easyweek-production-gift-10eur-v1', 'ops-operator', :fp, 'shared_ops_account', :run,"
+                    " now() - interval '60 days', now() - interval '30 days', :digest, '[]'::jsonb,"
+                    " 1, 1000, 0, :digest, :digest, :digest, :digest, 'off',"
+                    " :digest, now(), now() + interval '30 minutes', 'running')"
+                ),
+                {"fp": "a" * 64, "digest": "b" * 64, "run": run_id},
+            )
+
+        refused = _alembic(disposable_database, "downgrade", WORKFLOW_PARENT_REVISION)
+        assert refused.returncode != 0
+        assert "authorisations exist" in (refused.stderr + refused.stdout)
+        # Nothing was dropped: the refusal happens before the DDL.
+        assert await _tables(disposable_database, WORKFLOW_TABLES) == set(WORKFLOW_TABLES)
+        async with engine.connect() as conn:
+            kept = (await conn.execute(text("SELECT count(*) FROM easyweek_voucher_mailing_workflows"))).scalar_one()
+        assert kept == 1
+
+        # Once the evidence is gone, the same rollback is allowed again — which is
+        # what makes the refusal about the DATA rather than about the schema.
+        async with engine.begin() as conn:
+            await conn.execute(text("DELETE FROM easyweek_voucher_mailing_workflows"))
+        assert _alembic(disposable_database, "downgrade", WORKFLOW_PARENT_REVISION).returncode == 0
+        assert await _tables(disposable_database, WORKFLOW_TABLES) == set()
+    finally:
+        await engine.dispose()
+
+
+async def test_a_downgrade_refuses_while_a_chatwoot_copy_state_exists(disposable_database: str):
+    """The same, for the copy state: the only record that an administrator saw it."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    assert _alembic(disposable_database, "upgrade", "head").returncode == 0
+    engine = create_async_engine(disposable_database)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO easyweek_voucher_chatwoot_notes ("
+                    " provider, company_id, message_kind, mailing_reference, source_batch_id, source_slot,"
+                    " provider_message_id, accepted_at, status"
+                    ") VALUES ('easyweek', 322579, 'primary', 'Рассылка #1', 1, 1,"
+                    " 'wamid.synthetic.downgrade', now(), 'pending')"
+                )
+            )
+        refused = _alembic(disposable_database, "downgrade", WORKFLOW_PARENT_REVISION)
+        assert refused.returncode != 0
+        assert "copy states exist" in (refused.stderr + refused.stdout)
+        async with engine.connect() as conn:
+            kept = (await conn.execute(text("SELECT count(*) FROM easyweek_voucher_chatwoot_notes"))).scalar_one()
+        assert kept == 1
+    finally:
+        await engine.dispose()
+
+
+async def test_only_one_live_chain_per_preview_is_possible_in_postgresql(disposable_database: str):
+    """§48.5 item 2: one batch per mailing, enforced by the database.
+
+    The partial unique index is what makes "two tabs cannot both launch" true
+    rather than merely likely — a disabled button is not a guarantee.
+    """
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    assert _alembic(disposable_database, "upgrade", "head").returncode == 0
+    engine = create_async_engine(disposable_database)
+    insert = text(
+        "INSERT INTO easyweek_voucher_mailing_workflows ("
+        " batch_scope, provider, company_id, request_schema_version, product_contract_version,"
+        " principal, session_fingerprint, identification_limit, campaign_run_id,"
+        " campaign_period_start, campaign_period_end, composition_digest, target_identities,"
+        " recipient_count, nominal_total_minor, issue_price_total_minor, issuer_fingerprint,"
+        " payment_account_digest, sender_digest, message_contract_digest, followup_choice,"
+        " authority_digest, authorized_at, expires_at, status, finished_at"
+        ") VALUES ("
+        " 'easyweek_voucher_production_mailing_v1', 'easyweek', 322579, '4',"
+        " 'easyweek-production-gift-10eur-v1', 'ops-operator', :fp, 'shared_ops_account', :run,"
+        " now() - interval '60 days', now() - interval '30 days', :digest, '[]'::jsonb,"
+        " 1, 1000, 0, :digest, :digest, :digest, :digest, 'off',"
+        " :digest, now(), now() + interval '30 minutes', :status, :finished)"
+    )
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO campaign_runs (provider, company_ids, location_id, period_start, period_end,"
+                    " mode, status, campaign_code, meta, created_at)"
+                    " VALUES ('easyweek', '[322579]'::jsonb, 322579, now() - interval '60 days',"
+                    " now() - interval '30 days', 'preview', 'completed', 'new_clients_monthly',"
+                    " '{}'::jsonb, now())"
+                )
+            )
+            run_id = (await conn.execute(text("SELECT id FROM campaign_runs ORDER BY id DESC LIMIT 1"))).scalar_one()
+            common = {"fp": "a" * 64, "digest": "b" * 64, "run": run_id}
+            await conn.execute(insert, {**common, "status": "running", "finished": None})
+
+        with pytest.raises(IntegrityError):
+            async with engine.begin() as conn:
+                await conn.execute(insert, {**common, "status": "running", "finished": None})
+
+        # A FINISHED chain does not occupy the slot: recovery is a new decision
+        # on the same batch, and it has to be possible.
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE easyweek_voucher_mailing_workflows SET status='halted', finished_at=now()"))
+            await conn.execute(insert, {**common, "status": "running", "finished": None})
+        async with engine.connect() as conn:
+            total = (await conn.execute(text("SELECT count(*) FROM easyweek_voucher_mailing_workflows"))).scalar_one()
+        assert total == 2
+    finally:
+        await engine.dispose()
+
+
+async def test_one_note_per_message_is_enforced_by_the_database(disposable_database: str):
+    """§48.5 item 5: reprocessing cannot duplicate a note, whatever a writer does."""
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    assert _alembic(disposable_database, "upgrade", "head").returncode == 0
+    engine = create_async_engine(disposable_database)
+    insert = text(
+        "INSERT INTO easyweek_voucher_chatwoot_notes ("
+        " provider, company_id, message_kind, mailing_reference, source_batch_id, source_slot,"
+        " provider_message_id, accepted_at, status"
+        ") VALUES ('easyweek', 322579, :kind, 'Рассылка #1', 1, 1, :wamid, now(), 'pending')"
+    )
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(insert, {"kind": "primary", "wamid": "wamid.synthetic.unique"})
+        with pytest.raises(IntegrityError):
+            async with engine.begin() as conn:
+                await conn.execute(insert, {"kind": "primary", "wamid": "wamid.synthetic.unique"})
+        # The follow-up's note is a different fact about a different message, so
+        # the same wamid under the other kind is not a conflict.
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO easyweek_voucher_chatwoot_notes ("
+                    " provider, company_id, message_kind, mailing_reference, followup_send_id,"
+                    " provider_message_id, accepted_at, status"
+                    ") VALUES ('easyweek', 322579, 'followup', 'Рассылка #1', 5,"
+                    " 'wamid.synthetic.unique', now(), 'pending')"
+                )
+            )
+    finally:
+        await engine.dispose()
+
+
 async def _columns(database_url: str, table: str) -> set[str]:
     from sqlalchemy.ext.asyncio import create_async_engine
 

@@ -91,6 +91,7 @@ from altegio_bot.campaigns.easyweek_voucher_production.composition import (
     source_proof_digest,
 )
 from altegio_bot.campaigns.easyweek_voucher_production.identity import (
+    PLAN_EXPIRED,
     PRODUCTION_SCHEMA_VERSION,
     PRODUCTION_SCOPE,
     UNIT_PRICE_MINOR,
@@ -977,6 +978,7 @@ async def freeze_batch(
     approved_recipient_count: int,
     approved_exposure_minor: int,
     freeze_plan_digest: str,
+    authorization_deadline: datetime | None = None,
 ) -> FreezeOutcome:
     """Write one batch header and its slots, atomically, or refuse.
 
@@ -1138,6 +1140,8 @@ async def freeze_batch(
                 return FreezeOutcome(False, FREEZE_REFUSED_ENTITLEMENT, BatchSnapshot(exists=False))
 
             now = utcnow()
+            if authorization_deadline is not None and now >= authorization_deadline:
+                return FreezeOutcome(False, PLAN_EXPIRED, BatchSnapshot(exists=False))
             header = EasyWeekVoucherProductionBatch(
                 batch_scope=PRODUCTION_SCOPE,
                 request_schema_version=identity.schema_version,
@@ -1755,6 +1759,7 @@ async def _claim(
     extra: dict[str, Any] | None = None,
     allow_halted: bool = False,
     honour_stop: bool = False,
+    authorization_deadline: datetime | None = None,
 ) -> ClaimOutcome:
     """Lock the header and the one slot, check everything, stamp, commit.
 
@@ -1826,6 +1831,10 @@ async def _claim(
             if row.status not in claimable_from:
                 return ClaimOutcome(False, CLAIM_REFUSED_STATE, row.status)
 
+            if authorization_deadline is not None:
+                now = utcnow()
+                if now >= authorization_deadline:
+                    return ClaimOutcome(False, PLAN_EXPIRED, row.status)
             setattr(row, digest_field, plan_digest)
             setattr(row, claimed_field, now)
             # Claimed AND attempted together, in one committed transaction:
@@ -1860,6 +1869,7 @@ async def claim_create(
     create_window_start: datetime,
     create_window_end: datetime,
     honour_stop: bool = False,
+    authorization_deadline: datetime | None = None,
 ) -> ClaimOutcome:
     """Reserve the right to send the ONE create POST for this slot."""
     return await _claim(
@@ -1882,6 +1892,7 @@ async def claim_create(
             "manual_cleanup_required": True,
         },
         honour_stop=honour_stop,
+        authorization_deadline=authorization_deadline,
     )
 
 
@@ -1893,6 +1904,7 @@ async def claim_pay(
     slot: int,
     plan_digest: str,
     honour_stop: bool = False,
+    authorization_deadline: datetime | None = None,
 ) -> ClaimOutcome:
     """Reserve the right to send the ONE payment POST for this slot."""
     return await _claim(
@@ -1907,6 +1919,7 @@ async def claim_pay(
         claimed_field="pay_claimed_at",
         attempted_field="pay_attempted_at",
         honour_stop=honour_stop,
+        authorization_deadline=authorization_deadline,
     )
 
 
@@ -1958,6 +1971,7 @@ async def claim_send(
     sender_phone_number_id: str | None = None,
     destination_phone: str | None = None,
     honour_stop: bool = False,
+    authorization_deadline: datetime | None = None,
     production_approval_id: int | None = None,
 ) -> ClaimOutcome:
     """Reserve the ONE delivery of this slot, and write its intent, before sending.
@@ -2009,6 +2023,10 @@ async def claim_send(
             sender_digest = sender_route_digest(sender_phone_number_id)
             recipient_digest = recipient_route_digest(destination_phone)
             await delivery_evidence.lock_primary_attempt_route(session, row, sender_digest, recipient_digest)
+            if authorization_deadline is not None:
+                now = utcnow()
+                if now >= authorization_deadline:
+                    return ClaimOutcome(False, PLAN_EXPIRED, row.status)
             row.deliver_plan_digest = plan_digest
             row.live_guard_reproven_at = live_guard_reproven_at
             row.outbound_intent_uuid = intent
@@ -2082,6 +2100,7 @@ async def record_item_outcome(
     reconciliation_required: bool | None = None,
     manual_cleanup_observed: bool = False,
     attempt_outcome: str | None = None,
+    accepted_at: datetime | None = None,
     require_idle: bool = False,
     proven_api_rejection: bool = False,
     http_status: int | None = None,
@@ -2227,6 +2246,17 @@ async def record_item_outcome(
                     attempt.completed_at = now
             if provider_message_id is not None:
                 await session.flush()
+                if status == VOUCHER_PRODUCTION_ITEM_PROVIDER_ACCEPTED:
+                    from altegio_bot.campaigns.easyweek_voucher_production import chatwoot_notes
+
+                    await chatwoot_notes.enqueue_primary_locked(
+                        session,
+                        batch_id=batch_id,
+                        slot=slot,
+                        campaign_run_id=header.campaign_run_id,
+                        provider_message_id=provider_message_id,
+                        accepted_at=accepted_at or now,
+                    )
                 # §46.3's positive half FIRST, and the order is the contract
                 # rather than a convenience. A signed ``delivered``/``read`` can
                 # overtake this very commit and was kept unmatched because

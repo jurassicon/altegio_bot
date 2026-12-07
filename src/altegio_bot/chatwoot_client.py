@@ -607,6 +607,7 @@ class ChatwootClient:
         message_type: str = "outgoing",
         private: bool = False,
         content_attributes: dict[str, Any] | None = None,
+        log_response_body: bool = True,
     ) -> int:
         """Post a message to a conversation. Returns the message ID.
 
@@ -639,9 +640,18 @@ class ChatwootClient:
             body["private"] = private
 
         res = await self._client.post(url, headers=self._headers(), json=body)
-        _log_and_raise(res, "send_message")
+        if log_response_body:
+            _log_and_raise(res, "send_message")
+        else:
+            # A note API response can echo its body and other contact details.
+            res.raise_for_status()
         data: dict[str, Any] = res.json()
         msg_id = data.get("id")
+        if not log_response_body:
+            message_id = _positive_chatwoot_id(msg_id)
+            if message_id is None:
+                raise RuntimeError("Chatwoot send_message returned no valid id")
+            return message_id
         if msg_id is None:
             raise RuntimeError(f"Chatwoot send_message returned no id: {data}")
         message_id = int(msg_id)

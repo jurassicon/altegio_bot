@@ -5052,6 +5052,376 @@ class EasyWeekVoucherProductionAudit(Base):
 
 
 # ---------------------------------------------------------------------------
+# §48.2 — one operator confirmation for the whole FREEZE → CREATE → PAY →
+# DELIVER chain of ONE new mailing
+# ---------------------------------------------------------------------------
+# The parent authority, and deliberately a row rather than a token: the
+# executor derives each stage's approval from it, so what a derived approval
+# means has to outlive the request that created it, the tab that was closed and
+# the process that was restarted.
+#
+# It replaces four separate operator confirmations for this scenario and ONLY
+# for this scenario (§48.2). The manual stage API keeps its contract — an
+# approval with no row in ``easyweek_voucher_mailing_workflow_stages`` is still
+# a stage an operator confirmed themselves — and no historical approval, batch
+# or ledger is altered or rewritten.
+#
+# The row is written already ``running``, in the one transaction that answers
+# the operator's single POST: §48.2 requires the authority and the execution
+# state to be durable before the launch is acknowledged, and a separate
+# "offered" state would be a window in which a confirmation existed without an
+# authority behind it. Nothing external has happened at that point either — the
+# executor is what moves the chain, and the only states it can reach are
+# terminal: ``completed`` when DELIVER proved out, ``halted`` with a reason for
+# anything else, ``expired`` when the one 30-minute horizon ran out mid-chain.
+VOUCHER_WORKFLOW_RUNNING = "running"
+VOUCHER_WORKFLOW_COMPLETED = "completed"
+VOUCHER_WORKFLOW_HALTED = "halted"
+VOUCHER_WORKFLOW_EXPIRED = "expired"
+
+VOUCHER_WORKFLOW_STATUSES = (
+    VOUCHER_WORKFLOW_RUNNING,
+    VOUCHER_WORKFLOW_COMPLETED,
+    VOUCHER_WORKFLOW_HALTED,
+    VOUCHER_WORKFLOW_EXPIRED,
+)
+
+VOUCHER_WORKFLOW_TERMINAL = (
+    VOUCHER_WORKFLOW_COMPLETED,
+    VOUCHER_WORKFLOW_HALTED,
+    VOUCHER_WORKFLOW_EXPIRED,
+)
+
+_VOUCHER_WORKFLOW_STATUS_SQL = ", ".join(f"'{value}'" for value in VOUCHER_WORKFLOW_STATUSES)
+
+# The three answers an operator must pick between before launching (§48.3).
+# "off" is a CHOICE and is stored as one: the absence of a schedule must be
+# something the operator said, never something the page forgot to send.
+VOUCHER_WORKFLOW_FOLLOWUP_OFF = "off"
+VOUCHER_WORKFLOW_FOLLOWUP_CHOICES = ("off", "delivered_unread", "delivered_unread_or_read")
+_VOUCHER_WORKFLOW_FOLLOWUP_SQL = ", ".join(f"'{value}'" for value in VOUCHER_WORKFLOW_FOLLOWUP_CHOICES)
+
+
+class EasyWeekVoucherMailingWorkflow(Base):
+    """One operator's single authorisation of a whole voucher mailing (§48.2).
+
+    What it binds, and why each one is here rather than re-read later:
+
+    * ``principal``/``session_fingerprint`` — whose decision this was;
+    * ``provider``/``company_id``/``campaign_run_id`` — which branch and which
+      preview, so an authorisation cannot migrate to another mailing;
+    * ``composition_digest`` and ``target_identities`` — the exact list, by slot,
+      preview row and EasyWeek customer UUID. Changing the audience changes the
+      digest, and a derived stage refuses rather than acting on a list nobody
+      approved. The identities are UUIDs of a provider's customers, which this
+      phase already stores in its own ledger; no phone and no name is here;
+    * ``recipient_count``/``nominal_total_minor``/``issue_price_total_minor`` —
+      the two sums the operator read, kept apart exactly as everywhere else;
+    * ``product_contract_version``/``issuer_fingerprint``/``payment_account_digest``/
+      ``sender_digest``/``message_contract_digest`` — the product, who issues it,
+      which till, which sender line and which approved message;
+    * ``followup_choice`` plus its window — the explicit answer to the follow-up
+      question, bound to this same confirmation so the schedule cannot be
+      changed, added or silently dropped afterwards;
+    * ``expires_at`` — ``authorized_at`` plus the unchanged 30-minute horizon of
+      §42/§43.4. It is never pushed out. A chain still running when it passes
+      halts, and continuing takes a readback and a new explicit decision on the
+      same batch.
+
+    PII-free in the same sense as the rest of this phase: slots, ids, digests,
+    counts, reason codes and provider UUIDs. No phone, no customer name, no
+    voucher code, no staffer UUID, no token.
+    """
+
+    __tablename__ = "easyweek_voucher_mailing_workflows"
+
+    __table_args__ = (
+        CheckConstraint("provider = 'easyweek'", name="ck_ew_voucher_workflow_provider"),
+        CheckConstraint(
+            f"company_id = {VOUCHER_PRODUCTION_COMPANY_ID}",
+            name="ck_ew_voucher_workflow_company",
+        ),
+        CheckConstraint(
+            f"batch_scope = '{VOUCHER_PRODUCTION_SCOPE}'",
+            name="ck_ew_voucher_workflow_scope",
+        ),
+        # §48.1 limits the new launch path to the already authorised schema 4
+        # gift certificate. Written as a constraint rather than as a check in
+        # Python: a row for another product cannot exist, so no later code path
+        # can read one and act on it.
+        CheckConstraint(
+            "request_schema_version = '4' AND product_contract_version = 'easyweek-production-gift-10eur-v1'",
+            name="ck_ew_voucher_workflow_product",
+        ),
+        CheckConstraint(
+            "recipient_count >= 1 AND nominal_total_minor = recipient_count * 1000 AND issue_price_total_minor = 0",
+            name="ck_ew_voucher_workflow_amounts",
+        ),
+        CheckConstraint(f"status IN ({_VOUCHER_WORKFLOW_STATUS_SQL})", name="ck_ew_voucher_workflow_status"),
+        CheckConstraint(
+            f"followup_choice IN ({_VOUCHER_WORKFLOW_FOLLOWUP_SQL})",
+            name="ck_ew_voucher_workflow_followup_choice",
+        ),
+        # A window exists exactly when a follow-up audience was chosen, and it is
+        # ordered. Off means no days at all, so "off with a window" — the shape a
+        # half-filled form would produce — cannot be stored.
+        CheckConstraint(
+            "(followup_choice = 'off' AND followup_start_days IS NULL AND followup_end_days IS NULL) "
+            "OR (followup_choice <> 'off' AND followup_start_days IS NOT NULL "
+            "AND followup_end_days IS NOT NULL AND followup_start_days >= 1 "
+            "AND followup_end_days <= 365 AND followup_start_days < followup_end_days)",
+            name="ck_ew_voucher_workflow_followup_window",
+        ),
+        CheckConstraint("expires_at > authorized_at", name="ck_ew_voucher_workflow_ttl"),
+        # Terminal exactly when there is a moment it became terminal.
+        CheckConstraint(
+            "(status IN ('completed', 'halted', 'expired')) = (finished_at IS NOT NULL)",
+            name="ck_ew_voucher_workflow_finished",
+        ),
+        ForeignKeyConstraint(
+            ["campaign_run_id", "provider"],
+            ["campaign_runs.id", "campaign_runs.provider"],
+            name="fk_ew_voucher_workflow_run_provider",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["batch_id"],
+            ["easyweek_voucher_production_batches.id"],
+            name="fk_ew_voucher_workflow_batch",
+            ondelete="RESTRICT",
+        ),
+        # At most ONE live chain per preview, whatever a second tab, a replayed
+        # POST or a second operator does. Enforced in PostgreSQL rather than by
+        # the endpoint: two chains over one audience would mean two FREEZEs.
+        Index(
+            "uq_ew_voucher_workflow_live_run",
+            "campaign_run_id",
+            unique=True,
+            postgresql_where=text("status = 'running'"),
+        ),
+        Index("ix_ew_voucher_workflow_status", "status"),
+        Index("ix_ew_voucher_workflow_batch", "batch_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+
+    batch_scope: Mapped[str] = mapped_column(String(128), nullable=False)
+    provider: Mapped[str] = _provider_column()
+    company_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    request_schema_version: Mapped[str] = mapped_column(String(16), nullable=False)
+    product_contract_version: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    # -- who ----------------------------------------------------------------
+    principal: Mapped[str] = mapped_column(String(128), nullable=False)
+    session_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    identification_limit: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    # -- which mailing ------------------------------------------------------
+    campaign_run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # NULL until FREEZE produces it, exactly like a freeze approval's. Filled in
+    # once and never changed, so a chain cannot be re-pointed at another batch.
+    batch_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    campaign_period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    campaign_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    # -- exactly what was displayed and agreed to ---------------------------
+    composition_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_identities: Mapped[list] = mapped_column(JSONB, nullable=False)
+    recipient_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    nominal_total_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+    issue_price_total_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    issuer_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    payment_account_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    sender_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    message_contract_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    followup_choice: Mapped[str] = mapped_column(String(32), nullable=False)
+    followup_start_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    followup_end_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # -- the authorisation itself -------------------------------------------
+    authority_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    authorized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Which stage the chain is on, as the executor last left it. A label for the
+    # page; what authorises anything is the derived approval.
+    current_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    halted_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class EasyWeekVoucherMailingWorkflowStage(Base):
+    """Which stage approvals one chain derived, and from which parent (§48.2).
+
+    A child table rather than a column on
+    ``easyweek_voucher_production_approvals``, deliberately: §48 adds only new
+    tables, so every historical approval keeps the exact shape it had and every
+    code path that reads one keeps working against a schema that predates this
+    phase. What a reader needs — "did an operator confirm this stage, or did a
+    chain derive it?" — is answered by whether a row exists here.
+
+    ``approval_id`` is UNIQUE, so one approval belongs to at most one chain, and
+    the row is written in the SAME transaction as the approval it names. There
+    is therefore no instant in which a derived approval exists unlinked, which
+    is the one state from which a browser could spend it as a stage nobody
+    confirmed.
+    """
+
+    __tablename__ = "easyweek_voucher_mailing_workflow_stages"
+
+    __table_args__ = (
+        CheckConstraint(
+            "stage IN ('freeze', 'create', 'pay', 'deliver')",
+            name="ck_ew_voucher_workflow_stage_name",
+        ),
+        UniqueConstraint("approval_id", name="uq_ew_voucher_workflow_stage_approval"),
+        UniqueConstraint("workflow_id", "stage", name="uq_ew_voucher_workflow_stage_once"),
+        ForeignKeyConstraint(
+            ["workflow_id"],
+            ["easyweek_voucher_mailing_workflows.id"],
+            name="fk_ew_voucher_workflow_stage_workflow",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_ew_voucher_workflow_stage_workflow", "workflow_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    workflow_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # Deliberately NOT a foreign key to the approvals table: a chain must be
+    # able to record what it derived without this phase taking a lock on, or a
+    # dependency into, the historical authorisation table.
+    approval_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    stage: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# §48.4 — private Chatwoot context for the messages THIS workflow sent
+# ---------------------------------------------------------------------------
+# A narrow, durable copy state for one scenario, not a notification broker. One
+# row per proven Meta acceptance, created by the side that proved it, so the
+# answer to "does an administrator see this offer?" survives a Chatwoot outage,
+# a restart and a reprocess.
+#
+# What it deliberately does NOT hold: the voucher code, a rendered message body
+# containing one, a raw provider payload, a phone number or a customer name. The
+# note's text is composed at post time from the approved contract and a labelled
+# placeholder, and the recipient is resolved from the rows this phase already
+# has.
+VOUCHER_NOTE_PENDING = "pending"
+VOUCHER_NOTE_POSTED = "posted"
+VOUCHER_NOTE_FAILED = "failed"
+# Chatwoot may or may not hold the note. Never reposted blind: a reconcile has
+# to prove the note absent first, and a reconcile that cannot answer leaves the
+# row exactly here.
+VOUCHER_NOTE_UNKNOWN = "unknown"
+
+VOUCHER_NOTE_STATUSES = (
+    VOUCHER_NOTE_PENDING,
+    VOUCHER_NOTE_POSTED,
+    VOUCHER_NOTE_FAILED,
+    VOUCHER_NOTE_UNKNOWN,
+)
+
+_VOUCHER_NOTE_STATUS_SQL = ", ".join(f"'{value}'" for value in VOUCHER_NOTE_STATUSES)
+
+VOUCHER_NOTE_KIND_PRIMARY = "primary"
+VOUCHER_NOTE_KIND_FOLLOWUP = "followup"
+VOUCHER_NOTE_KINDS = (VOUCHER_NOTE_KIND_PRIMARY, VOUCHER_NOTE_KIND_FOLLOWUP)
+_VOUCHER_NOTE_KIND_SQL = ", ".join(f"'{value}'" for value in VOUCHER_NOTE_KINDS)
+
+
+class EasyWeekVoucherChatwootNote(Base):
+    """One administrator-facing private note about one accepted voucher message.
+
+    Keyed on the exact Meta message id, which is the identity §48.4 requires the
+    note to be bound to and also what makes reprocessing safe: a second pass
+    over the same acceptance finds this row rather than creating a second note.
+
+    ``status`` is reported in Ops SEPARATELY from delivery, because the two are
+    different facts about different systems. A failure here never replays the
+    Meta send, the CREATE or the PAY, and never renames a successful send as a
+    delivery error.
+    """
+
+    __tablename__ = "easyweek_voucher_chatwoot_notes"
+
+    __table_args__ = (
+        CheckConstraint("provider = 'easyweek'", name="ck_ew_voucher_note_provider"),
+        CheckConstraint(f"message_kind IN ({_VOUCHER_NOTE_KIND_SQL})", name="ck_ew_voucher_note_kind"),
+        CheckConstraint(f"status IN ({_VOUCHER_NOTE_STATUS_SQL})", name="ck_ew_voucher_note_status"),
+        CheckConstraint("attempts >= 0", name="ck_ew_voucher_note_attempts"),
+        CheckConstraint("length(provider_message_id) > 0", name="ck_ew_voucher_note_message_id"),
+        # Posted exactly when Chatwoot answered with both ids.
+        CheckConstraint(
+            "(status = 'posted') = (chatwoot_message_id IS NOT NULL AND chatwoot_conversation_id IS NOT NULL)",
+            name="ck_ew_voucher_note_posted",
+        ),
+        # A primary note is about one frozen slot; a follow-up note is about one
+        # row of the separate follow-up ledger. Exactly one of the two.
+        CheckConstraint(
+            "(message_kind = 'primary' AND source_batch_id IS NOT NULL AND source_slot IS NOT NULL "
+            "AND followup_send_id IS NULL) OR (message_kind = 'followup' AND followup_send_id IS NOT NULL)",
+            name="ck_ew_voucher_note_source",
+        ),
+        # The uniqueness that makes reprocessing a no-op instead of a duplicate.
+        UniqueConstraint(
+            "message_kind",
+            "provider_message_id",
+            name="uq_ew_voucher_note_kind_message",
+        ),
+        Index("ix_ew_voucher_note_status", "status"),
+        Index("ix_ew_voucher_note_batch", "source_batch_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+
+    provider: Mapped[str] = _provider_column()
+    company_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    message_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+
+    # What an administrator reads as the mailing's reference.
+    mailing_reference: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_batch_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    source_slot: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    followup_send_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Which chain authorised the message this note is about, when one did.
+    workflow_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    provider_message_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    last_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    chatwoot_scope_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    chatwoot_route: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    chatwoot_inbox_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    chatwoot_conversation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    chatwoot_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    # Who is working on this row, and until when. One executor is the supported
+    # topology; the lease is what stops a mis-deployed second one from posting
+    # the same note twice.
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+# ---------------------------------------------------------------------------
 # Chatwoot outbound mirror registry
 # ---------------------------------------------------------------------------
 # Durable WAMID → Chatwoot Message.id link for the private mirror note of an

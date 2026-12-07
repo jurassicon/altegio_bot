@@ -2651,3 +2651,146 @@ If continuing the upgrade instead, the current migrator can resume with
 `upgrade head` once the lock clears. If the intended target is d4, the
 current migrator can downgrade directly on an unused installation. Existing
 guards protect recorded authorisations and live offers.
+
+## 20. One page, one confirmation: the unified Karlsruhe voucher mailing
+
+This section describes the operator path added for the already authorised
+Karlsruhe `322579` `new_clients_monthly` schema `4` gift product: face value
+€10, issue price €0, Aktionsgutscheine till. It does not open any other branch,
+product, template, audience or amount, and it changes nothing about existing
+mailings. The tracked boundary and acceptance contract is
+`docs/easyweek/UNIFIED_VOUCHER_MAILING_PR_SCOPE.md`.
+
+### 20.1 What replaces what
+
+For this path only, the four separate operator confirmations of FREEZE, CREATE,
+PAY and DELIVER are replaced by **one** confirmation of the whole chain. The
+per-stage API, the numeric mailing page and every historical approval keep their
+previous meaning exactly; a batch that already exists is not enrolled in the new
+path and keeps its own per-stage buttons.
+
+The two paths never act on one mailing at the same time. While a chain is
+running over a preview, the per-stage offer endpoint refuses with
+`voucher_chain_already_running`, and a stage approval the chain derived cannot
+be spent by the browser at all.
+
+### 20.2 Operator: the page
+
+Open **Ваучерные рассылки → Новая рассылка — одна страница**, or the
+"Подготовить и отправить" link beside a completed preview. The page is
+`/ops/voucher-mailings/unified`; with a preview it is
+`/ops/voucher-mailings/unified?preview_run_id=<id>`.
+
+1. **Параметры и preview.** The branch is fixed. Enter the first and last day of
+   the campaign period and press "Создать preview". The page then reopens itself
+   with the new preview's id. Reloading that address rediscovers the same
+   preview, batch and chain; it never creates another.
+2. **Состав и суммы.** The live composition check starts by itself. It is a
+   read: it freezes nothing, issues nothing and reaches no customer. Each row
+   carries its own reason; the batch-level blockers are listed apart from them.
+   Excluding a recipient invalidates the shown composition, and "Перепроверить
+   состав" is the way back to a confirmable one.
+3. **Повторное сообщение (follow-up).** Visible from the start and required:
+   either "Без follow-up" or one of the two existing audiences plus the window
+   in whole days (1 ≤ start < end ≤ 365). The choice is kept with the page's
+   draft and is shown again in the launch summary and after the launch. The
+   page shows missing local configuration. When a group is selected, launch
+   also checks the exact approved Meta follow-up template before saving the
+   chain. Failure leaves the selected group visible and blocks the launch.
+4. **Проверьте и отправьте.** Above the button: branch, period, the proven
+   recipient count, the nominal sum, the issue price separately with its till,
+   and the chosen follow-up. The button reads "Отправить N получателям". One
+   press authorises FREEZE → CREATE → PAY → DELIVER.
+5. **Прогресс.** The four stages, the chain's state, the delivery counters
+   (accepted / delivered / read, counted separately), the Chatwoot copy state
+   (separately from delivery), STOP and the per-recipient table.
+
+Pressing the button twice, reloading, closing the tab, opening a second tab or
+restarting the browser cannot produce a second chain, a second batch, a second
+schedule or a second external attempt. The work runs in the dedicated executor.
+
+### 20.3 What the single confirmation binds
+
+The server writes one durable authority before it acknowledges the launch. It
+binds the Ops account and session, the provider and company, the preview, the
+exact recipients by slot and preview row, the two sums, the product contract,
+the pinned issuer, the till, the sender line, the approved message contract, the
+follow-up answer and one expiry.
+
+The authority expires after 30 minutes. It covers the start of every derived
+stage and each new mutation claim. An in-flight request keeps its independently
+recorded result. Further work stops with `voucher_production_plan_expired`.
+Continuing is a readback plus a new explicit decision on the same batch — the
+numeric mailing page's existing reconcile and per-stage confirmations.
+
+The next stage is derived only when the previous one's operation completed with
+a full outcome **and** the ledger independently shows every authorised slot in
+the state the next stage reads from. A terminal operation status alone is not
+proof. `partial`, `unknown`, `stopped`, `refused`, `expired` and `interrupted`
+stop the chain, as do STOP, an expired authority and material drift. The chain
+has no path back to running: nothing retries a CREATE, a PAY or a Meta POST, and
+nothing refunds automatically.
+
+### 20.4 Administrator: the Chatwoot context of these messages
+
+Once Meta acceptance is proven, the mailing owes the administrator a **private
+note** in the customer's existing conversation: the mailing reference, the kind
+of message, the acceptance time and its approved offer text. The primary copy
+replaces the voucher code with `XXXX-XXXX-XXXX`; the follow-up uses its own
+code-free text. The real code is never stored, logged or put
+in a note. The note is not a second message to the customer, does not trigger
+relay and is never consent or a reply.
+
+Copy state is durable and shown in Ops separately from delivery:
+
+* `создано` — Chatwoot answered with both ids and the exact Meta message id is
+  recorded in the existing mirror registry;
+* `ожидает записи` — the note is owed and not yet attempted;
+* `не удалось` — a named refusal, for example an unconfigured Chatwoot;
+* `не подтверждено` — Chatwoot may or may not hold the note. **Nothing reposts
+  on this state.** Before POST the executor records the Chatwoot scope, inbox and
+  conversation. A lost response or a worker exit leaves that state available for
+  a registry check and a bounded scan of the same conversation. Missing proof
+  leaves the copy unknown. Matching readback restores the exact registry link.
+
+A Chatwoot failure never replays a Meta POST, a CREATE or a PAY, and never turns
+a successful send into a delivery error. Reprocessing the same acceptance finds
+the existing row instead of creating a second note.
+
+Copy readiness requires a usable Chatwoot installation scope and a valid
+branch inbox or the configured default inbox when the branch map is empty.
+Copy processing verifies the recipient against the actual Meta attempt before
+opening a Chatwoot conversation.
+
+### 20.5 Administrator: Compose topology
+
+The dedicated voucher executor now calls the Chatwoot API, so it belongs on the
+internal route with the services that already do. The follow-up executor does
+**not** call Chatwoot — it records the copy state its own accepted messages owe,
+and this executor drains that state — so its networks are unchanged, as are
+every other service's.
+
+Use the shared setup in `docs/ops/chatwoot_internal_route.md` §4 with
+`targets=(altegio-easyweek-voucher-executor)` for a change to this service
+alone. Follow §9 for an environment-only recreation and §§10–12 for
+verification. Use the approved deployment procedure to install the new code
+and migration before these checks. Confirm both `altegio_bot_default` and
+`chatwoot_default`, internal hostname resolution, and an authenticated
+read-only Chatwoot request. Verify mirroring by looking for the private note
+from the next normally authorised mailing.
+
+A configuration problem is visible on the page **before** a launch; a runtime
+copy failure is visible afterwards, separately from delivery.
+
+### 20.6 Rollback of the new tables
+
+The migration `c5d1b7a94e38` adds `easyweek_voucher_mailing_workflows`,
+`easyweek_voucher_mailing_workflow_stages` and
+`easyweek_voucher_chatwoot_notes`. The stage table links a derived approval
+to its workflow. An approval without that link keeps its original operator
+confirmation contract.
+
+The downgrade refuses, before any DDL and without deleting anything, while any
+chain authorisation, derived stage approval or recorded copy state exists. Those
+are records of real decisions and real messages; resolve them deliberately
+rather than rolling back over them.
