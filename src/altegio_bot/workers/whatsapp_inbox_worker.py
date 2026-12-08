@@ -3976,10 +3976,12 @@ async def _forward_audio_to_chatwoot(
             )
         except ChatwootAttachmentError as exc:
             if not exc.outcome_unknown:
-                # Chatwoot answered 4xx: it created nothing. Releasing the claim
-                # restores the state from before the attempt, so a redelivery —
-                # or a transient 429 a minute later — is not blocked for ever by
-                # a failure that provably produced no message.
+                # Nothing can have been created — Chatwoot answered 4xx, or the
+                # request never reached a connected socket at all. Releasing the
+                # claim restores the state from before the attempt, so a
+                # redelivery, a transient 429 a minute later or a Chatwoot that
+                # was simply unreachable is not blocked for ever by a failure
+                # that provably produced no message.
                 await release_audio_delivery_claim(
                     maker,
                     installation_id=installation_id,
@@ -3987,7 +3989,7 @@ async def _forward_audio_to_chatwoot(
                 )
                 _raise_inbound_audio_error(
                     event,
-                    f"attachment_refused:{exc.reason}",
+                    f"attachment_not_created:{exc.reason}",
                     conversation_id=conversation_id,
                 )
             return await _settle_unknown_audio_attempt(
@@ -4268,6 +4270,13 @@ _AUDIO_EVENT_ERROR_PREFIX: Final = "inbound audio failed: "
 # row count, which on its own says only that nothing was written.
 _AUDIO_EVENT_RECONCILED_OUTCOMES: Final[frozenset[str]] = frozenset({"updated", "already_consistent"})
 
+# Statuses a proven delivery may complete. `received` is deliberately absent:
+# that event has not been claimed by a worker yet, and marking it processed
+# would skip the handling it is still waiting for. `processing` is included
+# because an interrupted audio delivery leaves exactly that, and — unlike an
+# operator relay — nothing else ever re-queues or finishes it.
+_AUDIO_EVENT_UNFINISHED_STATUSES: Final[frozenset[str]] = frozenset({"failed", "processing"})
+
 
 async def _reconcile_audio_event(
     session_maker: async_sessionmaker[AsyncSession],
@@ -4286,9 +4295,12 @@ async def _reconcile_audio_event(
     production webhook is in. Without it the next text reply has nothing to
     resolve its ``in_reply_to`` against.
 
-    The error and the status are corrected only when the error is THIS
-    delivery's own: an event that failed for another reason keeps its verdict,
-    and a late audio confirmation must not launder it.
+    The status is completed when the delivery is proven and the event is still
+    unfinished — ``failed`` with this delivery's own error, or ``processing``
+    with no error at all, which is what an interrupted delivery leaves behind.
+    An event carrying somebody ELSE's error keeps its verdict and its status: a
+    late audio confirmation records the ids but must not launder a failure it
+    knows nothing about.
 
     Returns a named outcome rather than a row count, because a row count of
     zero is not an answer. The row may be LOCKED by a live worker transaction —
@@ -4326,14 +4338,26 @@ async def _reconcile_audio_event(
                 event.forwarded_chatwoot_conversation_id = conversation_id
             if not event.whatsapp_message_id:
                 event.whatsapp_message_id = wamid
-            if isinstance(event.error, str) and event.error.startswith(_AUDIO_EVENT_ERROR_PREFIX):
+            own_error = isinstance(event.error, str) and event.error.startswith(_AUDIO_EVENT_ERROR_PREFIX)
+            foreign_error = bool(event.error) and not own_error
+            if own_error:
                 event.error = None
-                if event.status == "failed":
-                    event.status = "processed"
-                    if event.processed_at is None:
-                        event.processed_at = utcnow()
+
+            finished = False
+            if not foreign_error and event.status in _AUDIO_EVENT_UNFINISHED_STATUSES:
+                # The delivery is proven, so the event is done. `processing`
+                # with no error is the shape a crash leaves behind, and nothing
+                # else ever clears it: the stale-`processing` recovery is
+                # scoped in SQL to operator-relay payloads, so an audio event
+                # would sit there for ever and no report would count it.
+                event.status = "processed"
+                if event.processed_at is None:
+                    event.processed_at = utcnow()
+                finished = True
+
+            if own_error or finished or not consistent:
                 return "updated"
-            return "already_consistent" if consistent else "updated"
+            return "already_consistent"
 
 
 @dataclass(frozen=True)

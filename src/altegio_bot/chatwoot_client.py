@@ -435,14 +435,40 @@ class IncomingAudioLookup:
     reason: str
 
 
+# Transport failures that prove the attachment POST never left this process.
+#
+# `ConnectError` and `ConnectTimeout`: no connection to Chatwoot was ever
+# established. `PoolTimeout`: no connection was even taken from the pool, so
+# the request was not written anywhere. In all three the body cannot have
+# reached Chatwoot, so the attempt is releasable and the next pass for the same
+# wamid may deliver the recording.
+#
+# Deliberately NOT here: `ReadTimeout` and `ReadError` (the request was sent and
+# the answer was lost), and `WriteTimeout` and `WriteError` (part of the body
+# went out and how much Chatwoot kept is unknowable). `ConnectTimeout` is listed
+# explicitly because it is a `TimeoutException`, not a `ConnectError`, so no
+# single base class covers exactly this set.
+_NEVER_SENT_ERRORS: tuple[type[Exception], ...] = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+)
+
+
 class ChatwootAttachmentError(RuntimeError):
     """A failed attachment POST, and whether its outcome is actually known.
 
-    ``outcome_unknown`` is the whole point of this type. A 4xx is a refusal:
-    Chatwoot did not create the message, and the caller may report a clean
-    failure. A transport error, a timeout, a 5xx or a success body with no
-    usable id all leave the question open — Chatwoot may well hold the
-    attachment — so the caller must reconcile instead of retrying blind.
+    ``outcome_unknown`` is the whole point of this type, and it is a statement
+    about EVIDENCE rather than about severity.
+
+    It is false only when nothing can have been created: a 4xx refusal, and a
+    transport failure that proves the request never left this process (see
+    :data:`_NEVER_SENT_ERRORS`). The caller may then release the delivery
+    attempt, so a later pass for the same wamid still delivers the recording.
+
+    It is true for a read timeout, a write error, a 5xx and a success body with
+    no usable id — Chatwoot may well hold the attachment — so the caller must
+    reconcile instead of posting again.
     """
 
     def __init__(self, reason: str, *, outcome_unknown: bool) -> None:
@@ -1476,9 +1502,29 @@ class ChatwootClient:
                 data=data,
                 files=files,
             )
+        except _NEVER_SENT_ERRORS as exc:
+            # The request never reached a connected socket: no connection was
+            # established, or none was ever taken from the pool. Chatwoot
+            # therefore cannot hold the attachment, which makes this as clean a
+            # failure as a 4xx — and clean matters, because the caller releases
+            # the delivery attempt on a clean failure and a later pass for the
+            # same wamid can then actually deliver the recording. Reporting it
+            # as "unknown" left the attempt outstanding and the audio stuck.
+            logger.warning(
+                "chatwoot: incoming attachment not sent conversation_id=%s error_type=%s",
+                conversation_id,
+                type(exc).__name__,
+            )
+            raise ChatwootAttachmentError(
+                f"not_sent:{type(exc).__name__}",
+                outcome_unknown=False,
+            ) from None
         except Exception as exc:
-            # The request may have been fully delivered and the answer lost, so
-            # the outcome is open.
+            # Everything else is ambiguous and must stay so. A read timeout
+            # means the request WAS sent and the answer was lost; a write error
+            # or a write timeout means part of the body went out and nobody
+            # knows how much of it Chatwoot kept. Calling any of those a clean
+            # failure is how a lost response becomes a second recording.
             logger.warning(
                 "chatwoot: incoming attachment transport error conversation_id=%s error_type=%s",
                 conversation_id,
