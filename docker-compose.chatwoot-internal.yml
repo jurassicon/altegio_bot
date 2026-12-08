@@ -43,6 +43,19 @@ services:
       - default
       - chatwoot_internal
 
+  # §48.4: the dedicated voucher executor posts the administrator-facing private
+  # note of a voucher message Meta accepted, so it is now a Chatwoot API caller
+  # and needs the same internal route as the services above.
+  #
+  # Only this one. The follow-up executor writes the copy STATE for its own
+  # accepted messages and never talks to Chatwoot — this executor drains that
+  # state — so its networks are deliberately unchanged, as are every other
+  # service's.
+  altegio-easyweek-voucher-executor:
+    networks:
+      - default
+      - chatwoot_internal
+
 networks:
   chatwoot_internal:
     external: true

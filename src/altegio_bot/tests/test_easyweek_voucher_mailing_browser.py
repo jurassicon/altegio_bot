@@ -31,8 +31,16 @@ from altegio_bot.campaigns.easyweek_voucher_production import dispatch as dispat
 from altegio_bot.campaigns.easyweek_voucher_production import ledger as ledger_module
 from altegio_bot.campaigns.easyweek_voucher_production import operations as operations_module
 from altegio_bot.campaigns.easyweek_voucher_production import runner as production_runner
+from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
 from altegio_bot.easyweek_voucher_mutation import VoucherMutationResponse
-from altegio_bot.models.models import CampaignRecipient, Client, EasyWeekVoucherProductionApproval
+from altegio_bot.models.models import (
+    CampaignRecipient,
+    Client,
+    EasyWeekVoucherFollowupSchedule,
+    EasyWeekVoucherMailingWorkflow,
+    EasyWeekVoucherProductionApproval,
+    EasyWeekVoucherProductionBatch,
+)
 from altegio_bot.tests import easyweek_booking_report_fixtures as report_fixtures
 from altegio_bot.tests.easyweek_voucher_10eur_fixtures import (
     FakeReader,
@@ -5035,3 +5043,679 @@ async def test_scheduled_status_refreshes_after_an_error_until_the_last_post_set
     assert status["run"] is None and status["schedules"][0]["rows"][0]["outcome"] == "unknown"
     assert len(requests) == reads + 1
     assert_no_page_errors(page)
+
+
+# ===========================================================================
+# §48 — one page, one confirmation, in a real browser
+# ===========================================================================
+
+
+async def _unified_reader(session_maker, *, count: int):
+    from altegio_bot.tests.easyweek_voucher_10eur_fixtures import (
+        FakeReader as GiftReader,
+    )
+    from altegio_bot.tests.easyweek_voucher_10eur_fixtures import (
+        seed_template_and_sender as seed_gift_template,
+    )
+    from altegio_bot.tests.easyweek_voucher_followup_fixtures import approved_meta_templates
+
+    run_id, _ = await seed_production_preview(session_maker, count=count)
+    await seed_gift_template(session_maker)
+    return run_id, GiftReader(count=count, meta_templates=[meta_template(), *approved_meta_templates()])
+
+
+async def _enable_followup_for_browser(session_maker, monkeypatch) -> None:
+    from altegio_bot.campaigns.easyweek_voucher_followup import followup_template_contract as followup_message
+    from altegio_bot.models.models import PROVIDER_EASYWEEK, MessageTemplate
+    from altegio_bot.settings import settings
+    from altegio_bot.tests.easyweek_voucher_production_fixtures import COMPANY_ID
+
+    async with session_maker.begin() as session:
+        session.add(
+            MessageTemplate(
+                provider=PROVIDER_EASYWEEK,
+                company_id=COMPANY_ID,
+                code=followup_message.FOLLOWUP_TEMPLATE_CODE,
+                language=followup_message.FOLLOWUP_TEMPLATE_LANGUAGE,
+                body=followup_message.FOLLOWUP_TEMPLATE_BODY,
+                meta_template_name=followup_message.FOLLOWUP_META_TEMPLATE_NAME,
+                is_active=True,
+            )
+        )
+    for flag in ("scheduler", "executor", "send"):
+        monkeypatch.setattr(settings, f"easyweek_voucher_followup_{flag}_enabled", True)
+    monkeypatch.setattr(settings, "chatwoot_enabled", False)
+
+
+async def _drain_chain_through_pay(session_maker, transports, reader, *, count: int) -> int:
+    from altegio_bot.tests.easyweek_voucher_10eur_fixtures import marker_orders as gift_orders
+
+    transports.use(reader=reader)
+    frozen = await _drain(session_maker)
+    assert frozen is not None and frozen.stage == "freeze", frozen
+    assert (frozen.status, frozen.outcome_code, frozen.reason_codes) == ("completed", "frozen", ())
+    batch_id = int(frozen.batch_id or 0)
+    reader.orders.update(await gift_orders(session_maker, batch_id=batch_id))
+
+    transports.use(reader=reader, mutator=FakeMutator(create_sequence=[_ok(i) for i in range(count)]))
+    assert await _drain(session_maker) is not None
+    settles = await gift_orders(session_maker, batch_id=batch_id, status="paid")
+    transports.use(
+        reader=reader,
+        mutator=FakeMutator(pay_sequence=[_ok(i) for i in range(count)], reader=reader, settles=settles),
+    )
+    assert await _drain(session_maker) is not None
+    return batch_id
+
+
+async def _drain_chain(session_maker, transports, reader, *, count: int) -> int:
+    """Carry a launched chain through all four stages with the real executor."""
+    batch_id = await _drain_chain_through_pay(session_maker, transports, reader, count=count)
+    transports.use(reader=reader, sender=FakeSender())
+    assert await _drain(session_maker) is not None
+    # One more pass is what notices DELIVER proved out and closes the chain.
+    transports.use(reader=reader)
+    await _drain(session_maker)
+    assert (await ledger_module.load(session_maker, batch_id=batch_id)).exists
+    return batch_id
+
+
+async def test_the_unified_page_runs_a_whole_mailing_after_one_confirmation(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, monkeypatch
+):
+    """§48.5 item 1: one page, one explicit confirmation, all four stages, visible progress.
+
+    Every value typed and every element clicked below is the operator's own, and
+    the only mutation request the browser ever makes is the single launch POST.
+    There is no stage button on this page to press.
+    """
+    count = 2
+    run_id, reader = await _unified_reader(session_maker, count=count)
+    await _enable_followup_for_browser(session_maker, monkeypatch)
+    transports.use(reader=reader)
+
+    await page.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+    # The composition check starts BY ITSELF once the preview exists (§48.3).
+    await page.wait_for_selector("#composition-table")
+    assert (await page.inner_text("#c-count")).strip() == str(count)
+    assert f"{count * 10:.2f}" in await page.inner_text("#c-total")
+    # The approved terms are on this page, not hidden behind a disclosure.
+    terms = await page.inner_text(".voucher-terms")
+    assert "10 EUR" in terms and "Одноразовый" in terms
+
+    # The follow-up question is visible from the start and is a BLOCKER until
+    # it is answered. "Off" and "unanswered" are not the same thing.
+    assert await page.is_visible("#chain-followup")
+    await page.wait_for_selector("#chain-blocker-list")
+    assert "Выберите follow-up" in await page.inner_text("#chain-blocker-list")
+    assert await page.is_disabled("#btn-chain-launch")
+
+    await page.check("#followup-unread")
+    await page.fill("#followup-start", "7.5")
+    await page.fill("#followup-end", "10")
+    assert await page.is_disabled("#btn-chain-launch")
+    assert "целыми числами" in await page.inner_text("#chain-blocker-list")
+    await page.fill("#followup-start", "7")
+
+    # The summary above the button carries the branch, the period, N, the nominal
+    # and the issue price SEPARATELY, and the chosen follow-up.
+    await page.wait_for_selector("#chain-summary-table")
+    summary = await page.inner_text("#chain-summary-table")
+    assert "Karlsruhe 322579" in summary
+    assert f"{count * 10:.2f}" in summary
+    assert "0.00" in summary and "Aktionsgutscheine" in summary
+    assert "Доставлено, прочтение не подтверждено" in summary
+    assert "от 7 до 10 дней" in summary
+
+    await page.wait_for_selector("#btn-chain-launch:not([disabled])")
+    assert f"Отправить {count} получателям" in (await page.inner_text("#btn-chain-launch"))
+    await page.click("#btn-chain-launch")
+    await page.wait_for_selector("#chain-state")
+    assert "Цепочка выполняется" in await page.inner_text("#chain-state")
+    # And the chosen rule stays visible after the launch (§48.3).
+    assert "Доставлено, прочтение не подтверждено" in await page.inner_text("#chain-state")
+
+    batch_id = await _drain_chain(session_maker, transports, reader, count=count)
+
+    await page.wait_for_selector('#chain-steps li[data-stage="deliver"][data-state="done"]', timeout=20_000)
+    assert "Цепочка завершена" in await page.inner_text("#chain-state")
+    # The delivery facts are counted apart from one another, as always.
+    await _wait_for_slots_text(page, "provider_accepted")
+    facts = await page.inner_text("#delivery-panel")
+    assert "Meta приняла" in facts
+    await page.wait_for_selector("#followup-progress a")
+    assert "Расписание №" in await page.inner_text("#followup-progress")
+    assert await page.get_attribute("#followup-progress a", "href") == f"/ops/voucher-mailings/{batch_id}/followup"
+    await page.get_by_text("Заметки Chatwoot по получателям", exact=True).click()
+    copy_rows = page.locator("#copy-panel details tbody tr")
+    assert await copy_rows.count() == count
+    assert "Исходное" in await copy_rows.first.inner_text()
+    # And exactly one schedule was created, with the window the operator chose.
+    async with session_maker() as db:
+        schedule = (await db.scalars(select(EasyWeekVoucherFollowupSchedule))).one()
+        assert (schedule.audience_mode, schedule.start_days, schedule.end_days) == ("delivered_unread", 7, 10)
+        batches = list((await db.scalars(select(EasyWeekVoucherProductionBatch))).all())
+    assert [int(row.id) for row in batches] == [batch_id]
+    assert_no_page_errors(page)
+
+
+async def test_the_unified_page_offers_no_follow_up_as_an_explicit_choice(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, monkeypatch
+):
+    """§48.5 item 1: the no-follow-up path is a choice, and it creates no schedule."""
+    count = 1
+    run_id, reader = await _unified_reader(session_maker, count=count)
+    await _enable_followup_for_browser(session_maker, monkeypatch)
+    transports.use(reader=reader)
+
+    await page.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    # Choosing "off" closes the window inputs rather than leaving them to be read.
+    await page.wait_for_selector("#followup-window", state="hidden")
+    await page.wait_for_selector("#btn-chain-launch:not([disabled])")
+    assert "Без follow-up" in await page.inner_text("#chain-summary-table")
+    await page.click("#btn-chain-launch")
+    await page.wait_for_selector("#chain-state")
+
+    await _drain_chain(session_maker, transports, reader, count=count)
+    await page.wait_for_selector('#chain-steps li[data-stage="deliver"][data-state="done"]', timeout=20_000)
+    assert "Без follow-up" in await page.inner_text("#chain-state")
+    async with session_maker() as db:
+        assert list((await db.scalars(select(EasyWeekVoucherFollowupSchedule))).all()) == []
+    assert_no_page_errors(page)
+
+
+async def test_the_unified_page_offers_the_second_follow_up_audience_too(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, monkeypatch
+):
+    """§48.5 item 1: both existing audiences are selectable, with their own window."""
+    count = 1
+    run_id, reader = await _unified_reader(session_maker, count=count)
+    await _enable_followup_for_browser(session_maker, monkeypatch)
+    transports.use(reader=reader)
+
+    await page.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-any")
+    await page.fill("#followup-start", "5")
+    await page.fill("#followup-end", "9")
+    await page.wait_for_selector("#btn-chain-launch:not([disabled])")
+    assert "Доставлено или прочитано" in await page.inner_text("#chain-summary-table")
+    await page.click("#btn-chain-launch")
+    await page.wait_for_selector("#chain-state")
+
+    await _drain_chain(session_maker, transports, reader, count=count)
+    async with session_maker() as db:
+        schedule = (await db.scalars(select(EasyWeekVoucherFollowupSchedule))).one()
+        assert (schedule.audience_mode, schedule.start_days, schedule.end_days) == (
+            "delivered_unread_or_read",
+            5,
+            9,
+        )
+    assert_no_page_errors(page)
+
+
+async def test_the_unified_page_keeps_the_chosen_follow_up_across_a_reload(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, monkeypatch
+):
+    """§48.5 item 1: a refresh does not reset the fields, and creates nothing."""
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    await _enable_followup_for_browser(session_maker, monkeypatch)
+    transports.use(reader=reader)
+
+    await page.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-unread")
+    await page.fill("#followup-start", "8")
+    await page.fill("#followup-end", "12")
+    await page.wait_for_selector("#btn-chain-launch:not([disabled])")
+
+    await page.reload()
+    await page.wait_for_selector("#composition-table")
+    assert await page.is_checked("#followup-unread")
+    assert await page.input_value("#followup-start") == "8"
+    assert await page.input_value("#followup-end") == "12"
+    # And the refresh itself authorised and froze nothing.
+    async with session_maker() as db:
+        assert list((await db.scalars(select(EasyWeekVoucherMailingWorkflow))).all()) == []
+        assert list((await db.scalars(select(EasyWeekVoucherProductionBatch))).all()) == []
+    assert_no_page_errors(page)
+
+
+async def test_the_new_unified_preview_keeps_its_followup_draft_and_checks_composition(
+    session_maker, easyweek_zero_visit_configuration, page, monkeypatch
+):
+    from altegio_bot.campaigns import easyweek_segment
+    from altegio_bot.models.models import CampaignRun
+    from altegio_bot.tests.easyweek_preview_history_fixtures import (
+        SyntheticEasyWeek,
+        patch_preview_reader,
+        patch_preview_sessions,
+    )
+
+    monkeypatch.setattr(easyweek_segment, "SessionLocal", session_maker)
+    patch_preview_sessions(monkeypatch, session_maker)
+    patch_preview_reader(monkeypatch, SyntheticEasyWeek())
+    await page.goto("/ops/voucher-mailings/unified")
+    await page.fill("#period-first", "2026-10-01")
+    await page.fill("#period-last", "2026-10-31")
+    await page.check("#followup-any")
+    await page.fill("#followup-start", "8")
+    await page.fill("#followup-end", "12")
+    async with page.expect_request("**/voucher-mailings/api/composition"):
+        await page.click("#btn-create-preview")
+    await page.wait_for_url(re.compile(r"/ops/voucher-mailings/unified\?preview_run_id=\d+$"))
+    assert await page.is_checked("#followup-any")
+    assert await page.input_value("#followup-start") == "8"
+    assert await page.input_value("#followup-end") == "12"
+    async with page.expect_request("**/voucher-mailings/api/composition"):
+        await page.reload()
+    assert await page.is_checked("#followup-any")
+    await page.goto("/ops/voucher-mailings/unified")
+    assert not await page.locator('input[name="followup-mode"]:checked').count()
+    for field in ("followup-start", "followup-end"):
+        assert await page.input_value(f"#{field}") == ""
+    assert await page.input_value("#period-first") == "2026-10-01"
+    assert await page.input_value("#period-last") == "2026-10-31"
+    async with session_maker() as db:
+        snapshot = (await db.scalars(select(CampaignRun))).one()
+        assert snapshot.mode == "preview" and snapshot.provider == "easyweek"
+        assert not (await db.scalars(select(EasyWeekVoucherMailingWorkflow))).all()
+    assert_no_page_errors(page)
+
+
+async def test_the_unified_page_can_stop_the_batch_it_discovered_without_reloading(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    await page.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    await page.click("#btn-chain-launch")
+    await page.wait_for_selector("#chain-state")
+    frozen = await _drain(session_maker)
+    assert frozen is not None and frozen.stage == "freeze" and frozen.batch_id is not None
+    await page.wait_for_selector("#btn-stop:not(.d-none)")
+    page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+    async with page.expect_response("**/voucher-mailings/api/chain/stop") as result:
+        await page.click("#btn-stop")
+    assert (await result.value).ok
+    stop = await ledger_module.stop_state(session_maker, batch_id=frozen.batch_id)
+    assert stop.as_safe_dict()["stop_terminal"]
+    assert await _drain(session_maker) is None
+    await page.wait_for_function("document.querySelector('#chain-state').textContent.includes('остановлена')")
+    assert_no_page_errors(page)
+
+
+async def test_a_page_opened_during_queued_freeze_can_stop_the_workflow_terminally(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    path = f"/ops/voucher-mailings/unified?preview_run_id={run_id}"
+    await page.goto(path)
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    async with page.expect_response("**/voucher-mailings/api/chain/launch") as first:
+        await page.click("#btn-chain-launch")
+    started = await (await first.value).json()
+    assert started["workflow"]["batch_id"] is None
+    steps = await workflow_module.advance(session_maker, transports=transports)
+    assert [(step.stage, step.action) for step in steps] == [("freeze", "derived")]
+
+    # Open a second page with a running workflow but no batch in the rendered response.
+    second = watch_for_errors(await page.context.new_page())
+    await second.goto(path)
+    await second.wait_for_selector("#btn-stop:not(.d-none)")
+    assert not await second.is_visible("#launch-panel")
+    second.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+    async with second.expect_response("**/voucher-mailings/api/chain/stop") as stopped:
+        await second.click("#btn-stop")
+    assert (await stopped.value).ok
+    assert (await (await stopped.value).json())["workflow"]["status"] == "halted"
+    await _drain(session_maker)
+    assert not (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists
+
+    await second.wait_for_function("document.querySelector('#chain-state').textContent.includes('остановлена')")
+    assert "Разрешение на запуск отозвано окончательно" in await second.inner_text("#chain-state")
+    assert not await second.is_visible("#launch-panel")
+    assert not await second.is_visible("#btn-stop")
+    assert_no_page_errors(page)
+    assert_no_page_errors(second)
+
+
+async def test_a_page_opened_during_a_running_workflow_offers_a_new_launch_after_a_freeze_refusal(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    path = f"/ops/voucher-mailings/unified?preview_run_id={run_id}"
+    await page.goto(path)
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    async with page.expect_response("**/voucher-mailings/api/chain/launch") as first:
+        await page.click("#btn-chain-launch")
+    assert (await first.value).ok
+    previous_id = (await first.value).request.post_data_json["confirmation_id"]
+
+    second = watch_for_errors(await page.context.new_page())
+    await second.goto(path)
+    await second.wait_for_selector("#btn-stop:not(.d-none)")
+    assert not await second.is_visible("#launch-panel")
+    templates, reader.meta_templates = reader.meta_templates, []
+    assert await _drain(session_maker) is None
+    reader.meta_templates = templates
+
+    await second.wait_for_selector('#chain-steps li[data-stage="freeze"][data-state="stopped"]')
+    await second.wait_for_selector("#composition-table")
+    await second.wait_for_selector("#btn-chain-launch:not([disabled])")
+    async with second.expect_response("**/voucher-mailings/api/chain/launch") as fresh:
+        await second.click("#btn-chain-launch")
+    assert (await fresh.value).ok
+    assert (await fresh.value).request.post_data_json["confirmation_id"] != previous_id
+    assert_no_page_errors(page)
+    assert_no_page_errors(second)
+
+
+async def test_the_unified_page_keeps_the_exact_launch_confirmation_after_an_ambiguous_response(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    launch_url = "**/voucher-mailings/api/chain/launch"
+    confirmed = []
+
+    async def lose_first_response(route):
+        confirmed.append(route.request.post_data_json)
+        if len(confirmed) == 1:
+            await route.fulfill(status=502, body="gateway error")
+        elif len(confirmed) == 2:
+            await route.fulfill(
+                status=409,
+                json={"accepted": False, "reasons": ["voucher_production_database_unavailable"], "workflow": None},
+            )
+        else:
+            await route.continue_()
+
+    await page.route(launch_url, lose_first_response)
+    await page.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    await page.click("#btn-chain-launch")
+    await page.get_by_text("Читаю состояние с сервера.", exact=False).wait_for()
+    await page.reload()
+    retry = page.get_by_role("button", name="Повторить то же подтверждение")
+    await retry.wait_for()
+    assert len(confirmed) == 1
+    assert await page.is_disabled("#followup-unread")
+    await retry.click()
+    await page.get_by_text("Исход подтверждения неизвестен.", exact=False).wait_for()
+    async with page.expect_response(launch_url) as response:
+        await retry.click()
+    assert (await response.value).ok
+    assert len(confirmed) == 3 and confirmed[0] == confirmed[1] == confirmed[2]
+    await page.wait_for_selector("#chain-state")
+    assert_no_page_errors(page)
+
+
+async def test_a_deliver_preparation_refusal_keeps_pay_done_and_links_to_the_refund(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    await page.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    await page.click("#btn-chain-launch")
+    await page.wait_for_selector("#chain-state")
+    batch_id = await _drain_chain_through_pay(session_maker, transports, reader, count=1)
+
+    # Meta stopped listing the approved template before the worker prepared DELIVER.
+    templates, reader.meta_templates = reader.meta_templates, []
+    sender = FakeSender()
+    transports.use(reader=reader, sender=sender)
+    assert await _drain(session_maker) is None
+    assert sender.calls == 0
+    await page.wait_for_selector('#chain-steps li[data-stage="deliver"][data-state="stopped"]')
+    assert await page.is_visible('#chain-steps li[data-stage="pay"][data-state="done"]')
+
+    reader.meta_templates = templates
+    await page.get_by_role("link", name="Возврат в карточке рассылки").click()
+    await page.wait_for_url(f"**/ops/voucher-mailings/{batch_id}#slots-panel")
+    await page.locator("#slots-table button[data-slot='1']").click()
+    await page.wait_for_selector("#confirm-panel:not(.d-none)")
+    assert "Synthetic Production 1" in await page.inner_text("#confirm-summary")
+    assert_no_page_errors(page)
+
+
+async def test_the_unified_page_keeps_a_blocking_reason_visible_and_the_button_off(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, monkeypatch
+):
+    """§48.5 item 1 and item 3: a blocker stays on screen and nothing can launch.
+
+    The audience cannot be proven, so the page shows why — per row and as a
+    batch blocker — and the one button stays disabled however the follow-up is
+    answered.
+    """
+    from altegio_bot.tests.easyweek_voucher_10eur_fixtures import (
+        FakeReader as GiftReader,
+    )
+    from altegio_bot.tests.easyweek_voucher_10eur_fixtures import (
+        seed_template_and_sender as seed_gift_template,
+    )
+
+    run_id, _ = await seed_production_preview(session_maker, count=1)
+    await seed_gift_template(session_maker)
+    reader = GiftReader(count=1)
+    reader.customers = {}
+    transports.use(reader=reader)
+
+    await page.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    await page.wait_for_selector("#chain-blocker-list")
+    assert "Состав не подтверждён" in await page.inner_text("#chain-blocker-list")
+    assert await page.is_disabled("#btn-chain-launch")
+    # The per-row reason is still there, and so is the blocker, after a refresh.
+    await page.reload()
+    await page.wait_for_selector("#composition-table")
+    await page.wait_for_selector("#chain-blocker-list")
+    assert await page.is_disabled("#btn-chain-launch")
+    async with session_maker() as db:
+        assert list((await db.scalars(select(EasyWeekVoucherMailingWorkflow))).all()) == []
+    assert_no_page_errors(page)
+
+
+async def test_two_unified_tabs_pressing_the_button_launch_one_chain(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, monkeypatch
+):
+    """§48.5 item 2: two tabs, two presses, one chain and one batch."""
+    count = 1
+    run_id, reader = await _unified_reader(session_maker, count=count)
+    await _enable_followup_for_browser(session_maker, monkeypatch)
+    transports.use(reader=reader)
+
+    second = watch_for_errors(await page.context.new_page())
+    for tab in (page, second):
+        await tab.goto(f"/ops/voucher-mailings/unified?preview_run_id={run_id}")
+        await tab.wait_for_selector("#composition-table")
+        await tab.check("#followup-off")
+        await tab.wait_for_selector("#btn-chain-launch:not([disabled])")
+
+    await asyncio.gather(page.click("#btn-chain-launch"), second.click("#btn-chain-launch"))
+    await page.wait_for_selector("#chain-state")
+    await second.wait_for_selector("#chain-state")
+
+    async with session_maker() as db:
+        chains = list((await db.scalars(select(EasyWeekVoucherMailingWorkflow))).all())
+    assert len(chains) == 1
+
+    await _drain_chain(session_maker, transports, reader, count=count)
+    async with session_maker() as db:
+        assert len(list((await db.scalars(select(EasyWeekVoucherProductionBatch))).all())) == 1
+    assert_no_page_errors(page)
+    assert_no_page_errors(second)
+
+
+async def test_stop_is_offered_from_the_launch_on_and_survives_an_unreadable_status(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports
+):
+    """Review scenario 2: STOP is there when it is needed — and it WORKS there.
+
+    The moments an operator has to be able to stop and previously could not:
+    immediately after the confirmed launch, on reopening a page whose chain is
+    already running, and while the status read is failing — which is exactly
+    when they reach for it, and when a lost answer makes them press again.
+
+    The status endpoint never reports a successful read. In particular, the
+    reads after launch and after a lost STOP response remain pending while the
+    next operator action is taken.
+    """
+    count = 1
+    run_id, reader = await _unified_reader(session_maker, count=count)
+    transports.use(reader=reader)
+    path = f"/ops/voucher-mailings/unified?preview_run_id={run_id}"
+    release_status = asyncio.Event()
+    status_requested = asyncio.Event()
+
+    async def status_unreadable(route):
+        status_requested.set()
+        await release_status.wait()
+        await route.fulfill(status=503, json={"status_known": False, "reasons": ["x"]})
+
+    await page.context.route("**/voucher-mailings/api/status**", status_unreadable)
+    await page.goto(path)
+    await page.wait_for_selector("#composition-table")
+    await page.check("#followup-off")
+    await page.wait_for_selector("#btn-chain-launch:not([disabled])")
+    assert await page.is_hidden("#btn-stop")
+
+    messages: list[str] = []
+
+    def decline(dialog):
+        messages.append(dialog.message)
+        return asyncio.ensure_future(dialog.dismiss())
+
+    try:
+        # A launch reply alone exposes STOP, before any status read completes.
+        async with page.expect_response("**/voucher-mailings/api/chain/launch") as launched:
+            await page.click("#btn-chain-launch")
+        assert (await launched.value).ok
+        await asyncio.wait_for(status_requested.wait(), timeout=WAIT_MS / 1000)
+        await page.locator("#alert-area").get_by_text("Рассылка разрешена.", exact=False).wait_for()
+        assert await page.is_visible("#btn-stop")
+        assert await page.is_enabled("#btn-stop")
+
+        # Declining the warning leaves the running chain available to stop.
+        page.once("dialog", decline)
+        await page.click("#btn-stop")
+        assert messages and "может завершиться успешно" in messages[0]
+        assert "EasyWeek" in messages[0] and "Meta" in messages[0]
+    finally:
+        release_status.set()
+
+    # 2. Reopened with the status read failing for good, so the page never
+    #    learns the chain from a poll — only from its own render.
+    stops: list[object] = []
+
+    async def lose_the_first_stop(route):
+        stops.append(route.request.post_data_json)
+        if len(stops) == 1:
+            await route.fulfill(status=502, body="gateway error")
+        else:
+            await route.continue_()
+
+    await page.context.route("**/voucher-mailings/api/chain/stop", lose_the_first_stop)
+    await page.goto(path)
+    await page.wait_for_selector("#status-unavailable")
+    assert await page.is_visible("#btn-stop")
+    assert await page.is_enabled("#btn-stop")
+
+    # 3. The press reaches the server even though no status answer ever did —
+    #    and the lost answer leaves it pressable for the repeat.
+    release_status.clear()
+    status_requested.clear()
+    try:
+        page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+        async with page.expect_response("**/voucher-mailings/api/chain/stop") as first:
+            await page.click("#btn-stop")
+        assert (await first.value).status == 502
+        await asyncio.wait_for(status_requested.wait(), timeout=WAIT_MS / 1000)
+        await page.locator("#alert-area").get_by_text("Ответ сервера не распознан", exact=False).wait_for()
+        assert await page.is_enabled("#btn-stop")
+        page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+        async with page.expect_response("**/voucher-mailings/api/chain/stop") as second:
+            await page.click("#btn-stop")
+        assert (await second.value).ok
+    finally:
+        release_status.set()
+    assert len(stops) == 2 and stops[0] == stops[1]
+    assert stops[0]["workflow_id"] > 0
+
+    # The same chain, stopped once — the repeat did not make a second one.
+    async with session_maker() as db:
+        chains = list((await db.scalars(select(EasyWeekVoucherMailingWorkflow))).all())
+    assert len(chains) == 1
+    assert chains[0].status == "halted"
+    assert int(chains[0].id) == stops[0]["workflow_id"]
+    assert not (await ledger_module.load_for_preview(session_maker, campaign_run_id=run_id)).exists
+    assert_no_page_errors(page)
+
+
+@pytest.mark.parametrize("edit_before_create", [True, False], ids=["before-submit", "while-pending"])
+async def test_a_second_tabs_newer_follow_up_edit_survives_the_first_tabs_preview_creation(
+    session_maker, production_configuration, binding_key, executor_enabled, page, transports, edit_before_create
+):
+    """The preview inherits the submitting tab's answer and preserves the entire newer draft."""
+    run_id, reader = await _unified_reader(session_maker, count=1)
+    transports.use(reader=reader)
+    release = asyncio.Event()
+    requested = asyncio.Event()
+
+    async def hold_then_answer(route):
+        requested.set()
+        await release.wait()
+        await route.fulfill(status=200, json={"id": run_id})
+
+    await page.context.route("**/ops/campaigns/new-clients/preview", hold_then_answer)
+
+    await page.goto("/ops/voucher-mailings/unified")
+    await page.check("#followup-unread")
+    await page.fill("#followup-start", "7")
+    await page.fill("#followup-end", "10")
+    await page.fill("#period-first", "2026-09-01")
+    await page.fill("#period-last", "2026-09-30")
+    second = watch_for_errors(await page.context.new_page())
+    await second.goto("/ops/voucher-mailings/unified")
+    assert await second.is_checked("#followup-unread")
+    if edit_before_create:
+        await second.check("#followup-any")
+    try:
+        await page.click("#btn-create-preview")
+        await asyncio.wait_for(requested.wait(), timeout=WAIT_MS / 1000)
+        if not edit_before_create:
+            await second.check("#followup-any")
+        # Only the audience changed. Both dates are still part of the newer answer.
+        assert await second.input_value("#followup-start") == "7"
+        assert await second.input_value("#followup-end") == "10"
+    finally:
+        release.set()
+    await page.wait_for_url(f"**preview_run_id={run_id}")
+    await page.wait_for_selector("#composition-table")
+
+    # The first tab's version reached the new preview's own draft...
+    assert await page.is_checked("#followup-unread")
+    assert await page.input_value("#followup-start") == "7"
+    assert await page.input_value("#followup-end") == "10"
+
+    # ...and the second tab's newer edit is still there, in the shared draft
+    # and on its own screen after a reload.
+    await second.reload()
+    await second.wait_for_selector("#followup-any")
+    assert await second.is_checked("#followup-any")
+    assert await second.input_value("#followup-start") == "7"
+    assert await second.input_value("#followup-end") == "10"
+    assert_no_page_errors(page)
+    assert_no_page_errors(second)

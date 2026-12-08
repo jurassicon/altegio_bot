@@ -104,6 +104,7 @@ from altegio_bot.models.models import (
     FOLLOWUP_RUN_RUNNING,
     FOLLOWUP_RUN_STOPPED,
     FOLLOWUP_RUN_TERMINAL,
+    FOLLOWUP_SEND_ACCEPTED,
     FOLLOWUP_SEND_BLOCKING_STATUSES,
     FOLLOWUP_SEND_CLAIMED,
     FOLLOWUP_SEND_PLANNED,
@@ -1716,6 +1717,7 @@ async def record_send_outcome(
     """
     from altegio_bot.campaigns.easyweek_voucher_followup import callbacks as callbacks_module
     from altegio_bot.campaigns.easyweek_voucher_followup import late_receipts
+    from altegio_bot.campaigns.easyweek_voucher_production import chatwoot_notes
 
     def reading() -> datetime:
         return now() if callable(now) else now or utcnow()
@@ -1802,6 +1804,19 @@ async def record_send_outcome(
                     send_row=row,
                     provider_message_id=str(provider_message_id),
                     now=local,
+                )
+            if status == FOLLOWUP_SEND_ACCEPTED and provider_message_id:
+                # §48.4, in the SAME transaction that records the proven
+                # acceptance: there is no moment in which a follow-up of a
+                # chain-launched mailing was accepted and nothing knows an
+                # administrator is owed its context. It writes a copy STATE
+                # only — nothing is posted here — and it adds nothing for a
+                # batch no chain owns, so no historical mailing is retro-fitted.
+                await chatwoot_notes.enqueue_followup_locked(
+                    session,
+                    send_row=row,
+                    provider_message_id=str(provider_message_id),
+                    accepted_at=answered,
                 )
     if check_journal:
         await late_receipts.reconcile(session_maker, now=local, send_id=send_id)

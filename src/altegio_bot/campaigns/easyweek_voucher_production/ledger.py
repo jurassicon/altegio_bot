@@ -91,6 +91,7 @@ from altegio_bot.campaigns.easyweek_voucher_production.composition import (
     source_proof_digest,
 )
 from altegio_bot.campaigns.easyweek_voucher_production.identity import (
+    PLAN_EXPIRED,
     PRODUCTION_SCHEMA_VERSION,
     PRODUCTION_SCOPE,
     UNIT_PRICE_MINOR,
@@ -970,6 +971,13 @@ class FreezeOutcome:
     snapshot: BatchSnapshot
 
 
+@dataclass(frozen=True)
+class WorkflowFreezeClaim:
+    workflow_id: int
+    operation_id: int
+    owner: str
+
+
 async def freeze_batch(
     session_maker: async_sessionmaker[AsyncSession],
     *,
@@ -977,6 +985,8 @@ async def freeze_batch(
     approved_recipient_count: int,
     approved_exposure_minor: int,
     freeze_plan_digest: str,
+    authorization_deadline: datetime | None = None,
+    workflow_claim: WorkflowFreezeClaim | None = None,
 ) -> FreezeOutcome:
     """Write one batch header and its slots, atomically, or refuse.
 
@@ -1008,6 +1018,8 @@ async def freeze_batch(
     it, and the CHECK constraints would then reject the write with a constraint
     name instead of a reason an operator can read.
     """
+    from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
+
     try:
         contract = identity.contract
     except ValueError:
@@ -1039,7 +1051,7 @@ async def freeze_batch(
                 # other: a resumed crash must find its own batch, and a second
                 # freeze of a preview must find a wall.
                 snapshot = await _snapshot(session, existing)
-                if identity.matches(snapshot):
+                if workflow_claim is None and identity.matches(snapshot):
                     return FreezeOutcome(False, FREEZE_APPLIED, snapshot)
                 return FreezeOutcome(False, FREEZE_REFUSED_EXISTS, snapshot)
 
@@ -1137,7 +1149,18 @@ async def freeze_batch(
             if keys is None:
                 return FreezeOutcome(False, FREEZE_REFUSED_ENTITLEMENT, BatchSnapshot(exists=False))
 
+            parent, operation, refused = await workflow_module.lock_freeze_authority(
+                session,
+                claim=workflow_claim,
+                preview_run_id=identity.campaign_run_id,
+                frozen_digest=identity.frozen_digest,
+                plan_digest=freeze_plan_digest,
+            )
+            if refused is not None:
+                return FreezeOutcome(False, refused, BatchSnapshot(exists=False))
             now = utcnow()
+            if authorization_deadline is not None and now >= authorization_deadline:
+                return FreezeOutcome(False, PLAN_EXPIRED, BatchSnapshot(exists=False))
             header = EasyWeekVoucherProductionBatch(
                 batch_scope=PRODUCTION_SCOPE,
                 request_schema_version=identity.schema_version,
@@ -1172,6 +1195,10 @@ async def freeze_batch(
             )
             session.add(header)
             await session.flush()
+            if parent is not None and operation is not None:
+                parent.batch_id = header.id
+                operation.batch_id = header.id
+                parent.updated_at = operation.updated_at = now
 
             for entry in identity.items:
                 entitlement_start, entitlement_end = keys[entry.easyweek_customer_uuid]
@@ -1610,46 +1637,42 @@ async def request_stop(
     What this still does NOT do, on any schema, is cancel a request already on the
     wire, refund anything, delete anything or free an entitlement.
     """
-    now = utcnow()
     async with session_maker() as session:
         async with session.begin():
-            header = await _header_by_id(session, batch_id, for_update=True)
-            if header is None:
-                return StopState(active=False)
-            # Read under the header lock this transaction already holds, so the
-            # answer handed back cannot disagree with the row just written.
-            terminal = await _stop_is_terminal_schema(session, batch_id=batch_id)
-            row = await _stop_row(session, batch_id=batch_id, for_update=True)
-            if row is None:
-                row = EasyWeekVoucherProductionStopRequest(
-                    batch_id=batch_id,
-                    requested_by=requested_by,
-                    requested_at=now,
-                    stop_count=1,
-                )
-                session.add(row)
-                await session.flush()
-                return StopState(
-                    active=True,
-                    requested_at=now,
-                    requested_by=requested_by,
-                    stop_count=1,
-                    terminal=terminal,
-                )
-            row.stop_count = int(row.stop_count or 0) + 1
-            row.requested_at = now
-            row.requested_by = requested_by
-            row.cleared_at = None
-            row.cleared_by = None
-            row.updated_at = now
-            await session.flush()
-            return StopState(
-                active=True,
-                requested_at=now,
-                requested_by=requested_by,
-                stop_count=int(row.stop_count),
-                terminal=terminal,
-            )
+            return await request_stop_in_session(session, batch_id=batch_id, requested_by=requested_by)
+
+
+async def request_stop_in_session(session: AsyncSession, *, batch_id: int, requested_by: str) -> StopState:
+    """Use the batch's usual STOP inside a transaction that already owns the workflow lock."""
+    header = await _header_by_id(session, batch_id, for_update=True)
+    if header is None:
+        return StopState(active=False)
+    terminal = await _stop_is_terminal_schema(session, batch_id=batch_id)
+    row = await _stop_row(session, batch_id=batch_id, for_update=True)
+    now = utcnow()
+    if row is None:
+        row = EasyWeekVoucherProductionStopRequest(
+            batch_id=batch_id,
+            requested_by=requested_by,
+            requested_at=now,
+            stop_count=1,
+        )
+        session.add(row)
+    else:
+        row.stop_count = int(row.stop_count or 0) + 1
+        row.requested_at = now
+        row.requested_by = requested_by
+        row.cleared_at = None
+        row.cleared_by = None
+        row.updated_at = now
+    await session.flush()
+    return StopState(
+        active=True,
+        requested_at=now,
+        requested_by=requested_by,
+        stop_count=int(row.stop_count),
+        terminal=terminal,
+    )
 
 
 async def clear_stop_locked(
@@ -1755,6 +1778,7 @@ async def _claim(
     extra: dict[str, Any] | None = None,
     allow_halted: bool = False,
     honour_stop: bool = False,
+    authorization_deadline: datetime | None = None,
 ) -> ClaimOutcome:
     """Lock the header and the one slot, check everything, stamp, commit.
 
@@ -1826,6 +1850,10 @@ async def _claim(
             if row.status not in claimable_from:
                 return ClaimOutcome(False, CLAIM_REFUSED_STATE, row.status)
 
+            if authorization_deadline is not None:
+                now = utcnow()
+                if now >= authorization_deadline:
+                    return ClaimOutcome(False, PLAN_EXPIRED, row.status)
             setattr(row, digest_field, plan_digest)
             setattr(row, claimed_field, now)
             # Claimed AND attempted together, in one committed transaction:
@@ -1860,6 +1888,7 @@ async def claim_create(
     create_window_start: datetime,
     create_window_end: datetime,
     honour_stop: bool = False,
+    authorization_deadline: datetime | None = None,
 ) -> ClaimOutcome:
     """Reserve the right to send the ONE create POST for this slot."""
     return await _claim(
@@ -1882,6 +1911,7 @@ async def claim_create(
             "manual_cleanup_required": True,
         },
         honour_stop=honour_stop,
+        authorization_deadline=authorization_deadline,
     )
 
 
@@ -1893,6 +1923,7 @@ async def claim_pay(
     slot: int,
     plan_digest: str,
     honour_stop: bool = False,
+    authorization_deadline: datetime | None = None,
 ) -> ClaimOutcome:
     """Reserve the right to send the ONE payment POST for this slot."""
     return await _claim(
@@ -1907,6 +1938,7 @@ async def claim_pay(
         claimed_field="pay_claimed_at",
         attempted_field="pay_attempted_at",
         honour_stop=honour_stop,
+        authorization_deadline=authorization_deadline,
     )
 
 
@@ -1958,6 +1990,7 @@ async def claim_send(
     sender_phone_number_id: str | None = None,
     destination_phone: str | None = None,
     honour_stop: bool = False,
+    authorization_deadline: datetime | None = None,
     production_approval_id: int | None = None,
 ) -> ClaimOutcome:
     """Reserve the ONE delivery of this slot, and write its intent, before sending.
@@ -2009,6 +2042,10 @@ async def claim_send(
             sender_digest = sender_route_digest(sender_phone_number_id)
             recipient_digest = recipient_route_digest(destination_phone)
             await delivery_evidence.lock_primary_attempt_route(session, row, sender_digest, recipient_digest)
+            if authorization_deadline is not None:
+                now = utcnow()
+                if now >= authorization_deadline:
+                    return ClaimOutcome(False, PLAN_EXPIRED, row.status)
             row.deliver_plan_digest = plan_digest
             row.live_guard_reproven_at = live_guard_reproven_at
             row.outbound_intent_uuid = intent
@@ -2082,6 +2119,7 @@ async def record_item_outcome(
     reconciliation_required: bool | None = None,
     manual_cleanup_observed: bool = False,
     attempt_outcome: str | None = None,
+    accepted_at: datetime | None = None,
     require_idle: bool = False,
     proven_api_rejection: bool = False,
     http_status: int | None = None,
@@ -2227,6 +2265,17 @@ async def record_item_outcome(
                     attempt.completed_at = now
             if provider_message_id is not None:
                 await session.flush()
+                if status == VOUCHER_PRODUCTION_ITEM_PROVIDER_ACCEPTED:
+                    from altegio_bot.campaigns.easyweek_voucher_production import chatwoot_notes
+
+                    await chatwoot_notes.enqueue_primary_locked(
+                        session,
+                        batch_id=batch_id,
+                        slot=slot,
+                        campaign_run_id=header.campaign_run_id,
+                        provider_message_id=provider_message_id,
+                        accepted_at=accepted_at or now,
+                    )
                 # §46.3's positive half FIRST, and the order is the contract
                 # rather than a convenience. A signed ``delivered``/``read`` can
                 # overtake this very commit and was kept unmatched because

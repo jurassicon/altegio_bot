@@ -37,6 +37,7 @@ provably still untouched.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final
@@ -75,6 +76,7 @@ from altegio_bot.models.models import (
     VOUCHER_PRODUCTION_OPERATION_REFUSED,
     VOUCHER_PRODUCTION_OPERATION_RUNNING,
     VOUCHER_PRODUCTION_OPERATION_TERMINAL,
+    EasyWeekVoucherMailingWorkflow,
     EasyWeekVoucherProductionApproval,
     EasyWeekVoucherProductionAudit,
     EasyWeekVoucherProductionOperation,
@@ -377,6 +379,7 @@ async def store_approval(
     request_schema_version: str = PRODUCTION_SCHEMA_VERSION,
     product_contract_version: str | None = None,
     schedule: scheduling.ScheduleSelection | None = None,
+    link: Callable[[AsyncSession, int], Awaitable[None]] | None = None,
 ) -> StoredApproval:
     """Write the immutable offer. Only ever called for a plan that was READY.
 
@@ -425,6 +428,14 @@ async def store_approval(
             await session.flush()
             if schedule is not None:
                 row.followup_rule = await scheduling.prepare_rule(session, row, schedule)
+            if link is not None:
+                # §48.2. Whatever records this approval's PARENT authority does
+                # so inside this transaction, so there is never an instant in
+                # which a derived approval exists unlinked — the one state from
+                # which a browser could spend it as a stage nobody confirmed.
+                # The approvals table itself is untouched by §48: this phase's
+                # historical rows keep the exact shape they had.
+                await link(session, int(row.id))
             return _approval(row)
 
 
@@ -489,6 +500,7 @@ async def confirm_approval(
     confirmed_amount_minor: int | None,
     now: datetime | None = None,
     confirmed_followup_digest: str | None = None,
+    workflow_id: int | None = None,
 ) -> ConfirmOutcome:
     """Consume ONE approval and create ONE durable operation, atomically.
 
@@ -535,6 +547,8 @@ async def confirm_approval(
     read from the batch header's own schema, so a payload cannot name an older one
     to get the slots back.
     """
+    from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
+
     moment = now or utcnow()
     async with session_maker() as session:
         async with session.begin():
@@ -551,6 +565,12 @@ async def confirm_approval(
             stored = _approval(row)
             if stored.principal != principal.account:
                 return ConfirmOutcome(operation=None, reasons=(APPROVAL_PRINCIPAL_MISMATCH,))
+
+            workflow_refusal = await workflow_module.confirmation_reason(
+                session, approval=row, workflow_id=workflow_id, now=now or utcnow()
+            )
+            if workflow_refusal is not None:
+                return ConfirmOutcome(operation=None, reasons=(workflow_refusal,))
 
             if stored.followup_rule is not None:
                 if row.session_fingerprint != principal.session_fingerprint:
@@ -645,6 +665,13 @@ async def confirm_approval(
             # which is why the approval and the operation have to be written
             # together rather than in two steps.
             session.add(operation)
+            if workflow_id is not None:
+                # confirmation_reason already locked this parent. Publish the
+                # progress together with the operation it actually describes.
+                parent = await session.get(EasyWeekVoucherMailingWorkflow, workflow_id)
+                assert parent is not None
+                parent.current_stage = stored.stage
+                parent.updated_at = moment
             await session.flush()
 
             if stored.batch_id is not None and stored.stage != STAGE_REFUND:

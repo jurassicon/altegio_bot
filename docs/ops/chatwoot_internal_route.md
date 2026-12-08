@@ -14,7 +14,7 @@ Browser links and webhooks continue to use the public URL.
 
 ## 2. Production topology
 
-The five services listed in §4 use both the app project network (normally
+The services listed in §4 use both the app project network (normally
 `altegio_bot_default`) and Chatwoot's external network (normally
 `chatwoot_default`). The base file alone is for environments that do not
 use the internal integration. Postgres, Redis and migration services do
@@ -63,8 +63,13 @@ dc() {
     "${extra_args[@]}" "$@"
 }
 
+# §48.4 added altegio-easyweek-voucher-executor: it posts the administrator's
+# private note for a voucher message Meta accepted, so it is a Chatwoot API
+# caller. The follow-up executor is deliberately NOT here — it records the copy
+# state its own accepted messages owe and never calls Chatwoot itself.
 chatwoot_services=(altegio-api altegio-inbox-worker altegio-outbox-worker
-                   altegio-whatsapp-inbox-worker altegio-campaign-worker)
+                   altegio-whatsapp-inbox-worker altegio-campaign-worker
+                   altegio-easyweek-voucher-executor)
 targets=()
 app_network=altegio_bot_default
 chatwoot_network=chatwoot_default
@@ -127,7 +132,8 @@ shell. Keep this selection for the prechecks, recreation and verification.
 | Intended change | Bash assignment |
 | --- | --- |
 | Change only the outbox worker's environment | `targets=(altegio-outbox-worker)` |
-| Attach all five services, switch their shared route, or roll that switch back | `targets=("${chatwoot_services[@]}")` |
+| Attach all Chatwoot callers, switch their shared route, or roll that switch back | `targets=("${chatwoot_services[@]}")` |
+| Change only the voucher executor's Chatwoot settings | `targets=(altegio-easyweek-voucher-executor)` |
 
 For another subset, list the affected service names explicitly in `targets`.
 With an empty selection, the checks return an error before invoking Docker.
@@ -280,9 +286,9 @@ of the operation: §10 checks the container against `http://$rails_host:3000`,
 so a mismatch there means the applied value was not the verified one.
 
 For a routine env-only change on an already internal deployment, leave the
-route as configured. Within the five services covered here, select only those
-that consume the changed setting. Run the §4 shared setup even when the
-change is in `easyweek.env`. If the setting has consumers outside these five,
+route as configured. Select the services in §4 that consume the changed
+setting. Run the §4 shared setup even when the change is in `easyweek.env`.
+If the setting has other consumers,
 apply and verify it there using their deployment procedure as well. For
 example, the EasyWeek category allowlist is used by both the shared outbox
 worker and `altegio-easyweek-inbox-worker`.
@@ -537,7 +543,7 @@ sends or reset completed jobs to repair history.
 ## 13. Roll back the URL while retaining both networks
 
 Run the shared setup in §4 and select the services whose route you are
-reverting. For a shared route rollback, choose all five. Use the same
+reverting. For a shared route rollback, select all Chatwoot callers in §4. Use the same
 verified Compose files, overrides, networks and
 deployed images. First verify the public endpoint from the selected services.
 This check runs `exec` inside each selected container, so every one of them

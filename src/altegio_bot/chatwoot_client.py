@@ -358,6 +358,17 @@ def _log_and_raise(res: httpx.Response, ctx: str) -> None:
         res.raise_for_status()
 
 
+def _note_route_response(res: httpx.Response, operation: str, *, statuses: tuple[int, ...]) -> Any:
+    """Read a voucher note routing response without disclosing its payload or URL."""
+    if res.status_code not in statuses:
+        logger.warning("chatwoot: voucher note %s failed status=%s", operation, res.status_code)
+        raise RuntimeError(f"Chatwoot voucher note {operation} failed")
+    try:
+        return res.json()
+    except ValueError:
+        raise ValueError(f"Chatwoot voucher note {operation} returned malformed JSON") from None
+
+
 def _normalize_content_attributes(content_attributes: Any) -> dict[str, Any]:
     """Return content_attributes as a JSON object (dict) for the Chatwoot API body.
 
@@ -386,7 +397,7 @@ def _normalize_content_attributes(content_attributes: Any) -> dict[str, Any]:
 
 
 class ChatwootClient:
-    """Async Chatwoot API client."""
+    """Async Chatwoot API client with opt-in verified routing for voucher notes."""
 
     def __init__(
         self,
@@ -398,11 +409,13 @@ class ChatwootClient:
         timeout_sec: float = 15.0,
         forwarded_proto: str | None = None,
         installation_generation: str | None = None,
+        strict_note_routing: bool = False,
     ) -> None:
         self._base_url = (base_url or settings.chatwoot_base_url).rstrip("/")
         self._api_token = api_token or settings.chatwoot_api_token
         self._account_id = account_id if account_id is not None else settings.chatwoot_account_id
         self._inbox_id = inbox_id if inbox_id is not None else settings.chatwoot_inbox_id
+        self._strict_note_routing = strict_note_routing
         # Normalize once: an invalid value warns a single time per client,
         # not on every request.
         self._forwarded_proto = normalize_forwarded_proto(
@@ -459,7 +472,11 @@ class ChatwootClient:
             headers=self._headers(),
             params={"q": phone_e164, "include_contacts": "true"},
         )
-        if res.status_code == 200:
+        if self._strict_note_routing:
+            contact_id = self._verified_note_contact(res, phone_e164)
+            if contact_id is not None:
+                return contact_id
+        elif res.status_code == 200:
             data: dict[str, Any] = res.json()
             payload_list = data.get("payload") or []
             if isinstance(payload_list, list):
@@ -486,12 +503,75 @@ class ChatwootClient:
             headers=self._headers(),
             json=body,
         )
+        if self._strict_note_routing:
+            data = _note_route_response(res, "create_contact", statuses=(200, 201))
+            if isinstance(data, dict) and isinstance(data.get("payload"), dict):
+                data = data["payload"].get("contact")
+            contact_id = _positive_chatwoot_id(data.get("id")) if isinstance(data, dict) else None
+            if contact_id is None or data.get("phone_number") != phone_e164:
+                raise ValueError("Chatwoot voucher note contact creation was unconfirmed")
+            return contact_id
         _log_and_raise(res, "create_contact")
         data = res.json()
         contact_id = data.get("id") or (data.get("payload") or {}).get("contact", {}).get("id")
         if contact_id is None:
             raise RuntimeError(f"Failed to create Chatwoot contact: {data}")
         return int(contact_id)
+
+    @staticmethod
+    def _verified_note_contact(res: httpx.Response, phone_e164: str) -> int | None:
+        data = _note_route_response(res, "search_contact", statuses=(200,))
+        payload = data.get("payload") if isinstance(data, dict) else None
+        if not isinstance(payload, list):
+            raise ValueError("Chatwoot voucher note contact search returned no usable list")
+        # What the answer says about itself, before anything is concluded from
+        # it. A stated incompleteness or a stated later page is a problem
+        # whatever was found: either says there are matches this client has not
+        # seen, and picking one of two cards for the same customer puts the note
+        # in a thread nobody reads.
+        meta = data.get("meta") if isinstance(data, dict) else None
+        if meta is not None and not isinstance(meta, dict):
+            raise ValueError("Chatwoot voucher note contact search returned malformed metadata")
+        complete = False
+        if isinstance(meta, dict):
+            first_page = str(meta.get("current_page")).strip() == "1"
+            if "current_page" in meta and not first_page:
+                raise ValueError("Chatwoot voucher note contact search answered for a later page")
+            if "has_more" in meta and meta["has_more"] is not False:
+                raise ValueError("Chatwoot voucher note contact search was incomplete")
+            # Chatwoot's count is the size of this page. Absence requires
+            # explicit proof of both the first page and the end of the search.
+            complete = first_page and meta.get("has_more") is False
+            for key in ("count", "total_count"):
+                if key not in meta:
+                    continue
+                value = meta[key]
+                if type(value) is not int or value != len(payload):
+                    raise ValueError("Chatwoot voucher note contact search returned an inconsistent count")
+        matches = []
+        for contact in payload:
+            if not isinstance(contact, dict) or "phone_number" not in contact:
+                raise ValueError("Chatwoot voucher note contact search returned a malformed contact")
+            contact_id = _positive_chatwoot_id(contact.get("id"))
+            if contact_id is None:
+                raise ValueError("Chatwoot voucher note contact search returned a malformed contact")
+            phone = contact["phone_number"]
+            if phone is not None and not isinstance(phone, str):
+                raise ValueError("Chatwoot voucher note contact search returned a malformed phone")
+            if isinstance(phone, str) and phone.strip() == phone_e164:
+                matches.append(contact_id)
+        if len(matches) > 1:
+            raise ValueError("Chatwoot voucher note contact search was ambiguous")
+        if matches:
+            return matches[0]
+        # No match on this page. CREATING one is only safe once the search has
+        # proven it found everything there is, on the first page — and an answer
+        # with no metadata at all proves nothing. Absence of a statement is not
+        # a statement of absence, and treating it as one creates a second
+        # contact card for a customer who already has one.
+        if not complete:
+            raise ValueError("Chatwoot voucher note contact search completeness was unproven")
+        return None
 
     async def get_or_create_conversation(self, contact_id: int) -> int:
         """Return a single persistent conversation for this contact.
@@ -500,58 +580,81 @@ class ChatwootClient:
         1. Fetch all conversations for the contact in our inbox.
         2. Prefer an already-open one — return it immediately.
         3. If only resolved/pending ones exist — reopen the most recent one
-           via PATCH /conversations/{id}/toggle_status instead of creating
+           via POST /conversations/{id}/toggle_status instead of creating
            a new conversation. This keeps the full history in one thread.
         4. Only create a brand-new conversation when none exist at all.
         """
         list_url = self._api(f"/contacts/{contact_id}/conversations")
         res = await self._client.get(list_url, headers=self._headers())
+        if self._strict_note_routing:
+            conversations = self._verified_note_conversations(res, contact_id)
+            open_conversations = [
+                conv["id"] for conv in conversations if conv["inbox_id"] == self._inbox_id and conv["status"] == "open"
+            ]
+            if len(open_conversations) > 1:
+                raise ValueError("Chatwoot voucher note conversation discovery was ambiguous")
+            if open_conversations:
+                return open_conversations[0]
+        elif res.status_code == 200:
+            data = res.json()
+            conversations = data.get("payload") or [] if isinstance(data, dict) else (data or [])
+        else:
+            conversations = []
 
         best_conv_id: int | None = None  # самый свежий resolved/pending
         best_conv_created: int = -1  # unix timestamp для сравнения
+        best_conv_tied = False
 
-        if res.status_code == 200:
-            data = res.json()
-            conversations = data.get("payload") or [] if isinstance(data, dict) else (data or [])
+        if isinstance(conversations, list):
+            for conv in conversations:
+                if not isinstance(conv, dict):
+                    continue
 
-            if isinstance(conversations, list):
-                for conv in conversations:
-                    if not isinstance(conv, dict):
-                        continue
+                if conv.get("inbox_id") != self._inbox_id:
+                    continue
 
-                    # Только наш inbox
-                    if conv.get("inbox_id") != self._inbox_id:
-                        continue
+                cid = conv.get("id")
+                if cid is None:
+                    continue
 
-                    cid = conv.get("id")
-                    if cid is None:
-                        continue
+                status = conv.get("status", "")
+                if status == "open":
+                    logger.debug(
+                        "Chatwoot: reusing open conversation_id=%s for contact_id=%s",
+                        cid,
+                        contact_id,
+                    )
+                    return int(cid)
 
-                    status = conv.get("status", "")
+                if self._strict_note_routing and conv.get("created_at") in (None, ""):
+                    # "The most recent closed thread" is only a choice if there
+                    # is a time to compare. An ABSENT time used to read as zero,
+                    # which made an undated conversation the newest one whenever
+                    # it was the only candidate — a reopen decided by a field
+                    # Chatwoot never sent.
+                    raise ValueError("Chatwoot voucher note conversation timestamp was missing")
+                created_at = conv.get("created_at") or 0
+                if isinstance(created_at, str):
+                    try:
+                        from datetime import datetime as _dt
 
-                    # ── Шаг 2: уже открытая — берём сразу ──────────────
-                    if status == "open":
-                        logger.debug(
-                            "Chatwoot: reusing open conversation_id=%s for contact_id=%s",
-                            cid,
-                            contact_id,
-                        )
-                        return int(cid)
+                        created_at = int(_dt.fromisoformat(created_at.replace("Z", "+00:00")).timestamp())
+                    except Exception:
+                        if self._strict_note_routing:
+                            raise ValueError("Chatwoot voucher note conversation timestamp was malformed") from None
+                        created_at = 0
 
-                    # ── Шаг 3: resolved/pending — запоминаем самую свежую
-                    created_at = conv.get("created_at") or 0
-                    if isinstance(created_at, str):
-                        # Chatwoot может вернуть ISO-строку
-                        try:
-                            from datetime import datetime as _dt
+                if self._strict_note_routing and (type(created_at) is not int or created_at <= 0):
+                    raise ValueError("Chatwoot voucher note conversation timestamp was malformed")
+                if int(created_at) > best_conv_created:
+                    best_conv_created = int(created_at)
+                    best_conv_id = int(cid)
+                    best_conv_tied = False
+                elif int(created_at) == best_conv_created:
+                    best_conv_tied = True
 
-                            created_at = int(_dt.fromisoformat(created_at.replace("Z", "+00:00")).timestamp())
-                        except Exception:
-                            created_at = 0
-
-                    if int(created_at) > best_conv_created:
-                        best_conv_created = int(created_at)
-                        best_conv_id = int(cid)
+        if self._strict_note_routing and best_conv_tied:
+            raise ValueError("Chatwoot voucher note conversation discovery was ambiguous")
 
         # ── Шаг 3: реоткрываем самую свежую resolved/pending беседу ────
         if best_conv_id is not None:
@@ -561,6 +664,9 @@ class ChatwootClient:
                 headers=self._headers(),
                 json={"status": "open"},
             )
+            if self._strict_note_routing:
+                self._verify_note_conversation_reopened(patch_res, best_conv_id)
+                return best_conv_id
             if patch_res.status_code in (200, 201):
                 logger.info(
                     "Chatwoot: reopened conversation_id=%s for contact_id=%s (WhatsApp-style single thread)",
@@ -587,6 +693,18 @@ class ChatwootClient:
                 "status": "open",
             },
         )
+        if self._strict_note_routing:
+            data = _note_route_response(create_res, "create_conversation", statuses=(200, 201))
+            conv_id = _positive_chatwoot_id(data.get("id")) if isinstance(data, dict) else None
+            if (
+                conv_id is None
+                or _positive_chatwoot_id(data.get("inbox_id")) != self._inbox_id
+                or data.get("status") != "open"
+            ):
+                raise ValueError("Chatwoot voucher note conversation creation was unconfirmed")
+            if self._note_conversation_owner(data) != contact_id:
+                raise ValueError("Chatwoot voucher note conversation belongs to another contact")
+            return conv_id
         _log_and_raise(create_res, "create_conversation")
         data = create_res.json()
         conv_id = data.get("id")
@@ -599,6 +717,73 @@ class ChatwootClient:
         )
         return int(conv_id)
 
+    @staticmethod
+    def _note_conversation_owner(conv: dict[str, Any]) -> int:
+        """Require one proven contact ID across the response's owner fields."""
+        stated: list[Any] = []
+        if "contact_id" in conv:
+            stated.append(conv["contact_id"])
+        meta = conv.get("meta")
+        if isinstance(meta, dict):
+            sender = meta.get("sender")
+            if isinstance(sender, dict) and "id" in sender:
+                stated.append(sender["id"])
+            elif "sender" in meta:
+                # A sender that is present and is not an object says something
+                # about the owner that cannot be read.
+                raise ValueError("Chatwoot voucher note conversation owner was malformed")
+        elif "meta" in conv and meta is not None:
+            raise ValueError("Chatwoot voucher note conversation owner was malformed")
+        owners = set()
+        for value in stated:
+            owner = _positive_chatwoot_id(value)
+            if owner is None:
+                raise ValueError("Chatwoot voucher note conversation owner was malformed")
+            owners.add(owner)
+        if not owners:
+            raise ValueError("Chatwoot voucher note conversation owner was missing")
+        if len(owners) > 1:
+            # The payload contradicts itself about whose thread this is.
+            raise ValueError("Chatwoot voucher note conversation owner was contradictory")
+        return owners.pop()
+
+    @staticmethod
+    def _verified_note_conversations(res: httpx.Response, contact_id: int) -> list[dict[str, Any]]:
+        data = _note_route_response(res, "list_conversations", statuses=(200,))
+        conversations = data.get("payload") if isinstance(data, dict) else data
+        if not isinstance(conversations, list):
+            raise ValueError("Chatwoot voucher note conversation discovery returned no usable list")
+        # Chatwoot returns at most 20 conversations for the contact. A full
+        # response does not prove the end of the list or the preferred thread.
+        if len(conversations) >= 20:
+            raise ValueError("Chatwoot voucher note conversation discovery was incomplete")
+        seen_ids: set[int] = set()
+        for conv in conversations:
+            conv_id = _positive_chatwoot_id(conv.get("id")) if isinstance(conv, dict) else None
+            if (
+                conv_id is None
+                or conv_id in seen_ids
+                or _positive_chatwoot_id(conv.get("inbox_id")) is None
+                or conv.get("status") not in ("open", "resolved", "pending", "snoozed")
+            ):
+                raise ValueError("Chatwoot voucher note conversation discovery returned a malformed conversation")
+            if ChatwootClient._note_conversation_owner(conv) != contact_id:
+                raise ValueError("Chatwoot voucher note conversation belongs to another contact")
+            seen_ids.add(conv_id)
+        return conversations
+
+    @staticmethod
+    def _verify_note_conversation_reopened(res: httpx.Response, conversation_id: int) -> None:
+        data = _note_route_response(res, "reopen_conversation", statuses=(200, 201))
+        payload = data.get("payload") if isinstance(data, dict) else None
+        if (
+            not isinstance(payload, dict)
+            or payload.get("success") is not True
+            or _positive_chatwoot_id(payload.get("conversation_id")) != conversation_id
+            or payload.get("current_status") != "open"
+        ):
+            raise ValueError("Chatwoot voucher note conversation reopen was unconfirmed")
+
     async def send_message(
         self,
         conversation_id: int,
@@ -607,6 +792,7 @@ class ChatwootClient:
         message_type: str = "outgoing",
         private: bool = False,
         content_attributes: dict[str, Any] | None = None,
+        log_response_body: bool = True,
     ) -> int:
         """Post a message to a conversation. Returns the message ID.
 
@@ -639,9 +825,18 @@ class ChatwootClient:
             body["private"] = private
 
         res = await self._client.post(url, headers=self._headers(), json=body)
-        _log_and_raise(res, "send_message")
+        if log_response_body:
+            _log_and_raise(res, "send_message")
+        else:
+            # A note API response can echo its body and other contact details.
+            res.raise_for_status()
         data: dict[str, Any] = res.json()
         msg_id = data.get("id")
+        if not log_response_body:
+            message_id = _positive_chatwoot_id(msg_id)
+            if message_id is None:
+                raise RuntimeError("Chatwoot send_message returned no valid id")
+            return message_id
         if msg_id is None:
             raise RuntimeError(f"Chatwoot send_message returned no id: {data}")
         message_id = int(msg_id)

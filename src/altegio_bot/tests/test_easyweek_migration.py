@@ -122,6 +122,11 @@ _CANONICAL_PROVIDER_TABLES = (
     "easyweek_voucher_production_approvals",
     "easyweek_voucher_production_operations",
     "easyweek_voucher_production_audit",
+    # §48 binds the workflow to a provider-scoped campaign run. Voucher notes
+    # also carry the provider for tenant routing. Both constrain it to EasyWeek.
+    # Derived stages inherit the scope through the workflow and approval.
+    "easyweek_voucher_mailing_workflows",
+    "easyweek_voucher_chatwoot_notes",
 )
 
 # (table, pre-PR-3 constraint, provider-scoped replacement)

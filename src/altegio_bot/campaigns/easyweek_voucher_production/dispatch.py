@@ -262,6 +262,54 @@ def _refused_offer(stage: str, reasons: tuple[str, ...]) -> StageOffer:
     return StageOffer(stage=stage, ready=False, reasons=reasons, approval=None)
 
 
+def _workflow_link(workflow: tuple[int, str] | None):
+    """How a chain records that it derived this approval, or ``None`` (§48.2).
+
+    ``None`` for every stage an operator confirms themselves, which is what
+    keeps the manual path writing exactly the row it always wrote.
+    """
+    if workflow is None:
+        return None
+    workflow_id, stage = workflow
+
+    async def link(session: AsyncSession, approval_id: int) -> None:
+        from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
+        from altegio_bot.models.models import (
+            EasyWeekVoucherMailingWorkflow,
+            EasyWeekVoucherMailingWorkflowStage,
+            EasyWeekVoucherProductionApproval,
+        )
+
+        parent = await session.get(EasyWeekVoucherMailingWorkflow, workflow_id, with_for_update=True)
+        approval = await session.get(EasyWeekVoucherProductionApproval, approval_id)
+        if parent is None or approval is None or approval.stage != stage:
+            raise workflow_module.WorkflowRefused(workflow_module.CHAIN_DERIVED_STAGE)
+        if (
+            await session.scalar(
+                select(EasyWeekVoucherMailingWorkflowStage.id).where(
+                    EasyWeekVoucherMailingWorkflowStage.workflow_id == workflow_id,
+                    EasyWeekVoucherMailingWorkflowStage.stage == stage,
+                )
+            )
+            is not None
+        ):
+            raise workflow_module.WorkflowRefused(workflow_module.CHAIN_IN_FLIGHT)
+        reason = await workflow_module.authorization_reason(session, parent=parent, approval=approval, now=utcnow())
+        if reason is not None:
+            raise workflow_module.WorkflowRefused(reason)
+        approval.expires_at = min(approval.expires_at, parent.expires_at)
+        session.add(
+            EasyWeekVoucherMailingWorkflowStage(
+                workflow_id=int(workflow_id),
+                approval_id=int(approval_id),
+                stage=stage,
+            )
+        )
+        await session.flush()
+
+    return link
+
+
 # How long the composition READ may take, and why those numbers.
 #
 # The read path is sequential and per recipient, because it shares one
@@ -983,6 +1031,7 @@ async def offer_stage(
     staffer_uuid_from_client: str | None = None,
     schedule: scheduling.ScheduleSelection | None = None,
     transports: Transports | None = None,
+    workflow: tuple[int, str] | None = None,
 ) -> StageOffer:
     """Build one stage plan live and, if it is ready, store it as an approval.
 
@@ -994,6 +1043,8 @@ async def offer_stage(
     refusal with its own reason code rather than a silently ignored field —
     silence would leave the next reader unsure whether it was honoured.
     """
+    from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
+
     if schedule is not None:
         if stage != STAGE_DELIVER:
             return _refused_offer(stage, (scheduling.INVALID_SOURCE,))
@@ -1003,6 +1054,13 @@ async def offer_stage(
         return _refused_offer(stage, (ISSUER_SUPPLIED_BY_CLIENT,))
     if stage not in PRODUCTION_STAGES:
         return _refused_offer(stage, (UNKNOWN_STAGE,))
+    if workflow is None:
+        # §48.2 keeps the two sources of authority apart. While a chain this
+        # operator authorised is running over this preview, the manual stage
+        # API offers nothing for it: interleaving a hand-confirmed stage with
+        # a derived one would mean two authorities acting on one batch.
+        if await workflow_module.live_for_preview(session_maker, preview_run_id=preview_run_id) is not None:
+            return _refused_offer(stage, (workflow_module.CHAIN_IN_FLIGHT,))
     if not settings.easyweek_voucher_production_mailing_enabled:
         # The fence, before anything opens a socket. A closed fence means the
         # offer does nothing at all, not "nothing that writes".
@@ -1113,8 +1171,12 @@ async def offer_stage(
             stop_generation_at_plan=generation,
             request_schema_version=request.schema_version,
             product_contract_version=production_contract(request.schema_version).version,
+            # §48.2. Written in the SAME transaction as the approval, so a
+            # derived stage is never unlinked for an instant — and the
+            # historical approvals table is not touched at all.
+            link=_workflow_link(workflow),
         )
-    except scheduling.ScheduleRefused as exc:
+    except (scheduling.ScheduleRefused, workflow_module.WorkflowRefused) as exc:
         return _refused_offer(stage, (str(exc),))
     await operations_module.record_audit(
         session_maker,
@@ -1468,6 +1530,28 @@ async def execute_operation(
             reason_codes=[OPERATION_UNKNOWN],
         )
 
+    from altegio_bot.campaigns.easyweek_voucher_production import workflow as workflow_module
+
+    (
+        workflow_id,
+        workflow_deadline,
+        workflow_sender_digest,
+        workflow_refusal,
+    ) = await workflow_module.execution_authority(session_maker, approval_id=approval.id, now=moment)
+    if workflow_refusal is not None:
+        return await operations_module.finish_operation(
+            session_maker,
+            operation_id=operation.id,
+            owner=owner,
+            status=(
+                VOUCHER_PRODUCTION_OPERATION_EXPIRED
+                if workflow_refusal == PLAN_EXPIRED
+                else VOUCHER_PRODUCTION_OPERATION_REFUSED
+            ),
+            outcome_code=workflow_refusal,
+            reason_codes=[workflow_refusal],
+        )
+
     if approval.expired_at(moment):
         # Waiting in the queue did not extend anything. A new plan and a new
         # confirmation are what continuing takes.
@@ -1532,6 +1616,8 @@ async def execute_operation(
         # does not already govern. See `phrase_for_digest`.
         "supplied_phrase": phrase_for_digest(approval.stage, approval.plan_digest),
     }
+    if workflow_deadline is not None:
+        common["authorization_deadline"] = workflow_deadline
 
     carrier = transports or Transports()
     # Did control actually reach a stage function? It decides how a failure around
@@ -1546,6 +1632,8 @@ async def execute_operation(
                 common["order_reader"] = reader
                 entered = True
                 if approval.stage == STAGE_FREEZE:
+                    if workflow_id is not None:
+                        common["workflow_claim"] = ledger_module.WorkflowFreezeClaim(workflow_id, operation.id, owner)
                     report = await runner_module.run_freeze(session, session_maker, approval=numbers, **common)
                 elif approval.stage == STAGE_DELIVER:
                     async with carrier.sender() as sender:
@@ -1555,6 +1643,7 @@ async def execute_operation(
                             sender=sender,
                             honour_stop=True,
                             production_approval_id=approval.id,
+                            expected_sender_digest=workflow_sender_digest,
                             **common,
                         )
                 elif approval.stage == STAGE_CREATE:
@@ -1600,6 +1689,9 @@ async def execute_operation(
 
     safe = report.as_safe_dict()
     created_batch = (safe.get("batch") or {}).get("batch_id")
+    if workflow_id is not None and approval.stage == STAGE_FREEZE:
+        # The derived FREEZE's transaction alone proves which batch it wrote.
+        created_batch = None
     return await operations_module.finish_operation(
         session_maker,
         operation_id=operation.id,
@@ -1608,8 +1700,7 @@ async def execute_operation(
         outcome_code=report.outcome,
         reason_codes=list(report.reasons),
         result=safe,
-        # A freeze is the one stage whose batch is born during it, so the link is
-        # written here rather than at approval time.
+        # Manual FREEZE still binds its batch at completion.
         batch_id=int(created_batch) if isinstance(created_batch, int) else None,
     )
 

@@ -110,11 +110,13 @@ from altegio_bot.campaigns.easyweek_voucher_production.identity import (
     ORDER_NOT_PAID,
     ORDER_NOT_PAYABLE,
     ORDER_UNPROVEN,
+    PLAN_EXPIRED,
     PREVIEW_ALREADY_FROZEN,
     PRODUCTION_SCOPE,
     RECONCILE_BUSY,
     RECONCILE_UNRESOLVED,
     REFUND_FORBIDDEN_AFTER_SEND,
+    RUNTIME_IDENTITY_UNUSABLE,
     SLOT_UNKNOWN,
     SNAPSHOT_NOT_FROZEN,
     STAGE_CREATE,
@@ -189,6 +191,7 @@ from altegio_bot.models.models import (
 )
 from altegio_bot.settings import settings
 from altegio_bot.utils import utcnow
+from altegio_bot.whatsapp_consent import sender_route_digest
 
 # How long after a claim a created order may have been opened. Bounded locally,
 # because §35 proved the server-side date filters answer 422 for this shape.
@@ -1294,6 +1297,7 @@ async def _authorise(
     approval: BatchApproval | None = None,
     slot: int | None = None,
     enabled: bool | None = None,
+    authorization_deadline: datetime | None = None,
 ) -> tuple[
     StagePlan | None,
     ProductionComposition | None,
@@ -1334,6 +1338,8 @@ async def _authorise(
     blockers = prerequisites.delivery_blockers
 
     reasons: list[str] = []
+    if authorization_deadline is not None and utcnow() >= authorization_deadline:
+        reasons.append(PLAN_EXPIRED)
     if not apply:
         # A missing --apply is not an error to explain away: it is the default,
         # and the default is that nothing happens.
@@ -1377,6 +1383,8 @@ async def run_freeze(
     supplied_issued_at: datetime | None,
     supplied_phrase: str,
     enabled: bool | None = None,
+    authorization_deadline: datetime | None = None,
+    workflow_claim: ledger_module.WorkflowFreezeClaim | None = None,
 ) -> StageReport:
     """Write one batch and its slots. Local only — nothing leaves this process.
 
@@ -1399,6 +1407,7 @@ async def run_freeze(
         supplied_phrase=supplied_phrase,
         approval=approval,
         enabled=enabled,
+        authorization_deadline=authorization_deadline,
     )
     if refused is not None:
         return refused
@@ -1419,17 +1428,23 @@ async def run_freeze(
         identity=identity,
         approved_recipient_count=approval.expected_recipient_count,
         approved_exposure_minor=approval.approved_exposure_minor,
-        freeze_plan_digest=plan.digest,
+        # The derived batch binds the digest verified at the original issuance
+        # time, even though the rebuilt plan carries this executor's read time.
+        freeze_plan_digest=supplied_digest if workflow_claim is not None else plan.digest,
+        authorization_deadline=authorization_deadline,
+        workflow_claim=workflow_claim,
     )
     if not outcome.applied and outcome.reason != ledger_module.FREEZE_APPLIED:
         reason = {
             ledger_module.FREEZE_REFUSED_EXISTS: PREVIEW_ALREADY_FROZEN,
             ledger_module.FREEZE_REFUSED_APPROVAL: COMPOSITION_DRIFTED,
+            ledger_module.FREEZE_REFUSED_SNAPSHOT: SNAPSHOT_NOT_FROZEN,
+            PLAN_EXPIRED: PLAN_EXPIRED,
             # The same named refusal the plan gives, so losing the race reads as
             # "this person already has their voucher for these days" rather than
             # as a snapshot that mysteriously would not freeze.
             ledger_module.FREEZE_REFUSED_ENTITLEMENT: ENTITLEMENT_ALREADY_EXISTS,
-        }.get(outcome.reason, SNAPSHOT_NOT_FROZEN)
+        }.get(outcome.reason, outcome.reason)
         return _refusal(STAGE_FREEZE, [reason], outcome.snapshot, baseline=baseline, delivery_blockers=blockers)
 
     return StageReport(
@@ -1460,6 +1475,7 @@ async def run_create(
     supplied_issued_at: datetime | None,
     supplied_phrase: str,
     enabled: bool | None = None,
+    authorization_deadline: datetime | None = None,
 ) -> StageReport:
     """Create one open order with one voucher line, per slot, in slot order.
 
@@ -1479,6 +1495,7 @@ async def run_create(
         supplied_issued_at=supplied_issued_at,
         supplied_phrase=supplied_phrase,
         enabled=enabled,
+        authorization_deadline=authorization_deadline,
     )
     if refused is not None:
         return refused
@@ -1523,6 +1540,10 @@ async def run_create(
         # instant an open draft may exist in the POS. The cleanup flag goes up
         # HERE rather than when an answer comes back: the answers that never
         # come back are exactly the ones that leave a draft behind.
+        if authorization_deadline is not None and utcnow() >= authorization_deadline:
+            results.append(SlotResult(slot=slot, outcome="refused", reasons=[PLAN_EXPIRED]))
+            halted = True
+            continue
         claim = await ledger_module.claim_create(
             session_maker,
             identity=identity,
@@ -1532,6 +1553,7 @@ async def run_create(
             create_window_start=window_start - CREATE_WINDOW,
             create_window_end=window_start + CREATE_WINDOW,
             honour_stop=honour_stop,
+            authorization_deadline=authorization_deadline,
         )
         if claim.reason == ledger_module.CLAIM_REFUSED_STOPPED:
             # The authoritative stop: read under the header lock, so nothing was
@@ -1871,6 +1893,7 @@ async def run_pay(
     supplied_issued_at: datetime | None,
     supplied_phrase: str,
     enabled: bool | None = None,
+    authorization_deadline: datetime | None = None,
 ) -> StageReport:
     """Pay for each proven order, once. The exact amount this batch froze, per slot."""
     plan, composition, _prereq, baseline, snapshot, refused = await _authorise(
@@ -1885,6 +1908,7 @@ async def run_pay(
         supplied_issued_at=supplied_issued_at,
         supplied_phrase=supplied_phrase,
         enabled=enabled,
+        authorization_deadline=authorization_deadline,
     )
     if refused is not None:
         return refused
@@ -1953,6 +1977,10 @@ async def run_pay(
             continue
         del code
 
+        if authorization_deadline is not None and utcnow() >= authorization_deadline:
+            results.append(SlotResult(slot=slot, outcome="refused", reasons=[PLAN_EXPIRED]))
+            halted = True
+            continue
         claim = await ledger_module.claim_pay(
             session_maker,
             identity=identity,
@@ -1960,6 +1988,7 @@ async def run_pay(
             slot=slot,
             plan_digest=plan.digest,
             honour_stop=honour_stop,
+            authorization_deadline=authorization_deadline,
         )
         if claim.reason == ledger_module.CLAIM_REFUSED_STOPPED:
             stopped = True
@@ -2160,7 +2189,9 @@ async def run_deliver(
     supplied_issued_at: datetime | None,
     supplied_phrase: str,
     enabled: bool | None = None,
+    authorization_deadline: datetime | None = None,
     production_approval_id: int | None = None,
+    expected_sender_digest: str | None = None,
 ) -> StageReport:
     """Send one message per paid slot. One attempt per slot, ever, by schema."""
     plan, composition, prerequisites, baseline, snapshot, refused = await _authorise(
@@ -2175,6 +2206,7 @@ async def run_deliver(
         supplied_issued_at=supplied_issued_at,
         supplied_phrase=supplied_phrase,
         enabled=enabled,
+        authorization_deadline=authorization_deadline,
     )
     if refused is not None:
         return refused
@@ -2193,6 +2225,13 @@ async def run_deliver(
         return _refusal(STAGE_DELIVER, [COMPOSITION_DRIFTED], snapshot, baseline=baseline)
     batch_id = snapshot.batch_id
     contract = production_contract(snapshot.schema_version, contract_version=snapshot.product_contract_version)
+
+    # Bind the exact route this transport will use, even if the sender was
+    # edited during the live reads after the executor's parent check.
+    if expected_sender_digest is not None and (
+        sender_route_digest(prerequisites.phone_number_id) != expected_sender_digest
+    ):
+        return _refusal(STAGE_DELIVER, [RUNTIME_IDENTITY_UNUSABLE], snapshot, baseline=baseline)
 
     members = {member.slot: member for member in composition.members}
     results: list[SlotResult] = []
@@ -2268,6 +2307,11 @@ async def run_deliver(
 
         proof = member.proof
         assert proof.proven_at is not None
+        if authorization_deadline is not None and utcnow() >= authorization_deadline:
+            del code
+            results.append(SlotResult(slot=slot, outcome="refused", reasons=[PLAN_EXPIRED]))
+            halted = True
+            continue
         claim = await ledger_module.claim_send(
             session_maker,
             identity=identity,
@@ -2286,6 +2330,7 @@ async def run_deliver(
             destination_phone=proof.destination_phone,
             production_approval_id=production_approval_id,
             honour_stop=honour_stop,
+            authorization_deadline=authorization_deadline,
         )
         if claim.reason == ledger_module.CLAIM_REFUSED_STOPPED:
             del code
@@ -2369,6 +2414,7 @@ async def run_deliver(
                 verified_field="provider_accepted_at",
                 reconciliation_required=False,
                 attempt_outcome="provider_accepted",
+                accepted_at=outcome_meta.answered_at,
             )
             if not recorded.applied:
                 # Meta accepted and the ledger does not say so. Never reported as
