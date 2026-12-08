@@ -154,6 +154,20 @@ def build_chatwoot_scope_id(
     if not generation:
         return None
 
+    installation = _chatwoot_installation_parts(base_url, account_id)
+    if installation is None:
+        return None
+
+    return _capped_scope(f"{installation}|{_scope_part(generation)}")
+
+
+def _chatwoot_installation_parts(base_url: str | None, account_id: object) -> str | None:
+    """``<normalized installation>|<account id>``, raw and uncapped, or ``None``.
+
+    Factored out of :func:`build_chatwoot_scope_id` without changing a single
+    character of what that function composes, because the strings it has already
+    written into ``chatwoot_outbound_mirrors`` have to keep comparing equal.
+    """
     raw_url = (base_url or "").strip()
     if not raw_url:
         return None
@@ -168,11 +182,42 @@ def build_chatwoot_scope_id(
     if isinstance(account_id, bool) or not isinstance(account_id, int) or account_id <= 0:
         return None
 
-    scope = f"{_scope_part(installation)}|{account_id}|{_scope_part(generation)}"
+    return f"{_scope_part(installation)}|{account_id}"
+
+
+def _capped_scope(scope: str) -> str:
     if len(scope) <= CHATWOOT_SCOPE_ID_MAX_CHARS:
         return scope
-    # Still deterministic and still injective, just no longer readable.
+    # Still deterministic and still injective, just no longer readable. A
+    # truncated namespace could collide with a different installation.
     return f"sha256:{hashlib.sha256(scope.encode('utf-8')).hexdigest()}"
+
+
+def build_chatwoot_installation_id(base_url: str | None, account_id: object) -> str | None:
+    """Namespace that pins a Chatwoot id to one installation and account.
+
+    The same idea as :func:`build_chatwoot_scope_id` minus the operator's
+    rotatable generation token, and that difference is deliberate.
+
+    The generation exists so an operator can RETIRE long-lived mappings after
+    the database behind the same URL is replaced, and until it is configured the
+    mirror registry stays inert — which is the right default for a cosmetic
+    reply preview that can always fall back to a visible quote.
+
+    An inbound audio delivery claim cannot be inert. It is the record of
+    "a POST was begun into this conversation", it lives for seconds or minutes,
+    and without it a webhook redelivery would create a second recording in the
+    operator's conversation. So it is namespaced by the installation and account
+    alone — exactly the scope in which a Chatwoot conversation id means
+    something — and it works on a deployment that has never set a generation.
+
+    Returns ``None`` when the base URL or the account id is missing or unusable;
+    the caller must then refuse to deliver rather than claim without a namespace.
+    """
+    installation = _chatwoot_installation_parts(base_url, account_id)
+    if installation is None:
+        return None
+    return _capped_scope(installation)
 
 
 def _wa_phone_digits(phone_e164: str | None) -> str | None:
@@ -360,19 +405,28 @@ def _mirror_note_message_id(
 
 @dataclass(frozen=True)
 class IncomingAudioLookup:
-    """What one bounded reconciliation scan proved about an inbound wamid.
+    """What one bounded reconciliation scan FOUND about an inbound wamid.
 
-    The three outcomes are deliberately distinct, because the caller must do
-    something different with each:
+    ``message_id`` is the only load-bearing field. Set, the message exists in
+    that conversation and the caller adopts its id. Unset, the caller has learnt
+    nothing it may act on: it must NOT post, and it must not conclude that
+    Chatwoot created nothing.
 
-    * ``message_id`` set — the message EXISTS in that conversation. Adopt its
-      id; never post again.
-    * ``message_id is None`` and ``conclusive`` — the walked history is proven
-      to end without it, so it was never created and posting is safe.
-    * ``message_id is None`` and not ``conclusive`` — the scan could not answer
-      (transport, status, malformed body, ambiguity, budget, deadline). This is
-      NOT "absent": treating it as absent is exactly how a lost POST response
-      turns into a second attachment in the operator's conversation.
+    That asymmetry is the contract, and it is why this lookup never decides
+    whether a POST may happen — a durable delivery claim does. Two reasons:
+
+    * a bounded walk of a long conversation runs out of pages, and an answer of
+      "I could not reach far enough" must never block a first delivery;
+    * an EMPTY answer moments after a timed-out POST is not evidence either.
+      Chatwoot may have accepted the upload and still be committing it, so
+      "I did not see it" and "it does not exist" are different statements and
+      only the first one is ever true here.
+
+    ``conclusive`` and ``reason`` are therefore diagnostics: ``conclusive``
+    records that the walked history was read to its end, and ``reason`` names
+    what stopped the walk. They go into logs and into the claim's stored reason
+    so an operator can tell a long history from a broken page; neither is a
+    licence to create a message.
     """
 
     message_id: int | None
@@ -540,6 +594,11 @@ class ChatwootClient:
             if installation_generation is not None
             else settings.chatwoot_installation_generation,
         )
+        # Installation + account only, with no generation token in it, so an
+        # inbound audio delivery claim has a namespace even on a deployment that
+        # has never set one. Composed here for the same reason the scope is:
+        # both sides must read it off the client that actually talks to Chatwoot.
+        self._installation_id = build_chatwoot_installation_id(self._base_url, self._account_id)
         self._client = httpx.AsyncClient(timeout=timeout_sec)
 
     @property
@@ -550,6 +609,24 @@ class ChatwootClient:
         registry must then be treated as unavailable in both directions.
         """
         return self._scope_id
+
+    @property
+    def installation_id(self) -> str | None:
+        """Installation/account namespace of this client, or None.
+
+        See :func:`build_chatwoot_installation_id` for why the inbound audio
+        delivery claim uses this rather than :attr:`scope_id`.
+        """
+        return self._installation_id
+
+    @property
+    def inbox_id(self) -> int | None:
+        """The inbox this client posts into, as it was resolved at construction.
+
+        Recorded on a delivery claim so a recovery pass can rebuild a client
+        pointing at the same inbox instead of guessing today's configuration.
+        """
+        return self._inbox_id
 
     async def aclose(self) -> None:
         await self._client.aclose()

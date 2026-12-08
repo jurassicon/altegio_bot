@@ -97,6 +97,14 @@ from altegio_bot.whatsapp_consent import (
     ledger_state,
     lock_consent_addresses,
 )
+from altegio_bot.whatsapp_inbound_audio_registry import (
+    claim_audio_delivery,
+    find_settled_audio_delivery,
+    record_audio_delivery_reason,
+    release_audio_delivery_claim,
+    settle_audio_delivery,
+    unsettled_audio_deliveries,
+)
 from altegio_bot.whatsapp_inbound_commands import START_KEYWORDS as _START_KEYWORDS
 from altegio_bot.whatsapp_inbound_commands import STOP_KEYWORDS as _STOP_KEYWORDS
 from altegio_bot.whatsapp_inbound_commands import (
@@ -3716,6 +3724,18 @@ async def _prior_forwarded_inbound_ids(
     return next(iter(pairs))
 
 
+# How long an attempt must have been outstanding before a recovery pass may
+# treat it as abandoned. A claim taken a second ago is not a crashed delivery,
+# it is a delivery: the worker that owns it may be mid-upload, and reconciling
+# underneath it would read the conversation before Chatwoot finished writing.
+_AUDIO_DELIVERY_RECOVERY_MIN_AGE_SEC: Final[int] = 120
+
+# How many abandoned attempts one recovery pass settles. Bounded because the
+# pass runs before an ordinary poll cycle and must not delay it, and because
+# each row costs one Chatwoot read.
+_AUDIO_DELIVERY_RECOVERY_BATCH = 20
+
+
 async def _forward_audio_to_chatwoot(
     session: AsyncSession,
     event: WhatsAppEvent,
@@ -3727,43 +3747,69 @@ async def _forward_audio_to_chatwoot(
     media_voice: bool,
     reply_to_provider_message_id: str | None,
     whatsapp_message_id: str | None,
+    session_maker: async_sessionmaker[AsyncSession] | None = None,
 ) -> int | None:
     """Deliver ONE inbound WhatsApp audio into the operator's conversation.
 
-    Inbound-only. Nothing is ever sent back to WhatsApp from here, no command
-    is executed and no acknowledgement is produced: a customer sending a voice
-    note is not a customer sending a word.
+    Inbound-only. Nothing is ever sent back to WhatsApp from here, no command is
+    executed and no acknowledgement is produced: a customer sending a voice note
+    is not a customer sending a word.
 
-    The order of the steps is the design, because each one answers a different
-    repeat:
+    Exactly-once comes from a durable CLAIM, not from a search
+    ------------------------------------------------------------
+    ``whatsapp_inbound_audio_deliveries`` holds one row per
+    ``(Chatwoot installation, wamid)``, inserted before the POST in a
+    transaction of its own. Its unique key is the right to create the message:
+    one caller inserts it, everybody else is told to reconcile.
 
+    Asking Chatwoot "is it there already?" cannot do that job, and the two ways
+    it fails are the two defects this path used to have:
+
+    * a bounded page walk of a LONG conversation runs out of budget, and when
+      that answer was allowed to block the POST, a customer's first recording
+      never arrived in a busy chat. Raising the page budget only moves the
+      number at which it happens;
+    * an EMPTY answer moments after a timed-out POST is not proof that nothing
+      was created — Chatwoot may still be committing the upload. Treating it as
+      proof is how a lost response becomes a second recording.
+
+    So the bounded search survives in exactly one role: settling an attempt the
+    claim already says was begun. It is never consulted on a first delivery.
+
+    The order of the steps, and why each one is where it is
+    ------------------------------------------------------
     1. **This event, already settled.** A complete pair on the row means an
-       earlier run of the same event finished. Adopt it; make no request.
+       earlier run of this event finished. Adopt it; make no request.
     2. **Another envelope of the same wamid.** A redelivery arrives as a new
-       event row, so the wamid is the boundary. Adopt the pair that landed.
-    3. **The conversation already holds it.** Asked of Chatwoot BEFORE the
-       POST, which is what covers the case this cannot be told apart from
-       locally: Chatwoot accepted the attachment and the answer was lost, so
-       nothing was ever written down here. ``source_id`` alone is not a
-       uniqueness constraint on an API inbox, so the match also requires the
-       conversation, the direction and an actual audio attachment.
-    4. **Download, then create.** The download is reached only once the message
-       is proven absent, which is exactly how a repeated DOWNLOAD and a
-       repeated MESSAGE are kept apart: fetching the media again is a harmless
-       idempotent read from Meta, while creating the message again would be a
-       second recording in the operator's conversation.
-    5. **An unknown POST outcome is reconciled, never retried.** A 4xx is a
-       proven refusal. A timeout, a transport error, a 5xx or a success body
-       with no usable id leave the question open: the conversation is asked
-       again, and if it still cannot answer, the event fails with a diagnosable
-       reason and no second POST.
+       event row with its own ``dedupe_key``, so the wamid is the boundary.
+    3. **A settled claim.** Covers the case the event rows cannot: the POST
+       landed and the event transaction did not commit. No media is fetched.
+    4. **Resolve the conversation, then fetch the media.** Both are safe reads,
+       and the media read is bounded, retried once and deadline-capped in
+       ``whatsapp_media``. Deliberately BEFORE the claim, so a stale link or an
+       unsupported type never takes a claim it would then have to give back.
+    5. **Claim, then POST.** Without the claim there is no POST at all.
+    6. **An unknown outcome is reconciled, never retried.** A 4xx is a proven
+       refusal: the claim is released, restoring the pre-attempt state so a
+       later redelivery may try again. A timeout, a transport error, a 5xx or a
+       success body with no usable id leave the question open, so the
+       conversation is read once; if that does not find the message the event
+       keeps a diagnosable reason and the recovery pass settles it later.
 
     ``chatwoot_message_id`` and ``forwarded_chatwoot_conversation_id`` are
-    written only after delivery is CONFIRMED, and
-    ``chatwoot_conversation_id`` is left alone — it means "this event came from
-    Chatwoot", and populating it here would make a Meta-origin recording look
-    like a mirror of our own message.
+    written only after delivery is CONFIRMED, and ``chatwoot_conversation_id``
+    is left alone — it means "this event came from Chatwoot", and populating it
+    here would make a Meta-origin recording look like a mirror of our own
+    message.
+
+    ``session_maker`` is the factory the claim's own transactions come from. It
+    must not be the caller's session: the event transaction rolls back on
+    failure and the process can die mid-attempt, and the claim has to survive
+    both — the same reason the inbound consent write has a transaction of its
+    own.
     """
+    maker = session_maker if session_maker is not None else SessionLocal
+
     wamid = _normalize_reply_context_id(whatsapp_message_id)
     if wamid is None:
         _raise_inbound_audio_error(event, "missing_inbound_message_id")
@@ -3792,14 +3838,11 @@ async def _forward_audio_to_chatwoot(
     prior = await _prior_forwarded_inbound_ids(session, event, wamid=wamid, phone_e164=phone_e164)
     if prior is not None:
         prior_message_id, prior_conversation_id = prior
-        event.forwarded_chatwoot_conversation_id = prior_conversation_id
-        event.chatwoot_message_id = prior_message_id
-        event.error = None
-        logger.info(
-            "inbound_audio: wamid already delivered by another envelope event_id=%s conversation_id=%s message_id=%s",
-            event.id,
-            safe_log_value(prior_conversation_id, limit=32),
-            safe_log_value(prior_message_id, limit=32),
+        _adopt_delivered_audio(
+            event,
+            conversation_id=prior_conversation_id,
+            message_id=prior_message_id,
+            how="another envelope",
         )
         return prior_message_id
 
@@ -3814,6 +3857,28 @@ async def _forward_audio_to_chatwoot(
 
     cw = ChatwootClient(inbox_id=destination.inbox_id) if destination.inbox_id is not None else ChatwootClient()
     try:
+        installation_id = cw.installation_id
+        if installation_id is None:
+            # Without a namespace the claim cannot be keyed, and without the
+            # claim there is nothing stopping a redelivery from creating a
+            # second recording. Refuse rather than deliver unprotected.
+            _raise_inbound_audio_error(event, "delivery_claim_unavailable")
+
+        already = await find_settled_audio_delivery(
+            maker,
+            installation_id=installation_id,
+            provider_message_id=wamid,
+        )
+        if already is not None:
+            adopted_conversation_id, adopted_message_id = already
+            _adopt_delivered_audio(
+                event,
+                conversation_id=adopted_conversation_id,
+                message_id=adopted_message_id,
+                how="settled claim",
+            )
+            return adopted_message_id
+
         if destination.exact_conversation_id is not None:
             conversation_id = destination.exact_conversation_id
         else:
@@ -3825,28 +3890,6 @@ async def _forward_audio_to_chatwoot(
             except Exception as exc:
                 _raise_inbound_audio_error(event, f"conversation_unresolved:{type(exc).__name__}")
 
-        existing = await cw.find_incoming_audio_message(conversation_id, wamid)
-        if existing.message_id is not None:
-            event.forwarded_chatwoot_conversation_id = conversation_id
-            event.chatwoot_message_id = existing.message_id
-            event.error = None
-            logger.info(
-                "inbound_audio: already present in Chatwoot event_id=%s conversation_id=%s message_id=%s",
-                event.id,
-                safe_log_value(conversation_id, limit=32),
-                safe_log_value(existing.message_id, limit=32),
-            )
-            return existing.message_id
-        if not existing.conclusive:
-            # The scan could not answer. Posting now could duplicate a
-            # recording the operator can already play, and an unprovable
-            # absence is not an absence.
-            _raise_inbound_audio_error(
-                event,
-                f"duplicate_check_inconclusive:{existing.reason}",
-                conversation_id=conversation_id,
-            )
-
         try:
             audio = await download_inbound_audio(
                 media_id=media,
@@ -3856,6 +3899,41 @@ async def _forward_audio_to_chatwoot(
             )
         except InboundMediaError as exc:
             _raise_inbound_audio_error(event, exc.reason, conversation_id=conversation_id)
+
+        claim = await claim_audio_delivery(
+            maker,
+            installation_id=installation_id,
+            provider_message_id=wamid,
+            conversation_id=conversation_id,
+            inbox_id=cw.inbox_id,
+        )
+        if claim is None:
+            _raise_inbound_audio_error(event, "delivery_claim_unavailable", conversation_id=conversation_id)
+
+        if claim.chatwoot_message_id is not None:
+            _adopt_delivered_audio(
+                event,
+                conversation_id=claim.conversation_id,
+                message_id=claim.chatwoot_message_id,
+                how="settled claim",
+            )
+            return claim.chatwoot_message_id
+
+        if not claim.granted:
+            # Somebody else began this delivery — another webhook envelope of
+            # the same wamid, or a pass that died. Its outcome is unknown, so
+            # the ORIGINAL conversation is read once. Never the one resolved
+            # just now: re-resolving could name a different thread.
+            return await _settle_unknown_audio_attempt(
+                session=session,
+                event=event,
+                cw=cw,
+                maker=maker,
+                installation_id=installation_id,
+                wamid=wamid,
+                conversation_id=claim.conversation_id,
+                reason_prefix="concurrent_attempt_unsettled",
+            )
 
         try:
             message_id = await cw.send_incoming_attachment(
@@ -3867,37 +3945,38 @@ async def _forward_audio_to_chatwoot(
             )
         except ChatwootAttachmentError as exc:
             if not exc.outcome_unknown:
+                # Chatwoot answered 4xx: it created nothing. Releasing the claim
+                # restores the state from before the attempt, so a redelivery —
+                # or a transient 429 a minute later — is not blocked for ever by
+                # a failure that provably produced no message.
+                await release_audio_delivery_claim(
+                    maker,
+                    installation_id=installation_id,
+                    provider_message_id=wamid,
+                )
                 _raise_inbound_audio_error(
                     event,
                     f"attachment_refused:{exc.reason}",
                     conversation_id=conversation_id,
                 )
-            settlement = await cw.find_incoming_audio_message(conversation_id, wamid)
-            if settlement.message_id is not None:
-                event.forwarded_chatwoot_conversation_id = conversation_id
-                event.chatwoot_message_id = settlement.message_id
-                event.error = None
-                logger.warning(
-                    "inbound_audio: POST outcome unknown but attachment reconciled event_id=%s "
-                    "conversation_id=%s message_id=%s reason=%s",
-                    event.id,
-                    safe_log_value(conversation_id, limit=32),
-                    safe_log_value(settlement.message_id, limit=32),
-                    exc.reason,
-                )
-                return settlement.message_id
-            if settlement.conclusive:
-                # Proven absent: the POST genuinely created nothing.
-                _raise_inbound_audio_error(
-                    event,
-                    f"attachment_not_created:{exc.reason}",
-                    conversation_id=conversation_id,
-                )
-            _raise_inbound_audio_error(
-                event,
-                f"attachment_outcome_unknown:{exc.reason}",
+            return await _settle_unknown_audio_attempt(
+                session=session,
+                event=event,
+                cw=cw,
+                maker=maker,
+                installation_id=installation_id,
+                wamid=wamid,
                 conversation_id=conversation_id,
+                reason_prefix=f"attachment_outcome_unknown:{exc.reason}",
             )
+
+        await settle_audio_delivery(
+            maker,
+            installation_id=installation_id,
+            provider_message_id=wamid,
+            chatwoot_message_id=message_id,
+            settled_at=utcnow(),
+        )
     finally:
         await cw.aclose()
 
@@ -3916,6 +3995,193 @@ async def _forward_audio_to_chatwoot(
         audio.voice,
     )
     return message_id
+
+
+def _adopt_delivered_audio(
+    event: WhatsAppEvent,
+    *,
+    conversation_id: int,
+    message_id: int,
+    how: str,
+) -> None:
+    """Record a recording somebody else already delivered. No request, no POST."""
+    event.forwarded_chatwoot_conversation_id = conversation_id
+    event.chatwoot_message_id = message_id
+    event.error = None
+    logger.info(
+        "inbound_audio: adopted an existing delivery event_id=%s conversation_id=%s message_id=%s source=%s",
+        event.id,
+        safe_log_value(conversation_id, limit=32),
+        safe_log_value(message_id, limit=32),
+        how,
+    )
+
+
+async def _settle_unknown_audio_attempt(
+    *,
+    session: AsyncSession,
+    event: WhatsAppEvent,
+    cw: ChatwootClient,
+    maker: async_sessionmaker[AsyncSession],
+    installation_id: str,
+    wamid: str,
+    conversation_id: int,
+    reason_prefix: str,
+) -> int:
+    """Read the attempt's own conversation ONCE, and never post.
+
+    Finding the message settles the claim and the event. Not finding it is not
+    the opposite answer: an empty page straight after a timed-out POST is
+    exactly what a Chatwoot that is still committing the upload looks like. So
+    the reason is recorded on the claim, the event fails closed, and the
+    recovery pass asks again later — with no second POST in between.
+    """
+    lookup = await cw.find_incoming_audio_message(conversation_id, wamid)
+    if lookup.message_id is not None:
+        await settle_audio_delivery(
+            maker,
+            installation_id=installation_id,
+            provider_message_id=wamid,
+            chatwoot_message_id=lookup.message_id,
+            settled_at=utcnow(),
+        )
+        _adopt_delivered_audio(
+            event,
+            conversation_id=conversation_id,
+            message_id=lookup.message_id,
+            how="reconciled attempt",
+        )
+        return lookup.message_id
+
+    reason = f"{reason_prefix}:{lookup.reason}"
+    await record_audio_delivery_reason(
+        maker,
+        installation_id=installation_id,
+        provider_message_id=wamid,
+        reason=reason,
+    )
+    _raise_inbound_audio_error(event, reason, conversation_id=conversation_id)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+async def recover_inbound_audio_deliveries(
+    *,
+    session_maker: async_sessionmaker[AsyncSession] | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Settle audio deliveries that were begun and never finished. Never posts.
+
+    The narrow half of crash recovery, and narrow on purpose: it looks only at
+    ``whatsapp_inbound_audio_deliveries`` rows this installation claimed, whose
+    outcome was never established, and that are older than
+    :data:`_AUDIO_DELIVERY_RECOVERY_MIN_AGE_SEC` — so a delivery still running
+    in another pass is left alone. Every other event type keeps the recovery
+    rules it already had.
+
+    For each row it reads the conversation the attempt targeted. A message found
+    there settles the claim and is written onto every Meta-origin event that
+    carries the same wamid and is still missing its pair, which is what lets the
+    next text reply resolve natively. Nothing found is not an error and nothing
+    is posted: the row stays unsettled for the next pass.
+
+    Returns how many attempts this pass settled.
+    """
+    maker = session_maker if session_maker is not None else SessionLocal
+    moment = now or utcnow()
+
+    cw = ChatwootClient()
+    try:
+        installation_id = cw.installation_id
+        if installation_id is None:
+            return 0
+        outstanding = await unsettled_audio_deliveries(
+            maker,
+            installation_id=installation_id,
+            started_before=moment - timedelta(seconds=_AUDIO_DELIVERY_RECOVERY_MIN_AGE_SEC),
+            limit=_AUDIO_DELIVERY_RECOVERY_BATCH,
+        )
+    finally:
+        await cw.aclose()
+
+    settled = 0
+    for attempt in outstanding:
+        # One client per attempt, pointing at the inbox the attempt recorded
+        # rather than at whatever the configuration says today.
+        client = ChatwootClient(inbox_id=attempt.inbox_id) if attempt.inbox_id is not None else ChatwootClient()
+        try:
+            lookup = await client.find_incoming_audio_message(
+                attempt.conversation_id,
+                attempt.provider_message_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "inbound_audio_recovery: lookup failed conversation_id=%s error_type=%s",
+                safe_log_value(attempt.conversation_id, limit=32),
+                type(exc).__name__,
+            )
+            continue
+        finally:
+            await client.aclose()
+
+        if lookup.message_id is None:
+            logger.info(
+                "inbound_audio_recovery: still unsettled conversation_id=%s reason=%s",
+                safe_log_value(attempt.conversation_id, limit=32),
+                lookup.reason,
+            )
+            continue
+
+        await settle_audio_delivery(
+            maker,
+            installation_id=installation_id,
+            provider_message_id=attempt.provider_message_id,
+            chatwoot_message_id=lookup.message_id,
+            settled_at=moment,
+        )
+        updated = await _record_recovered_audio_ids(
+            maker,
+            wamid=attempt.provider_message_id,
+            conversation_id=attempt.conversation_id,
+            message_id=lookup.message_id,
+        )
+        settled += 1
+        logger.info(
+            "inbound_audio_recovery: settled conversation_id=%s message_id=%s events=%s",
+            safe_log_value(attempt.conversation_id, limit=32),
+            safe_log_value(lookup.message_id, limit=32),
+            updated,
+        )
+    return settled
+
+
+async def _record_recovered_audio_ids(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    wamid: str,
+    conversation_id: int,
+    message_id: int,
+) -> int:
+    """Write a recovered pair onto the Meta-origin events that carry this wamid.
+
+    Only ``wa:%`` rows that are still missing the pair: a Chatwoot-origin mirror
+    is not this message, and an event that already recorded a pair is left
+    exactly as it is rather than being overwritten by a later reading.
+    """
+    async with session_maker() as session:
+        async with session.begin():
+            result = await session.execute(
+                update(WhatsAppEvent)
+                .where(
+                    WhatsAppEvent.whatsapp_message_id == wamid,
+                    WhatsAppEvent.dedupe_key.like("wa:%"),
+                    WhatsAppEvent.chatwoot_message_id.is_(None),
+                )
+                .values(
+                    chatwoot_message_id=message_id,
+                    forwarded_chatwoot_conversation_id=conversation_id,
+                )
+            )
+            return int(result.rowcount or 0)
 
 
 @dataclass(frozen=True)
@@ -6290,6 +6556,7 @@ class PollCycleStats:
     """Outcome of a single production poll iteration (for tests/observability)."""
 
     recovery: RecoveryStats | None = None
+    audio_deliveries_settled: int = 0
     processed: int = 0
     failed: int = 0
 
@@ -6312,6 +6579,17 @@ async def run_poll_cycle(
     stats = PollCycleStats()
     if run_recovery:
         stats.recovery = await recover_operator_relay_lifecycle(provider)
+        # Narrow, read-only, and never a send: an inbound audio whose POST
+        # landed while the worker was stopped is settled from the conversation
+        # the attempt recorded. A failure here must not cost the batch below,
+        # which is the only thing that moves new events.
+        try:
+            stats.audio_deliveries_settled = await recover_inbound_audio_deliveries()
+        except Exception as exc:
+            logger.error(
+                "inbound_audio_recovery: pass failed error_type=%s",
+                type(exc).__name__,
+            )
 
     async with SessionLocal() as session:
         async with session.begin():

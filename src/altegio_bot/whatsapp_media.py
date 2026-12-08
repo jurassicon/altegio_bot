@@ -80,15 +80,30 @@ _TRUSTED_MEDIA_DOMAINS: Final[frozenset[str]] = frozenset(
     }
 )
 
-# One absolute wall-clock budget for metadata + download together, enforced as a
-# cancellation boundary. Deliberately small: it is spent with the event row
-# locked, and a slow media fetch must not delay every following event.
-_MEDIA_TOTAL_DEADLINE_SEC: Final[float] = 20.0
+# One absolute wall-clock budget for metadata + download TOGETHER, retry
+# included, enforced as a cancellation boundary. The retry below does not extend
+# it: two attempts share one budget, because the budget is spent with the event
+# row locked and events are processed serially, so a slow media fetch must not
+# be able to delay every following event twice over.
+_MEDIA_TOTAL_DEADLINE_SEC: Final[float] = 24.0
 
 # Per-request network guards, additional to the budget above and never the
-# guarantee.
-_MEDIA_METADATA_TIMEOUT_SEC: Final[float] = 6.0
-_MEDIA_DOWNLOAD_TIMEOUT_SEC: Final[float] = 15.0
+# guarantee. Sized so one whole attempt fits comfortably inside the budget and
+# two attempts can usually both run; when they cannot, the budget wins and the
+# failure is `media_deadline_exceeded`, not a third attempt.
+_MEDIA_METADATA_TIMEOUT_SEC: Final[float] = 5.0
+_MEDIA_DOWNLOAD_TIMEOUT_SEC: Final[float] = 9.0
+
+# One extra attempt, never more. A second safe READ is worth it — a stale signed
+# link and a momentary 503 are both ordinary and both recover immediately — but
+# a third would only spend the budget a customer's recording is waiting on.
+_MEDIA_MAX_ATTEMPTS: Final[int] = 2
+
+# Statuses worth one more try. 404/410 on the DOWNLOAD leg specifically means
+# the short-lived link went stale, and the retry re-reads the metadata with the
+# original media id, so the second attempt carries a fresh link by construction.
+_RETRYABLE_METADATA_STATUSES: Final[frozenset[int]] = frozenset({408, 429})
+_RETRYABLE_DOWNLOAD_STATUSES: Final[frozenset[int]] = frozenset({404, 408, 410, 429})
 
 # Redirect hops allowed on the download leg. Each one is re-checked against the
 # trusted-host rule before it is followed.
@@ -109,10 +124,18 @@ class InboundMediaError(RuntimeError):
     ``reason`` is a stable technical token meant for ``event.error`` and logs.
     It never contains a token, a download URL, a phone number, a webhook body
     or audio — an HTTP status is the most specific thing it carries.
+
+    ``retryable`` says whether ONE more safe read could plausibly succeed: a
+    transport blip, a momentary server error, a stale signed link. It is
+    deliberately false for everything that describes the request rather than the
+    moment — a missing token, an unusable route, an unsupported media type, a
+    file over Meta's ceiling, an untrusted host, an expired budget. Retrying
+    those would spend a customer's recording's time to get the same answer.
     """
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, retryable: bool = False) -> None:
         self.reason = reason
+        self.retryable = retryable
         super().__init__(reason)
 
 
@@ -187,6 +210,79 @@ def safe_audio_filename(media_id: str, mime_type: str) -> str:
     return f"wa-audio-{stem}.{_AUDIO_EXTENSIONS.get(mime_type, 'bin')}"
 
 
+# ---------------------------------------------------------------------------
+# Keeping Meta's signed media URL out of HTTPX's own request log
+# ---------------------------------------------------------------------------
+#
+# HTTPX logs EVERY request at INFO through the "httpx" logger:
+#
+#     HTTP Request: GET <url> "HTTP/1.1 200 OK"
+#
+# and the url comes straight out of `record.args`. For a media download that url
+# is the short-lived link Meta signed: its host, its path and its query are all
+# credential material, and the worker runs at INFO in production, so the whole
+# thing was being written to the application log and archived with it.
+#
+# Raising HTTPX's level in a test hides the record from the TEST, not from
+# production, so the redaction has to live here. The record is rewritten rather
+# than dropped: the method, the HTTP version, the status and the HOST all
+# survive — which is what makes a 401, a 410 or a redirect diagnosable — while
+# the path and the query do not.
+#
+# Only URLs whose host is a trusted Meta media host are touched, so Chatwoot,
+# Altegio and EasyWeek request logs read exactly as they did before.
+_HTTPX_LOGGER_NAME: Final[str] = "httpx"
+
+
+def _redact_media_url(value: object) -> object:
+    """``https://host/<redacted>`` for a Meta media URL, else *value* unchanged."""
+    if isinstance(value, httpx.URL):
+        url = value
+    elif isinstance(value, str) and "://" in value:
+        try:
+            url = httpx.URL(value)
+        except Exception:
+            return value
+    else:
+        return value
+    if not is_trusted_media_host(url.host):
+        return value
+    return f"{url.scheme}://{url.host}/<redacted>"
+
+
+class MediaUrlRedactingFilter(logging.Filter):
+    """Rewrites Meta media URLs out of a log record's interpolation arguments.
+
+    A ``logging.Filter`` is used rather than a formatter because it runs before
+    any handler sees the record, so every destination the deployment configures
+    — stdout, a file, an aggregator — gets the redacted form. It always returns
+    ``True``: nothing is suppressed, only rewritten.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if not isinstance(args, tuple):
+            return True
+        redacted = tuple(_redact_media_url(arg) for arg in args)
+        if redacted != args:
+            record.args = redacted
+        return True
+
+
+def _ensure_httpx_url_redaction() -> None:
+    """Install the redaction on the ``httpx`` logger once per process.
+
+    Idempotent and cheap, and called at the start of every retrieval rather than
+    at import time: a module-level side effect would depend on import order,
+    while this cannot run later than the first media request it protects.
+    """
+    httpx_logger = logging.getLogger(_HTTPX_LOGGER_NAME)
+    for existing in httpx_logger.filters:
+        if isinstance(existing, MediaUrlRedactingFilter):
+            return
+    httpx_logger.addFilter(MediaUrlRedactingFilter())
+
+
 def _auth_headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
@@ -225,10 +321,16 @@ async def _fetch_media_metadata(
             timeout=_MEDIA_METADATA_TIMEOUT_SEC,
         )
     except (httpx.HTTPError, httpx.StreamError) as exc:
-        raise InboundMediaError(f"media_metadata_transport_error:{type(exc).__name__}") from None
+        raise InboundMediaError(
+            f"media_metadata_transport_error:{type(exc).__name__}",
+            retryable=True,
+        ) from None
 
     if res.status_code != 200:
-        raise InboundMediaError(f"media_metadata_http_{res.status_code}")
+        raise InboundMediaError(
+            f"media_metadata_http_{res.status_code}",
+            retryable=res.status_code >= 500 or res.status_code in _RETRYABLE_METADATA_STATUSES,
+        )
 
     try:
         data = res.json()
@@ -270,7 +372,10 @@ async def _download_bytes(http: httpx.AsyncClient, *, token: str, url: str) -> b
                     continue
 
                 if res.status_code != 200:
-                    raise InboundMediaError(f"media_download_http_{res.status_code}")
+                    raise InboundMediaError(
+                        f"media_download_http_{res.status_code}",
+                        retryable=(res.status_code >= 500 or res.status_code in _RETRYABLE_DOWNLOAD_STATUSES),
+                    )
 
                 declared = res.headers.get("content-length")
                 if declared is not None and declared.strip().isdigit() and int(declared) > INBOUND_AUDIO_MAX_BYTES:
@@ -286,12 +391,15 @@ async def _download_bytes(http: httpx.AsyncClient, *, token: str, url: str) -> b
                         raise InboundMediaError("media_too_large")
                     chunks.append(chunk)
                 if total == 0:
-                    raise InboundMediaError("media_download_empty")
+                    raise InboundMediaError("media_download_empty", retryable=True)
                 return b"".join(chunks)
         except InboundMediaError:
             raise
         except (httpx.HTTPError, httpx.StreamError) as exc:
-            raise InboundMediaError(f"media_download_transport_error:{type(exc).__name__}") from None
+            raise InboundMediaError(
+                f"media_download_transport_error:{type(exc).__name__}",
+                retryable=True,
+            ) from None
 
     raise InboundMediaError("media_too_many_redirects")
 
@@ -324,6 +432,8 @@ async def download_inbound_audio(
     if not media or not route:
         raise InboundMediaError("media_request_incomplete")
 
+    _ensure_httpx_url_redaction()
+
     try:
         # One client, closed by its own context manager on success, on failure
         # and on cancellation — so an abandoned download cannot leak a
@@ -331,7 +441,7 @@ async def download_inbound_audio(
         async with httpx.AsyncClient(follow_redirects=False) as http:
             try:
                 async with asyncio.timeout(_MEDIA_TOTAL_DEADLINE_SEC):
-                    audio = await _retrieve_audio(
+                    audio = await _retrieve_audio_with_one_retry(
                         http,
                         token=token,
                         media_id=media,
@@ -355,6 +465,52 @@ async def download_inbound_audio(
         audio.voice,
     )
     return audio
+
+
+async def _retrieve_audio_with_one_retry(
+    http: httpx.AsyncClient,
+    *,
+    token: str,
+    media_id: str,
+    phone_number_id: str,
+    declared_mime_type: object,
+    voice: bool,
+) -> InboundAudio:
+    """One retrieval, plus ONE more attempt when the first failure was a moment.
+
+    Both attempts run inside the caller's single wall-clock budget, and the
+    second one starts from the metadata leg again — so a stale signed link is
+    replaced by a fresh one read with the ORIGINAL media id and
+    ``phone_number_id``, rather than by retrying a URL that has already expired.
+
+    Only :attr:`InboundMediaError.retryable` failures get the second attempt. A
+    missing token, an unusable route, an unsupported media type, a file over
+    Meta's ceiling and an untrusted host all fail on the first one, because the
+    second would be the same request with the same answer.
+
+    An external cancellation is ``asyncio.CancelledError``, which is not an
+    ``InboundMediaError``: it is never caught here and propagates at once.
+    """
+    for attempt in range(1, _MEDIA_MAX_ATTEMPTS + 1):
+        try:
+            return await _retrieve_audio(
+                http,
+                token=token,
+                media_id=media_id,
+                phone_number_id=phone_number_id,
+                declared_mime_type=declared_mime_type,
+                voice=voice,
+            )
+        except InboundMediaError as exc:
+            if attempt >= _MEDIA_MAX_ATTEMPTS or not exc.retryable:
+                raise
+            logger.info(
+                "inbound_media: retrying audio retrieval attempt=%s reason=%s",
+                attempt,
+                exc.reason,
+            )
+    # Unreachable: the loop either returns or raises on its last attempt.
+    raise InboundMediaError("media_retry_exhausted")
 
 
 async def _retrieve_audio(
@@ -396,6 +552,7 @@ __all__ = [
     "SUPPORTED_AUDIO_MIME_TYPES",
     "InboundAudio",
     "InboundMediaError",
+    "MediaUrlRedactingFilter",
     "download_inbound_audio",
     "is_trusted_media_host",
     "normalize_audio_mime_type",

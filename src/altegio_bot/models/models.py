@@ -5514,6 +5514,127 @@ class ChatwootOutboundMirror(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class WhatsAppInboundAudioDelivery(Base):
+    """The single right to create ONE inbound audio message in Chatwoot.
+
+    Why this exists at all
+    ----------------------
+    A customer's voice note has to appear in the operator's conversation exactly
+    once, and three ordinary things conspire against that:
+
+    * Meta redelivers a webhook. The ingress stores the redelivery as a new
+      ``WhatsAppEvent`` with its own ``dedupe_key``, so the event row cannot be
+      the boundary — the wamid has to be;
+    * two deliveries of one wamid can be in flight at the same time, in two
+      worker passes or two processes;
+    * a POST can be delivered and its answer lost, and the process can die
+      before anything is written down.
+
+    So the attempt itself is made durable BEFORE the POST, in a transaction of
+    its own. The unique key is the claim: exactly one caller inserts the row and
+    may create the message, and everybody else is told to reconcile instead.
+
+    Why not a Chatwoot search
+    -------------------------
+    Because asking Chatwoot "is it already there?" cannot answer either
+    question. A bounded page walk of a long conversation runs out of budget, and
+    refusing to deliver then would mean a customer's first recording never
+    arrives in a busy chat. And an empty answer straight after a timed-out POST
+    does not prove Chatwoot created nothing — it may still be committing. The
+    bounded search is kept, but only to reconcile an attempt this table already
+    says was begun.
+
+    Why not ``chatwoot_outbound_mirrors``
+    -------------------------------------
+    That table means "the private note an OUTBOUND bot message became", it is
+    keyed by a scope that stays inert until an operator sets a generation token,
+    and its rows are evidence for a cosmetic reply preview. Reusing it would
+    make a populated value mean two different things — the mistake the mirror
+    registry itself refuses to make with ``outbox_messages.chatwoot_message_id``.
+
+    Lifecycle
+    ---------
+    ``attempt_started_at`` with a NULL ``chatwoot_message_id`` is an attempt
+    whose outcome is unknown. It is settled by whoever proves the message —
+    the caller that got the POST response, or the narrow recovery pass that
+    finds it afterwards in ``chatwoot_conversation_id``. A PROVEN refusal
+    (Chatwoot answered 4xx, so nothing was created) deletes the row instead,
+    which restores the pre-attempt state and lets a later redelivery try again.
+    """
+
+    __tablename__ = "whatsapp_inbound_audio_deliveries"
+
+    __table_args__ = (
+        # THE claim. One inbound audio, one delivery attempt, per Chatwoot
+        # installation+account — the scope in which a conversation id means
+        # anything. Both columns are NOT NULL, so unlike the mirror registry's
+        # nullable scope this key can never be defeated by PostgreSQL treating
+        # two NULLs as distinct: two concurrent claims always collide, and
+        # exactly one of them wins the right to POST.
+        UniqueConstraint(
+            "chatwoot_installation_id",
+            "provider_message_id",
+            name="uq_wa_inbound_audio_delivery_installation_message",
+        ),
+        CheckConstraint("length(provider_message_id) > 0", name="ck_wa_inbound_audio_delivery_wamid_present"),
+        CheckConstraint("length(chatwoot_installation_id) > 0", name="ck_wa_inbound_audio_delivery_scope_present"),
+        # A conversation had to be chosen before the attempt could start; a
+        # claim that named none could not be reconciled against anything.
+        CheckConstraint("chatwoot_conversation_id > 0", name="ck_wa_inbound_audio_delivery_conversation_id"),
+        CheckConstraint(
+            "chatwoot_message_id IS NULL OR chatwoot_message_id > 0",
+            name="ck_wa_inbound_audio_delivery_message_id",
+        ),
+        # Settled and its message are one fact: a settled row with no id could
+        # not be audited, and an id with no time could not be ordered.
+        CheckConstraint(
+            "(chatwoot_message_id IS NULL) = (settled_at IS NULL)",
+            name="ck_wa_inbound_audio_delivery_settled_paired",
+        ),
+        # The recovery pass asks exactly this question: which attempts were
+        # begun and never settled?
+        Index(
+            "ix_wa_inbound_audio_delivery_unsettled",
+            "chatwoot_installation_id",
+            "attempt_started_at",
+            postgresql_where=text("settled_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+
+    # Which Chatwoot installation and account the conversation/message ids below
+    # belong to (``build_chatwoot_installation_id``). Never the API token.
+    chatwoot_installation_id: Mapped[str] = mapped_column(String(200), nullable=False)
+
+    # The exact Meta wamid of the inbound audio message.
+    provider_message_id: Mapped[str] = mapped_column(String(128), nullable=False)
+
+    # The conversation the attempt targeted, frozen when the claim was taken.
+    # A reconciliation must look in the ORIGINAL conversation: re-resolving one
+    # later could pick a different thread and find nothing.
+    chatwoot_conversation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    # Routing provenance, and what a recovery pass rebuilds its client with.
+    # NULL is the legacy single-inbox client, which is a real configuration.
+    chatwoot_inbox_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # The message Chatwoot actually created, once PROVEN — by the POST response
+    # or by a later reconciliation. NULL means the outcome is still unknown.
+    chatwoot_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    attempt_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # A stable technical reason code for the last unsettled outcome, for ops.
+    # Never a token, a URL, a phone number or any message content.
+    last_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
 class EasyWeekVoucherOwnerTest(Base):
     """One-ever isolated gift issuance; not a campaign or customer entitlement."""
 
