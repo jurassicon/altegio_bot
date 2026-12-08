@@ -19,6 +19,7 @@ from altegio_bot.campaigns.runner import recompute_campaign_run_stats
 from altegio_bot.chatwoot_affinity import AffinityOutcome, resolve_tenant_affinity
 from altegio_bot.chatwoot_client import (
     OUTBOUND_MIRROR_MESSAGE_KIND,
+    ChatwootAttachmentError,
     ChatwootClient,
     build_wa_click_to_chat_url,
 )
@@ -104,6 +105,7 @@ from altegio_bot.whatsapp_inbound_commands import (
     first_command_token,
     normalize_command_text,
 )
+from altegio_bot.whatsapp_media import InboundMediaError, download_inbound_audio
 from altegio_bot.whatsapp_window import is_whatsapp_customer_window_open, normalize_phone
 from altegio_bot.workers.promo_lead_handler import (
     handle_promo_command,
@@ -1606,6 +1608,34 @@ def _extract_actions(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 context = msg.get("context")
                 if not isinstance(context, dict):
                     context = {}
+
+                # Inbound audio: a first-class action, like a reaction, and for
+                # the same reason — it has no text at all, so everything below
+                # would read it as an empty message and drop it. That is
+                # literally what used to happen: the event was marked processed
+                # with no Chatwoot message and no conversation, and the
+                # recording was simply never shown to anybody.
+                #
+                # `voice` is NOT required. Meta sets it on a recorded voice note
+                # and omits it for an audio file picked from the gallery; both
+                # are the customer sending audio, and both have to arrive.
+                if msg.get("type") == "audio":
+                    audio = mapping_or_empty(msg.get("audio"))
+                    actions.append(
+                        {
+                            "kind": "audio",
+                            "cmd": None,
+                            "phone_e164": phone,
+                            "phone_number_id": phone_number_id,
+                            "text": "",
+                            "media_id": nonempty_str(audio.get("id")),
+                            "media_mime_type": nonempty_str(audio.get("mime_type")),
+                            "media_voice": audio.get("voice") is True,
+                            "reply_to_provider_message_id": _normalize_reply_context_id(context.get("id")),
+                            "whatsapp_message_id": _normalize_reply_context_id(msg.get("id")),
+                        }
+                    )
+                    continue
 
                 actions.append(
                     {
@@ -3334,6 +3364,136 @@ def _raise_inbound_tenant_route_error(event: WhatsAppEvent, reason: str, *, acti
     raise RuntimeError(safe_error)
 
 
+@dataclass(frozen=True)
+class InboundDestination:
+    """Where ONE inbound Meta message belongs in Chatwoot.
+
+    ``exact_conversation_id`` is a proven prior conversation and bypasses inbox
+    selection entirely; otherwise ``inbox_id`` names the inbox whose
+    conversation is created or reused. ``route`` and ``target`` are carried so
+    the caller can still decide the contact name and any native reply metadata
+    exactly as the text path always has.
+
+    Lifted out of ``_forward_text_to_chatwoot`` so inbound AUDIO is routed by
+    the same code rather than by a second copy of these rules. A second copy is
+    how the General / tenant / affinity / exact-conversation / one-inbox
+    semantics would eventually disagree between two kinds of message from the
+    same customer — and disagreeing means showing a conversation in an inbox
+    the operator is not looking at, or in the wrong salon's.
+    """
+
+    inbox_id: int | None
+    exact_conversation_id: int | None
+    route: ChatwootRoute
+    target: ReplyContextTarget | None
+
+
+async def _resolve_inbound_destination(
+    session: AsyncSession,
+    event: WhatsAppEvent,
+    *,
+    phone_e164: str,
+    reply_to_provider_message_id: str | None,
+    action: str,
+) -> InboundDestination:
+    """Resolve the inbox/conversation an inbound customer message is shown in.
+
+    Behaviour is the text path's own, unchanged. ``action`` only labels the
+    routing-refusal reason an operator reads, so a blocked audio and a blocked
+    reply are distinguishable in the log without changing either verdict.
+    """
+    target: ReplyContextTarget | None = None
+    inbox_id: int | None = None
+    exact_conversation_id: int | None = None
+    destination_route = ChatwootRoute.GENERAL
+    if reply_to_provider_message_id:
+        # Resolve and prove tenant identity before a Chatwoot client exists or a
+        # conversation is selected. Unknown targets intentionally stay General.
+        target = await _get_reply_context_target(
+            session,
+            reply_to_provider_message_id,
+            phone_e164=phone_e164,
+        )
+        if target is not None:
+            if target.exact_conversation:
+                if target.tenant_error is not None:
+                    _raise_inbound_tenant_route_error(event, target.tenant_error, action=action)
+                exact_conversation_id = optional_chatwoot_id(target.chatwoot_conversation_id)
+                exact_message_id = optional_chatwoot_id(target.chatwoot_message_id)
+                if exact_conversation_id in (None, 0) or exact_message_id in (None, 0):
+                    _raise_inbound_tenant_route_error(
+                        event,
+                        "invalid_prior_inbound_conversation",
+                        action=action,
+                    )
+            else:
+                destination_route = target.chatwoot_route
+                inbox_id, routing_error = _inbound_target_inbox(
+                    chatwoot_route=target.chatwoot_route,
+                    tenant_provider=target.tenant_provider,
+                    company_id=target.company_id,
+                    tenant_error=target.tenant_error,
+                )
+                if routing_error is not None:
+                    _raise_inbound_tenant_route_error(event, routing_error, action=action)
+
+    if _inbound_mode_forces_general():
+        # One-inbox display rollback: drop any branch destination and any
+        # cross-inbox conversation, so nothing is shown in — or threaded into —
+        # an inbox the operator is not looking at.
+        inbox_id = None
+        exact_conversation_id = None
+        destination_route = ChatwootRoute.GENERAL
+    elif exact_conversation_id is None and inbox_id is None:
+        affinity_inbox, affinity_route, affinity_error = await _inbound_affinity_inbox(session, phone_e164)
+        if affinity_error is not None:
+            _raise_inbound_tenant_route_error(event, affinity_error, action=action)
+        if affinity_inbox is not None:
+            inbox_id = affinity_inbox
+            destination_route = affinity_route
+
+    if exact_conversation_id is None and inbox_id is None:
+        inbox_id, routing_error = _inbound_general_inbox()
+        if routing_error is not None:
+            _raise_inbound_tenant_route_error(event, routing_error, action=action)
+
+    return InboundDestination(
+        inbox_id=inbox_id,
+        exact_conversation_id=exact_conversation_id,
+        route=destination_route,
+        target=target,
+    )
+
+
+async def _resolve_inbound_contact_name(
+    session: AsyncSession,
+    destination: InboundDestination,
+    *,
+    phone_e164: str,
+) -> str | None:
+    """The contact name a NEW tenant-inbox conversation is created with.
+
+    Only for a tenant destination that still has to resolve its conversation:
+    an exact prior conversation already exists and is never renamed, and a
+    General conversation is deliberately left without a branch's client name.
+    """
+    if destination.exact_conversation_id is not None or destination.route is not ChatwootRoute.TENANT:
+        return None
+    stmt = (
+        select(Client.display_name)
+        .where(Client.phone_e164.in_(_phone_variants(phone_e164)))
+        .where(Client.display_name.is_not(None))
+        .limit(1)
+    )
+    target = destination.target
+    if target is not None:
+        stmt = stmt.where(
+            Client.provider == target.tenant_provider,
+            Client.company_id == target.company_id,
+        )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
 async def _forward_text_to_chatwoot(
     session: AsyncSession,
     event: WhatsAppEvent,
@@ -3359,77 +3519,17 @@ async def _forward_text_to_chatwoot(
     in ``forwarded_chatwoot_conversation_id`` — never in
     ``chatwoot_conversation_id``, which stays a Chatwoot-origin source marker.
     """
-    target: ReplyContextTarget | None = None
-    inbox_id: int | None = None
-    exact_conversation_id: int | None = None
-    destination_route = ChatwootRoute.GENERAL
-    if reply_to_provider_message_id:
-        # Resolve and prove tenant identity before a Chatwoot client exists or a
-        # conversation is selected. Unknown targets intentionally stay General.
-        target = await _get_reply_context_target(
-            session,
-            reply_to_provider_message_id,
-            phone_e164=phone_e164,
-        )
-        if target is not None:
-            if target.exact_conversation:
-                if target.tenant_error is not None:
-                    _raise_inbound_tenant_route_error(event, target.tenant_error, action="reply")
-                exact_conversation_id = optional_chatwoot_id(target.chatwoot_conversation_id)
-                exact_message_id = optional_chatwoot_id(target.chatwoot_message_id)
-                if exact_conversation_id in (None, 0) or exact_message_id in (None, 0):
-                    _raise_inbound_tenant_route_error(
-                        event,
-                        "invalid_prior_inbound_conversation",
-                        action="reply",
-                    )
-            else:
-                destination_route = target.chatwoot_route
-                inbox_id, routing_error = _inbound_target_inbox(
-                    chatwoot_route=target.chatwoot_route,
-                    tenant_provider=target.tenant_provider,
-                    company_id=target.company_id,
-                    tenant_error=target.tenant_error,
-                )
-                if routing_error is not None:
-                    _raise_inbound_tenant_route_error(event, routing_error, action="reply")
-
-    if _inbound_mode_forces_general():
-        # One-inbox display rollback: drop any branch destination and any
-        # cross-inbox conversation, so nothing is shown in — or threaded into —
-        # an inbox the operator is not looking at.
-        inbox_id = None
-        exact_conversation_id = None
-        destination_route = ChatwootRoute.GENERAL
-    elif exact_conversation_id is None and inbox_id is None:
-        affinity_inbox, affinity_route, affinity_error = await _inbound_affinity_inbox(session, phone_e164)
-        if affinity_error is not None:
-            _raise_inbound_tenant_route_error(event, affinity_error, action="reply")
-        if affinity_inbox is not None:
-            inbox_id = affinity_inbox
-            destination_route = affinity_route
-
-    if exact_conversation_id is None and inbox_id is None:
-        inbox_id, routing_error = _inbound_general_inbox()
-        if routing_error is not None:
-            _raise_inbound_tenant_route_error(event, routing_error, action="reply")
-
-    client_name: str | None = None
-    if exact_conversation_id is None and destination_route is ChatwootRoute.TENANT:
-        variants = _phone_variants(phone_e164)
-        stmt = (
-            select(Client.display_name)
-            .where(Client.phone_e164.in_(variants))
-            .where(Client.display_name.is_not(None))
-            .limit(1)
-        )
-        if target is not None:
-            stmt = stmt.where(
-                Client.provider == target.tenant_provider,
-                Client.company_id == target.company_id,
-            )
-        res = await session.execute(stmt)
-        client_name = res.scalar_one_or_none()
+    destination = await _resolve_inbound_destination(
+        session,
+        event,
+        phone_e164=phone_e164,
+        reply_to_provider_message_id=reply_to_provider_message_id,
+        action="reply",
+    )
+    target = destination.target
+    inbox_id = destination.inbox_id
+    exact_conversation_id = destination.exact_conversation_id
+    client_name = await _resolve_inbound_contact_name(session, destination, phone_e164=phone_e164)
 
     cw = ChatwootClient(inbox_id=inbox_id) if inbox_id is not None else ChatwootClient()
     try:
@@ -3532,6 +3632,290 @@ async def _forward_text_to_chatwoot(
         safe_log_value(message_id, limit=32),
         content_attributes is not None,
     )
+
+
+def _raise_inbound_audio_error(
+    event: WhatsAppEvent,
+    reason: str,
+    *,
+    conversation_id: int | None = None,
+) -> None:
+    """Persist a stable technical reason, then fail the event closed.
+
+    The reason is the diagnosable state. It names WHY the recording did not
+    land and, when one was already chosen, WHICH Chatwoot conversation to look
+    in — and nothing else: no access token, no Meta download URL, no phone
+    number, no webhook body, no byte of audio, no Chatwoot response body.
+
+    Failing closed is the point. ``process_one_event`` commits this event as
+    ``failed``, and a failed event is not picked up again by ``lock_next_batch``
+    or by the stale-``processing`` recovery, so an indeterminate attachment POST
+    can never be repeated blindly by the worker loop. Re-examining it is an
+    explicit operator action, and by then the reconciliation below will answer
+    the duplicate question for itself.
+    """
+    detail = reason if conversation_id is None else f"{reason} conversation_id={conversation_id}"
+    safe_error = f"inbound audio failed: {detail}"
+    event.error = safe_error
+    logger.warning(
+        "chatwoot: inbound audio blocked event_id=%s reason=%s conversation_id=%s",
+        event.id,
+        reason,
+        safe_log_value(conversation_id, limit=32),
+    )
+    raise RuntimeError(safe_error) from None
+
+
+async def _prior_forwarded_inbound_ids(
+    session: AsyncSession,
+    event: WhatsAppEvent,
+    *,
+    wamid: str,
+    phone_e164: str,
+) -> tuple[int, int] | None:
+    """The Chatwoot message/conversation a PREVIOUS envelope of this wamid became.
+
+    The event row cannot be the deduplication boundary for a recording. Meta
+    may redeliver the same message inside a different webhook envelope, and the
+    ingress stores that as a NEW event with a ``dedupe_key`` of its own — so the
+    only thing that identifies the message across envelopes is its wamid.
+
+    Scoped to the sender's phone as defense-in-depth, exactly like the reply
+    context lookup, so a malformed or spoofed id cannot resolve to another
+    client's conversation. Only a COMPLETE pair is evidence; an incomplete row
+    is an earlier attempt that did not land and proves nothing. Two distinct
+    complete pairs are refused rather than chosen between.
+    """
+    stmt = (
+        select(WhatsAppEvent)
+        .where(WhatsAppEvent.whatsapp_message_id == wamid)
+        .where(WhatsAppEvent.dedupe_key.like("wa:%"))
+        .order_by(WhatsAppEvent.received_at.desc(), WhatsAppEvent.id.desc())
+        .limit(20)
+    )
+    if event.id is not None:
+        stmt = stmt.where(WhatsAppEvent.id != event.id)
+
+    pairs: set[tuple[int, int]] = set()
+    for candidate in (await session.execute(stmt)).scalars().all():
+        candidate_payload = candidate.payload or {}
+        if not isinstance(candidate_payload, dict):
+            continue
+        if not _payload_message_from_matches_phone(candidate_payload, phone_e164):
+            continue
+        message_id = optional_chatwoot_id(candidate.chatwoot_message_id)
+        conversation_id = optional_chatwoot_id(candidate.forwarded_chatwoot_conversation_id)
+        if message_id in (None, 0) or conversation_id in (None, 0):
+            continue
+        pairs.add((int(message_id), int(conversation_id)))
+
+    if not pairs:
+        return None
+    if len(pairs) > 1:
+        _raise_inbound_audio_error(event, "ambiguous_prior_forwarded_message")
+    return next(iter(pairs))
+
+
+async def _forward_audio_to_chatwoot(
+    session: AsyncSession,
+    event: WhatsAppEvent,
+    *,
+    phone_e164: str,
+    phone_number_id: object,
+    media_id: object,
+    media_mime_type: object,
+    media_voice: bool,
+    reply_to_provider_message_id: str | None,
+    whatsapp_message_id: str | None,
+) -> int | None:
+    """Deliver ONE inbound WhatsApp audio into the operator's conversation.
+
+    Inbound-only. Nothing is ever sent back to WhatsApp from here, no command
+    is executed and no acknowledgement is produced: a customer sending a voice
+    note is not a customer sending a word.
+
+    The order of the steps is the design, because each one answers a different
+    repeat:
+
+    1. **This event, already settled.** A complete pair on the row means an
+       earlier run of the same event finished. Adopt it; make no request.
+    2. **Another envelope of the same wamid.** A redelivery arrives as a new
+       event row, so the wamid is the boundary. Adopt the pair that landed.
+    3. **The conversation already holds it.** Asked of Chatwoot BEFORE the
+       POST, which is what covers the case this cannot be told apart from
+       locally: Chatwoot accepted the attachment and the answer was lost, so
+       nothing was ever written down here. ``source_id`` alone is not a
+       uniqueness constraint on an API inbox, so the match also requires the
+       conversation, the direction and an actual audio attachment.
+    4. **Download, then create.** The download is reached only once the message
+       is proven absent, which is exactly how a repeated DOWNLOAD and a
+       repeated MESSAGE are kept apart: fetching the media again is a harmless
+       idempotent read from Meta, while creating the message again would be a
+       second recording in the operator's conversation.
+    5. **An unknown POST outcome is reconciled, never retried.** A 4xx is a
+       proven refusal. A timeout, a transport error, a 5xx or a success body
+       with no usable id leave the question open: the conversation is asked
+       again, and if it still cannot answer, the event fails with a diagnosable
+       reason and no second POST.
+
+    ``chatwoot_message_id`` and ``forwarded_chatwoot_conversation_id`` are
+    written only after delivery is CONFIRMED, and
+    ``chatwoot_conversation_id`` is left alone — it means "this event came from
+    Chatwoot", and populating it here would make a Meta-origin recording look
+    like a mirror of our own message.
+    """
+    wamid = _normalize_reply_context_id(whatsapp_message_id)
+    if wamid is None:
+        _raise_inbound_audio_error(event, "missing_inbound_message_id")
+    media = nonempty_str(media_id)
+    if media is None:
+        _raise_inbound_audio_error(event, "missing_media_id")
+    route_phone_number_id = nonempty_str(phone_number_id)
+    if route_phone_number_id is None:
+        # The media endpoint is scoped to the business number the message
+        # actually arrived on. Without it there is nothing to scope the read to,
+        # and guessing one from configuration could read another number's media.
+        _raise_inbound_audio_error(event, "missing_route_phone_number_id")
+
+    settled_message_id = optional_chatwoot_id(event.chatwoot_message_id)
+    settled_conversation_id = optional_chatwoot_id(event.forwarded_chatwoot_conversation_id)
+    if settled_message_id not in (None, 0) and settled_conversation_id not in (None, 0):
+        event.error = None
+        logger.info(
+            "inbound_audio: event already settled event_id=%s conversation_id=%s message_id=%s",
+            event.id,
+            safe_log_value(settled_conversation_id, limit=32),
+            safe_log_value(settled_message_id, limit=32),
+        )
+        return settled_message_id
+
+    prior = await _prior_forwarded_inbound_ids(session, event, wamid=wamid, phone_e164=phone_e164)
+    if prior is not None:
+        prior_message_id, prior_conversation_id = prior
+        event.forwarded_chatwoot_conversation_id = prior_conversation_id
+        event.chatwoot_message_id = prior_message_id
+        event.error = None
+        logger.info(
+            "inbound_audio: wamid already delivered by another envelope event_id=%s conversation_id=%s message_id=%s",
+            event.id,
+            safe_log_value(prior_conversation_id, limit=32),
+            safe_log_value(prior_message_id, limit=32),
+        )
+        return prior_message_id
+
+    destination = await _resolve_inbound_destination(
+        session,
+        event,
+        phone_e164=phone_e164,
+        reply_to_provider_message_id=reply_to_provider_message_id,
+        action="audio",
+    )
+    client_name = await _resolve_inbound_contact_name(session, destination, phone_e164=phone_e164)
+
+    cw = ChatwootClient(inbox_id=destination.inbox_id) if destination.inbox_id is not None else ChatwootClient()
+    try:
+        if destination.exact_conversation_id is not None:
+            conversation_id = destination.exact_conversation_id
+        else:
+            try:
+                conversation_id = await cw.get_or_create_incoming_conversation(
+                    phone_e164,
+                    contact_name=client_name,
+                )
+            except Exception as exc:
+                _raise_inbound_audio_error(event, f"conversation_unresolved:{type(exc).__name__}")
+
+        existing = await cw.find_incoming_audio_message(conversation_id, wamid)
+        if existing.message_id is not None:
+            event.forwarded_chatwoot_conversation_id = conversation_id
+            event.chatwoot_message_id = existing.message_id
+            event.error = None
+            logger.info(
+                "inbound_audio: already present in Chatwoot event_id=%s conversation_id=%s message_id=%s",
+                event.id,
+                safe_log_value(conversation_id, limit=32),
+                safe_log_value(existing.message_id, limit=32),
+            )
+            return existing.message_id
+        if not existing.conclusive:
+            # The scan could not answer. Posting now could duplicate a
+            # recording the operator can already play, and an unprovable
+            # absence is not an absence.
+            _raise_inbound_audio_error(
+                event,
+                f"duplicate_check_inconclusive:{existing.reason}",
+                conversation_id=conversation_id,
+            )
+
+        try:
+            audio = await download_inbound_audio(
+                media_id=media,
+                phone_number_id=route_phone_number_id,
+                declared_mime_type=media_mime_type,
+                voice=media_voice,
+            )
+        except InboundMediaError as exc:
+            _raise_inbound_audio_error(event, exc.reason, conversation_id=conversation_id)
+
+        try:
+            message_id = await cw.send_incoming_attachment(
+                conversation_id,
+                attachment=audio.content,
+                filename=audio.filename,
+                mime_type=audio.mime_type,
+                source_id=wamid,
+            )
+        except ChatwootAttachmentError as exc:
+            if not exc.outcome_unknown:
+                _raise_inbound_audio_error(
+                    event,
+                    f"attachment_refused:{exc.reason}",
+                    conversation_id=conversation_id,
+                )
+            settlement = await cw.find_incoming_audio_message(conversation_id, wamid)
+            if settlement.message_id is not None:
+                event.forwarded_chatwoot_conversation_id = conversation_id
+                event.chatwoot_message_id = settlement.message_id
+                event.error = None
+                logger.warning(
+                    "inbound_audio: POST outcome unknown but attachment reconciled event_id=%s "
+                    "conversation_id=%s message_id=%s reason=%s",
+                    event.id,
+                    safe_log_value(conversation_id, limit=32),
+                    safe_log_value(settlement.message_id, limit=32),
+                    exc.reason,
+                )
+                return settlement.message_id
+            if settlement.conclusive:
+                # Proven absent: the POST genuinely created nothing.
+                _raise_inbound_audio_error(
+                    event,
+                    f"attachment_not_created:{exc.reason}",
+                    conversation_id=conversation_id,
+                )
+            _raise_inbound_audio_error(
+                event,
+                f"attachment_outcome_unknown:{exc.reason}",
+                conversation_id=conversation_id,
+            )
+    finally:
+        await cw.aclose()
+
+    event.forwarded_chatwoot_conversation_id = conversation_id
+    event.chatwoot_message_id = message_id
+    event.error = None
+    # Technical ids, the proven media type and the byte count only — never the
+    # media id, the download URL, the phone number or the audio itself.
+    logger.info(
+        "inbound_audio: forwarded to Chatwoot event_id=%s conversation_id=%s message_id=%s mime=%s bytes=%s voice=%s",
+        event.id,
+        safe_log_value(conversation_id, limit=32),
+        safe_log_value(message_id, limit=32),
+        audio.mime_type,
+        audio.size_bytes,
+        audio.voice,
+    )
+    return message_id
 
 
 @dataclass(frozen=True)
@@ -5575,6 +5959,33 @@ async def handle_event(
             phone_e164=phone_e164,
             reaction_emoji=action.get("reaction_emoji"),
             reaction_target_provider_message_id=action.get("reaction_target_provider_message_id"),
+            whatsapp_message_id=action.get("whatsapp_message_id"),
+        )
+        return
+
+    # Inbound audio: delivered to Chatwoot and nothing else. Before the
+    # text/command branches for the same reason the reaction is — a recording
+    # carries no text, so every one of them would read it as an empty message
+    # and the audio would be dropped. Nothing is ever sent back to the customer
+    # and no command can be triggered by a voice note.
+    if action.get("kind") == "audio":
+        if chatwoot_origin:
+            logger.info(
+                "Skipping Chatwoot delivery for chatwoot-origin audio event id=%s dedupe_key=%s",
+                event.id,
+                safe_log_value(event.dedupe_key, limit=128),
+            )
+            event.error = None
+            return
+        await _forward_audio_to_chatwoot(
+            session,
+            event,
+            phone_e164=phone_e164,
+            phone_number_id=phone_number_id,
+            media_id=action.get("media_id"),
+            media_mime_type=action.get("media_mime_type"),
+            media_voice=action.get("media_voice") is True,
+            reply_to_provider_message_id=reply_to_provider_message_id,
             whatsapp_message_id=action.get("whatsapp_message_id"),
         )
         return

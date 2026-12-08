@@ -43,6 +43,18 @@ WA_CLICK_TO_CHAT_MAX_URL_CHARS = 2000
 
 # Chatwoot returns message_type either as its numeric enum or as a string.
 _OUTGOING_MESSAGE_TYPES: frozenset[object] = frozenset({1, "outgoing"})
+_INCOMING_MESSAGE_TYPES: frozenset[object] = frozenset({0, "incoming"})
+
+# An attachment's `file_type`, in both shapes the Chatwoot API has used: the
+# serializer's string and the raw enum ordinal.
+_AUDIO_ATTACHMENT_FILE_TYPES: frozenset[object] = frozenset({1, "audio"})
+
+# Bounds for the inbound-attachment reconciliation scan. Smaller than the mirror
+# note budget on purpose: it answers "did MY last POST land?", and the message it
+# looks for would be among the newest in the conversation — the first page — so a
+# deeper walk could only cost latency under a held event lock.
+_INBOUND_ATTACHMENT_MAX_PAGES = 3
+_INBOUND_ATTACHMENT_TOTAL_DEADLINE_SEC = 5.0
 
 # Chatwoot (4.17) serves a conversation's messages one page at a time and pages
 # backwards through ``before=<message id>``. Its query filters ``id < before``,
@@ -342,6 +354,102 @@ def _mirror_note_message_id(
     if attributes.get("altegio_bot_message_kind") != OUTBOUND_MIRROR_MESSAGE_KIND:
         return None
     if attributes.get("whatsapp_provider_message_id") != provider_message_id:
+        return None
+    return _message_id(message)
+
+
+@dataclass(frozen=True)
+class IncomingAudioLookup:
+    """What one bounded reconciliation scan proved about an inbound wamid.
+
+    The three outcomes are deliberately distinct, because the caller must do
+    something different with each:
+
+    * ``message_id`` set — the message EXISTS in that conversation. Adopt its
+      id; never post again.
+    * ``message_id is None`` and ``conclusive`` — the walked history is proven
+      to end without it, so it was never created and posting is safe.
+    * ``message_id is None`` and not ``conclusive`` — the scan could not answer
+      (transport, status, malformed body, ambiguity, budget, deadline). This is
+      NOT "absent": treating it as absent is exactly how a lost POST response
+      turns into a second attachment in the operator's conversation.
+    """
+
+    message_id: int | None
+    conclusive: bool
+    reason: str
+
+
+class ChatwootAttachmentError(RuntimeError):
+    """A failed attachment POST, and whether its outcome is actually known.
+
+    ``outcome_unknown`` is the whole point of this type. A 4xx is a refusal:
+    Chatwoot did not create the message, and the caller may report a clean
+    failure. A transport error, a timeout, a 5xx or a success body with no
+    usable id all leave the question open — Chatwoot may well hold the
+    attachment — so the caller must reconcile instead of retrying blind.
+    """
+
+    def __init__(self, reason: str, *, outcome_unknown: bool) -> None:
+        self.reason = reason
+        self.outcome_unknown = outcome_unknown
+        super().__init__(reason)
+
+
+def _attachments_of(message: Any) -> list[Any]:
+    if not isinstance(message, dict):
+        return []
+    attachments = message.get("attachments")
+    return attachments if isinstance(attachments, list) else []
+
+
+def _has_audio_attachment(message: Any) -> bool:
+    """Whether *message* carries at least one audio attachment."""
+    return any(
+        isinstance(attachment, dict) and attachment.get("file_type") in _AUDIO_ATTACHMENT_FILE_TYPES
+        for attachment in _attachments_of(message)
+    )
+
+
+def _incoming_audio_message_id(
+    message: Any,
+    *,
+    conversation_id: int,
+    source_id: str,
+) -> int | None:
+    """The id of *message* when it is OUR inbound audio, else ``None``.
+
+    Every condition has to hold at once, and none of them is a heuristic:
+
+    * the message's own ``conversation_id`` does not contradict the destination
+      — the page was already fetched BY that conversation, so this is
+      defense-in-depth, and an absent field (older serializers omit it) is
+      treated the same way the mirror-note matcher treats it: it disproves
+      nothing, while a DIFFERENT value disqualifies the candidate outright;
+    * ``message_type`` is incoming — an outgoing message or a private note is
+      not the customer's audio. ``False`` is excluded explicitly, because it is
+      an ``int`` in Python and would otherwise compare equal to the incoming
+      enum value ``0``;
+    * ``source_id`` equals the Meta wamid EXACTLY. ``source_id`` is what makes
+      the match possible, but on an API inbox it is not enforced to be unique,
+      which is why it is one condition here rather than the whole test;
+    * the message actually carries an audio attachment, so a text message that
+      happens to share the ``source_id`` is not mistaken for the recording;
+    * the id is a positive integer, because an unusable id is not an answer.
+
+    Nothing is matched by body text, position, ``created_at`` or time proximity.
+    """
+    if not isinstance(message, dict):
+        return None
+    own_conversation_id = message.get("conversation_id")
+    if own_conversation_id is not None and own_conversation_id != conversation_id:
+        return None
+    message_type = message.get("message_type")
+    if isinstance(message_type, bool) or message_type not in _INCOMING_MESSAGE_TYPES:
+        return None
+    if not isinstance(message.get("source_id"), str) or message.get("source_id") != source_id:
+        return None
+    if not _has_audio_attachment(message):
         return None
     return _message_id(message)
 
@@ -941,6 +1049,7 @@ class ChatwootClient:
         *,
         before: int | None,
         timeout: float,
+        scan_label: str = "mirror note",
     ) -> list[Any] | None:
         """One page of a conversation's messages, or None when unusable.
 
@@ -960,7 +1069,8 @@ class ChatwootClient:
             res = await self._client.get(url, headers=self._headers(), params=params, timeout=timeout)
         except Exception as exc:
             logger.debug(
-                "chatwoot: mirror note page conversation_id=%s paged=%s reason=transport_error error_type=%s",
+                "chatwoot: %s page conversation_id=%s paged=%s reason=transport_error error_type=%s",
+                scan_label,
                 conversation_id,
                 before is not None,
                 type(exc).__name__,
@@ -968,7 +1078,8 @@ class ChatwootClient:
             return None
         if res.status_code != 200:
             logger.debug(
-                "chatwoot: mirror note page conversation_id=%s paged=%s reason=http_status status=%s",
+                "chatwoot: %s page conversation_id=%s paged=%s reason=http_status status=%s",
+                scan_label,
                 conversation_id,
                 before is not None,
                 res.status_code,
@@ -978,7 +1089,8 @@ class ChatwootClient:
             data = res.json()
         except ValueError:
             logger.debug(
-                "chatwoot: mirror note page conversation_id=%s paged=%s reason=malformed_json",
+                "chatwoot: %s page conversation_id=%s paged=%s reason=malformed_json",
+                scan_label,
                 conversation_id,
                 before is not None,
             )
@@ -986,7 +1098,8 @@ class ChatwootClient:
         messages = _parse_conversation_messages(data)
         if messages is None:
             logger.debug(
-                "chatwoot: mirror note page conversation_id=%s paged=%s reason=malformed_payload",
+                "chatwoot: %s page conversation_id=%s paged=%s reason=malformed_payload",
+                scan_label,
                 conversation_id,
                 before is not None,
             )
@@ -1219,6 +1332,230 @@ class ChatwootClient:
                     scanned,
                 )
                 return None
+            cursor = next_cursor
+
+    def _multipart_headers(self) -> dict[str, str]:
+        """Auth headers WITHOUT a Content-Type.
+
+        The ordinary :meth:`_headers` pins ``application/json``, which would
+        make a multipart body unparseable. The boundary belongs to the HTTP
+        client — it is generated per request together with the body it
+        describes, and composing one here would be a second source of truth for
+        the same string.
+        """
+        headers = {"api_access_token": self._api_token}
+        if self._forwarded_proto:
+            headers["X-Forwarded-Proto"] = self._forwarded_proto
+        return headers
+
+    async def send_incoming_attachment(
+        self,
+        conversation_id: int,
+        *,
+        attachment: bytes,
+        filename: str,
+        mime_type: str,
+        source_id: str,
+        content: str = "",
+    ) -> int:
+        """Create ONE incoming message carrying one file attachment.
+
+        ``multipart/form-data``, because Chatwoot takes an attachment only as an
+        uploaded file — there is no JSON field for bytes. The JSON path of
+        :meth:`send_message` is untouched and still serves every text message.
+
+        ``private`` is omitted, not sent as ``False``: Chatwoot answers 422 when
+        an incoming message carries that field at all, which is the same rule
+        :meth:`send_message` already follows for ``message_type="incoming"``.
+
+        ``source_id`` is the Meta wamid. It is what makes a later
+        reconciliation possible, and it is NOT relied upon as a uniqueness
+        constraint — an API inbox does not enforce one, so the duplicate
+        question is answered by :meth:`find_incoming_audio_message`.
+
+        Raises :class:`ChatwootAttachmentError`, which states whether the
+        outcome is actually known. The response body is never logged: it echoes
+        the message and the contact's details.
+        """
+        url = self._api(f"/conversations/{conversation_id}/messages")
+        data: dict[str, str] = {
+            "message_type": "incoming",
+            "source_id": source_id,
+        }
+        if content:
+            data["content"] = content
+        files = [("attachments[]", (filename, attachment, mime_type))]
+
+        try:
+            res = await self._client.post(
+                url,
+                headers=self._multipart_headers(),
+                data=data,
+                files=files,
+            )
+        except Exception as exc:
+            # The request may have been fully delivered and the answer lost, so
+            # the outcome is open.
+            logger.warning(
+                "chatwoot: incoming attachment transport error conversation_id=%s error_type=%s",
+                conversation_id,
+                type(exc).__name__,
+            )
+            raise ChatwootAttachmentError(
+                f"transport_error:{type(exc).__name__}",
+                outcome_unknown=True,
+            ) from None
+
+        if res.status_code >= 500:
+            logger.warning(
+                "chatwoot: incoming attachment server error conversation_id=%s status=%s",
+                conversation_id,
+                res.status_code,
+            )
+            raise ChatwootAttachmentError(f"http_{res.status_code}", outcome_unknown=True)
+        if res.status_code >= 400:
+            # A refusal. Chatwoot did not create the message, so this is a
+            # clean failure and nothing has to be reconciled.
+            logger.warning(
+                "chatwoot: incoming attachment refused conversation_id=%s status=%s",
+                conversation_id,
+                res.status_code,
+            )
+            raise ChatwootAttachmentError(f"http_{res.status_code}", outcome_unknown=False)
+
+        try:
+            payload = res.json()
+        except ValueError:
+            raise ChatwootAttachmentError("malformed_json", outcome_unknown=True) from None
+        message_id = _positive_chatwoot_id(payload.get("id")) if isinstance(payload, dict) else None
+        if message_id is None:
+            # Accepted, but we cannot name what it created. The attachment may
+            # well be in the conversation already.
+            raise ChatwootAttachmentError("missing_message_id", outcome_unknown=True)
+        return message_id
+
+    async def find_incoming_audio_message(
+        self,
+        conversation_id: int,
+        source_id: str,
+    ) -> IncomingAudioLookup:
+        """Has an inbound audio with this ``source_id`` already landed here?
+
+        The reconciliation that makes an attachment POST safe to repeat — or,
+        more precisely, the one that makes a blind repeat unnecessary. It is
+        asked BEFORE the POST, so a redelivered webhook or a resumed event
+        never creates a second recording, and again AFTER a POST whose outcome
+        is unknown.
+
+        Bounded exactly like the mirror-note scan and for the same reason: it
+        runs inline while the ``WhatsAppEvent`` row is locked and events are
+        processed serially. One absolute wall-clock deadline is enforced with
+        ``asyncio.timeout`` as a real cancellation boundary and re-checked after
+        every await, so a late answer is never accepted as evidence; the page
+        budget bounds how deep the walk may go.
+
+        Never returns a guess. Every failure mode comes back as an INCONCLUSIVE
+        result with its own reason code, and the caller is required to treat
+        that differently from a proven absence.
+        """
+        deadline = _monotonic() + _INBOUND_ATTACHMENT_TOTAL_DEADLINE_SEC
+        try:
+            async with asyncio.timeout(_INBOUND_ATTACHMENT_TOTAL_DEADLINE_SEC):
+                return await self._scan_for_incoming_audio(
+                    conversation_id,
+                    source_id,
+                    deadline=deadline,
+                )
+        except TimeoutError:
+            return IncomingAudioLookup(message_id=None, conclusive=False, reason="deadline_cancelled")
+
+    async def _scan_for_incoming_audio(
+        self,
+        conversation_id: int,
+        source_id: str,
+        *,
+        deadline: float,
+    ) -> IncomingAudioLookup:
+        """Walk the conversation for one inbound audio. See the caller."""
+        matches: set[int] = set()
+        cursor: int | None = None
+        pages = 0
+        scanned = 0
+
+        def inconclusive(reason: str) -> IncomingAudioLookup:
+            logger.debug(
+                "chatwoot: inbound audio lookup inconclusive conversation_id=%s reason=%s pages=%s messages=%s",
+                conversation_id,
+                reason,
+                pages,
+                scanned,
+            )
+            return IncomingAudioLookup(message_id=None, conclusive=False, reason=reason)
+
+        while True:
+            remaining = deadline - _monotonic()
+            if remaining <= 0:
+                return inconclusive("deadline_exceeded")
+
+            page = await self._conversation_messages_page(
+                conversation_id,
+                before=cursor,
+                timeout=min(_MIRROR_NOTE_PAGE_TIMEOUT_SEC, remaining),
+                scan_label="inbound audio",
+            )
+
+            # Re-checked after the await and before the page is read, for the
+            # same reason the mirror scan does it: an HTTPX timeout bounds
+            # network stages, not the wall-clock time this coroutine spent.
+            if deadline - _monotonic() <= 0:
+                return inconclusive("deadline_exceeded_after_response")
+
+            if page is None:
+                # Transport error, non-200, or a body that is not a messages
+                # payload. A malformed page is never read as "no more messages".
+                return inconclusive("page_unusable")
+            pages += 1
+            scanned += len(page)
+            for message in page:
+                candidate = _incoming_audio_message_id(
+                    message,
+                    conversation_id=conversation_id,
+                    source_id=source_id,
+                )
+                if candidate is not None:
+                    matches.add(candidate)
+
+            if len(matches) > 1:
+                # Two different messages claim the same wamid. Adopting either
+                # would assert something nobody proved, and posting again would
+                # make it three.
+                return inconclusive("ambiguous_matches")
+            if matches:
+                logger.info(
+                    "chatwoot: inbound audio already present conversation_id=%s pages=%s",
+                    conversation_id,
+                    pages,
+                )
+                return IncomingAudioLookup(
+                    message_id=next(iter(matches)),
+                    conclusive=True,
+                    reason="found",
+                )
+
+            if len(page) < _MIRROR_NOTE_PAGE_SIZE:
+                # A short or empty page proves the walked history ends here,
+                # and the message is not in it. This is the one outcome that
+                # licenses a POST.
+                return IncomingAudioLookup(message_id=None, conclusive=True, reason="absent")
+
+            if pages >= _INBOUND_ATTACHMENT_MAX_PAGES:
+                return inconclusive("page_budget_exhausted")
+
+            next_cursor = _page_boundary_message_id(page)
+            if next_cursor is None:
+                return inconclusive("no_pagination_cursor")
+            if cursor is not None and next_cursor >= cursor:
+                return inconclusive("cursor_not_advancing")
             cursor = next_cursor
 
     async def mirror_outbound_as_note(
