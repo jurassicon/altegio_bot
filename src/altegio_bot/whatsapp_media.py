@@ -42,6 +42,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from altegio_bot.request_log_redaction import ensure_request_log_redaction
 from altegio_bot.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -210,79 +211,6 @@ def safe_audio_filename(media_id: str, mime_type: str) -> str:
     return f"wa-audio-{stem}.{_AUDIO_EXTENSIONS.get(mime_type, 'bin')}"
 
 
-# ---------------------------------------------------------------------------
-# Keeping Meta's signed media URL out of HTTPX's own request log
-# ---------------------------------------------------------------------------
-#
-# HTTPX logs EVERY request at INFO through the "httpx" logger:
-#
-#     HTTP Request: GET <url> "HTTP/1.1 200 OK"
-#
-# and the url comes straight out of `record.args`. For a media download that url
-# is the short-lived link Meta signed: its host, its path and its query are all
-# credential material, and the worker runs at INFO in production, so the whole
-# thing was being written to the application log and archived with it.
-#
-# Raising HTTPX's level in a test hides the record from the TEST, not from
-# production, so the redaction has to live here. The record is rewritten rather
-# than dropped: the method, the HTTP version, the status and the HOST all
-# survive — which is what makes a 401, a 410 or a redirect diagnosable — while
-# the path and the query do not.
-#
-# Only URLs whose host is a trusted Meta media host are touched, so Chatwoot,
-# Altegio and EasyWeek request logs read exactly as they did before.
-_HTTPX_LOGGER_NAME: Final[str] = "httpx"
-
-
-def _redact_media_url(value: object) -> object:
-    """``https://host/<redacted>`` for a Meta media URL, else *value* unchanged."""
-    if isinstance(value, httpx.URL):
-        url = value
-    elif isinstance(value, str) and "://" in value:
-        try:
-            url = httpx.URL(value)
-        except Exception:
-            return value
-    else:
-        return value
-    if not is_trusted_media_host(url.host):
-        return value
-    return f"{url.scheme}://{url.host}/<redacted>"
-
-
-class MediaUrlRedactingFilter(logging.Filter):
-    """Rewrites Meta media URLs out of a log record's interpolation arguments.
-
-    A ``logging.Filter`` is used rather than a formatter because it runs before
-    any handler sees the record, so every destination the deployment configures
-    — stdout, a file, an aggregator — gets the redacted form. It always returns
-    ``True``: nothing is suppressed, only rewritten.
-    """
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        args = record.args
-        if not isinstance(args, tuple):
-            return True
-        redacted = tuple(_redact_media_url(arg) for arg in args)
-        if redacted != args:
-            record.args = redacted
-        return True
-
-
-def _ensure_httpx_url_redaction() -> None:
-    """Install the redaction on the ``httpx`` logger once per process.
-
-    Idempotent and cheap, and called at the start of every retrieval rather than
-    at import time: a module-level side effect would depend on import order,
-    while this cannot run later than the first media request it protects.
-    """
-    httpx_logger = logging.getLogger(_HTTPX_LOGGER_NAME)
-    for existing in httpx_logger.filters:
-        if isinstance(existing, MediaUrlRedactingFilter):
-            return
-    httpx_logger.addFilter(MediaUrlRedactingFilter())
-
-
 def _auth_headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
@@ -432,7 +360,7 @@ async def download_inbound_audio(
     if not media or not route:
         raise InboundMediaError("media_request_incomplete")
 
-    _ensure_httpx_url_redaction()
+    ensure_request_log_redaction()
 
     try:
         # One client, closed by its own context manager on success, on failure
@@ -552,7 +480,6 @@ __all__ = [
     "SUPPORTED_AUDIO_MIME_TYPES",
     "InboundAudio",
     "InboundMediaError",
-    "MediaUrlRedactingFilter",
     "download_inbound_audio",
     "is_trusted_media_host",
     "normalize_audio_mime_type",

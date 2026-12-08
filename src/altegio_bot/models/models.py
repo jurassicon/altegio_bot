@@ -5599,6 +5599,18 @@ class WhatsAppInboundAudioDelivery(Base):
             "attempt_started_at",
             postgresql_where=text("settled_at IS NULL"),
         ),
+        # The way back from an attempt to the event it belongs to. Named here
+        # rather than left to `index=True`, so the name matches the migration's.
+        Index("ix_wa_inbound_audio_delivery_event", "whatsapp_event_id"),
+        # And the order it walks them in. Without a cursor the bounded pass
+        # would re-read the same oldest rows for ever, so an attempt that can
+        # never be confirmed would permanently hide every attempt behind it.
+        Index(
+            "ix_wa_inbound_audio_delivery_queue",
+            "chatwoot_installation_id",
+            "last_checked_at",
+            "attempt_started_at",
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -5633,6 +5645,34 @@ class WhatsAppInboundAudioDelivery(Base):
     # A stable technical reason code for the last unsettled outcome, for ops.
     # Never a token, a URL, a phone number or any message content.
     last_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # The WhatsAppEvent this attempt was begun for.
+    #
+    # Needed because the wamid is NOT a reliable way back to it. The worker
+    # stamps ``whatsapp_events.whatsapp_message_id`` inside the event
+    # transaction, so an attempt that survived a rollback — which is exactly the
+    # case recovery exists for — points at a row where that column is still
+    # NULL. Recording the id here is what lets a late confirmation reach the
+    # right event, fill in its wamid, and clear the error this delivery left.
+    #
+    # Deliberately NOT a foreign key, for the same reason
+    # ``chatwoot_outbound_mirrors`` has none to ``outbox_messages``: this row is
+    # written from a transaction of its own WHILE the worker's event
+    # transaction holds that very event row ``FOR UPDATE``. A foreign key would
+    # make the insert take ``FOR KEY SHARE`` on it, which conflicts with
+    # ``FOR UPDATE`` — so the claim would wait for the event transaction while
+    # the event transaction waits for the claim, and every audio delivery would
+    # deadlock against itself.
+    #
+    # The cost is a dangling id after an event is deleted. That is handled where
+    # it matters: the reconciliation reports ``missing`` and writes nothing, and
+    # the recovery queue only selects a row whose event actually exists.
+    whatsapp_event_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    # When a recovery pass last looked at this attempt. The queue cursor: a row
+    # that was examined goes to the back, so a bounded pass always reaches rows
+    # it has not seen yet instead of re-reading the oldest twenty for ever.
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class EasyWeekVoucherOwnerTest(Base):

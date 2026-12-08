@@ -24,6 +24,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from altegio_bot.chatwoot_headers import normalize_forwarded_proto
+from altegio_bot.request_log_redaction import ensure_request_log_redaction
 from altegio_bot.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -599,6 +600,11 @@ class ChatwootClient:
         # has never set one. Composed here for the same reason the scope is:
         # both sides must read it off the client that actually talks to Chatwoot.
         self._installation_id = build_chatwoot_installation_id(self._base_url, self._account_id)
+        # Before the client exists, so the FIRST request it makes is already
+        # covered. Resolving the contact for an inbound message is
+        # `GET /contacts/search?q=<phone>`, and HTTPX logs that URL at INFO —
+        # the number itself, in a line the deployment archives.
+        ensure_request_log_redaction()
         self._client = httpx.AsyncClient(timeout=timeout_sec)
 
     @property

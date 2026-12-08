@@ -33,9 +33,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -60,19 +62,22 @@ from altegio_bot.models.models import (
     WhatsAppSender,
 )
 from altegio_bot.providers.base import WhatsAppProvider
+from altegio_bot.request_log_redaction import (
+    RequestLogRedactingFilter,
+    ensure_request_log_redaction,
+)
 from altegio_bot.settings import settings
 from altegio_bot.whatsapp_consent import extract_inbound_receipts, record_inbound_receipts
 from altegio_bot.whatsapp_inbound_audio_registry import (
     claim_audio_delivery,
-    find_settled_audio_delivery,
+    deliveries_needing_attention,
+    find_audio_delivery,
     release_audio_delivery_claim,
     settle_audio_delivery,
-    unsettled_audio_deliveries,
 )
 from altegio_bot.whatsapp_media import (
     INBOUND_AUDIO_MAX_BYTES,
     InboundMediaError,
-    MediaUrlRedactingFilter,
     download_inbound_audio,
     normalize_audio_mime_type,
     safe_audio_filename,
@@ -1214,11 +1219,15 @@ async def test_a_settled_claim_names_the_message_it_created(session_maker: Any) 
         settled_at=datetime.now(timezone.utc),
     )
 
-    assert await find_settled_audio_delivery(
+    recorded = await find_audio_delivery(
         session_maker,
         installation_id=INSTALLATION_ID,
         provider_message_id=AUDIO_WAMID,
-    ) == (CHATWOOT_CONVERSATION_ID, CHATWOOT_AUDIO_MESSAGE_ID)
+    )
+    assert recorded is not None
+    assert recorded.settled is True
+    assert recorded.conversation_id == CHATWOOT_CONVERSATION_ID
+    assert recorded.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
 
     # The first proof wins: a second settle cannot name a different message.
     assert not await settle_audio_delivery(
@@ -1342,7 +1351,7 @@ async def test_the_recovery_selection_leaves_a_young_attempt_alone(session_maker
         attempt_started_at=now - timedelta(hours=1),
     )
 
-    outstanding = await unsettled_audio_deliveries(
+    outstanding = await deliveries_needing_attention(
         session_maker,
         installation_id=INSTALLATION_ID,
         started_before=now - timedelta(seconds=worker._AUDIO_DELIVERY_RECOVERY_MIN_AGE_SEC),
@@ -1360,6 +1369,10 @@ async def _insert_claim(
     attempt_started_at: datetime,
     inbox_id: int | None = None,
     installation_id: str = INSTALLATION_ID,
+    whatsapp_event_id: int | None = None,
+    chatwoot_message_id: int | None = None,
+    settled_at: datetime | None = None,
+    last_checked_at: datetime | None = None,
 ) -> None:
     """Leave behind exactly the row a worker that died mid-attempt would leave."""
     async with session_maker() as session:
@@ -1371,8 +1384,45 @@ async def _insert_claim(
                     chatwoot_conversation_id=conversation_id,
                     chatwoot_inbox_id=inbox_id,
                     attempt_started_at=attempt_started_at,
+                    whatsapp_event_id=whatsapp_event_id,
+                    chatwoot_message_id=chatwoot_message_id,
+                    settled_at=settled_at,
+                    last_checked_at=last_checked_at,
                 )
             )
+
+
+async def _insert_event(
+    session_maker: Any,
+    *,
+    dedupe_key: str,
+    status: str = "processed",
+    whatsapp_message_id: str | None = AUDIO_WAMID,
+    error: str | None = None,
+    payload: dict[str, Any] | None = None,
+) -> int:
+    """One stored WhatsAppEvent, exactly as the ingress committed it."""
+    async with session_maker() as session:
+        async with session.begin():
+            event = WhatsAppEvent(
+                dedupe_key=dedupe_key,
+                status=status,
+                error=error,
+                query={},
+                headers={},
+                payload=payload if payload is not None else _payload(_audio_message()),
+                whatsapp_message_id=whatsapp_message_id,
+            )
+            session.add(event)
+            await session.flush()
+            return int(event.id)
+
+
+async def _event_by_key(session_maker: Any, dedupe_key: str) -> WhatsAppEvent:
+    async with session_maker() as session:
+        return (
+            (await session.execute(select(WhatsAppEvent).where(WhatsAppEvent.dedupe_key == dedupe_key))).scalars().one()
+        )
 
 
 async def _claim_row(session_maker: Any, provider_message_id: str) -> WhatsAppInboundAudioDelivery | None:
@@ -1405,6 +1455,9 @@ class _ChatwootRecorder:
     text_message_id: int = CHATWOOT_TEXT_MESSAGE_ID
     attachment_error: ChatwootAttachmentError | None = None
     lookup_results: list[IncomingAudioLookup] = field(default_factory=list)
+    lookup_by_conversation: dict[int, IncomingAudioLookup] = field(default_factory=dict)
+    attachment_gate: asyncio.Event | None = None
+    attachment_entered: asyncio.Event | None = None
     installation_id: str | None = INSTALLATION_ID
     inbox_ids: list[int | None] = field(default_factory=list)
     conversation_calls: list[tuple[str, str | None]] = field(default_factory=list)
@@ -1413,7 +1466,9 @@ class _ChatwootRecorder:
     messages: list[dict[str, Any]] = field(default_factory=list)
     closed: int = 0
 
-    def next_lookup(self) -> IncomingAudioLookup:
+    def next_lookup(self, conversation_id: int) -> IncomingAudioLookup:
+        if conversation_id in self.lookup_by_conversation:
+            return self.lookup_by_conversation[conversation_id]
         if self.lookup_results:
             return self.lookup_results.pop(0)
         return IncomingAudioLookup(message_id=None, conclusive=True, reason="absent")
@@ -1444,7 +1499,7 @@ def _patch_chatwoot(monkeypatch: pytest.MonkeyPatch, recorder: _ChatwootRecorder
 
         async def find_incoming_audio_message(self, conversation_id: int, source_id: str) -> IncomingAudioLookup:
             recorder.lookups.append((conversation_id, source_id))
-            return recorder.next_lookup()
+            return recorder.next_lookup(conversation_id)
 
         async def send_incoming_attachment(
             self,
@@ -1466,6 +1521,12 @@ def _patch_chatwoot(monkeypatch: pytest.MonkeyPatch, recorder: _ChatwootRecorder
                     "content": content,
                 }
             )
+            if recorder.attachment_entered is not None:
+                recorder.attachment_entered.set()
+            if recorder.attachment_gate is not None:
+                # Held here so a test can decide exactly what the second
+                # webhook sees: a claim taken and a POST not yet answered.
+                await recorder.attachment_gate.wait()
             if recorder.attachment_error is not None:
                 raise recorder.attachment_error
             return recorder.attachment_message_id
@@ -1616,7 +1677,10 @@ async def test_a_voice_note_becomes_one_incoming_attachment_with_both_ids_stored
     assert posted["filename"] == f"wa-audio-{MEDIA_ID}.ogg"
     assert posted["source_id"] == AUDIO_WAMID
     assert chatwoot_recorder.messages == []
-    assert chatwoot_recorder.closed == 1
+    # Two clients: one to ask the registry whether an attempt exists (built
+    # before routing, so a redelivery costs no conversation and no media) and
+    # one routed to the destination. Both closed.
+    assert chatwoot_recorder.closed == 2
     # A first delivery asks Chatwoot NOTHING about its own history: the right to
     # post comes from the claim, so conversation length cannot veto it.
     assert chatwoot_recorder.lookups == []
@@ -1895,13 +1959,13 @@ async def test_an_unsettled_attempt_that_cannot_be_reconciled_fails_closed(
             await _run_handle_event(session_maker, _payload(_audio_message()))
 
     assert chatwoot_recorder.attachments == []
-    assert "concurrent_attempt_unsettled:absent" in str(excinfo.value)
+    assert "outstanding_attempt_unsettled:absent" in str(excinfo.value)
     assert f"conversation_id={CHATWOOT_CONVERSATION_ID}" in str(excinfo.value)
     assert ACCESS_TOKEN not in str(excinfo.value)
     outstanding = await _claim_row(session_maker, AUDIO_WAMID)
     assert outstanding is not None
     assert outstanding.chatwoot_message_id is None
-    assert outstanding.last_reason == "concurrent_attempt_unsettled:absent"
+    assert outstanding.last_reason == "outstanding_attempt_unsettled:absent"
 
 
 async def test_two_concurrent_events_for_one_wamid_create_one_attachment(
@@ -2339,7 +2403,9 @@ async def test_audio_reuses_the_tenant_inbox_the_reply_path_would_choose(
         _meta_routes(router)
         event, _ = await _run_handle_event(session_maker, _payload(_audio_message()), seed=seed)
 
-    assert chatwoot_recorder.inbox_ids == [CHATWOOT_TENANT_INBOX_ID]
+    # The first client is the registry lookup, which carries no inbox by
+    # design; the branch inbox is the one the delivery itself is routed to.
+    assert chatwoot_recorder.inbox_ids == [None, CHATWOOT_TENANT_INBOX_ID]
     assert chatwoot_recorder.conversation_calls == [(PHONE_E164, "Frau Audio")]
     assert event.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
     claim = await _claim_row(session_maker, AUDIO_WAMID)
@@ -2502,25 +2568,24 @@ async def test_the_poll_cycle_settles_a_delivery_that_outlived_the_worker(
     natively.
     """
     await _seed_sender(session_maker)
+    # The state a crash actually leaves: the event is on disk because the
+    # ingress committed it, and its `whatsapp_message_id` is still NULL because
+    # the worker stamps that INSIDE the transaction that rolled back. This is
+    # why the attempt records the event id — the wamid is no route back.
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:audio-crashed",
+        status="processing",
+        whatsapp_message_id=None,
+    )
     await _insert_claim(
         session_maker,
         provider_message_id=AUDIO_WAMID,
         conversation_id=CHATWOOT_CONVERSATION_ID,
         inbox_id=CHATWOOT_INBOX_ID,
         attempt_started_at=datetime.now(timezone.utc) - timedelta(minutes=30),
+        whatsapp_event_id=event_id,
     )
-    async with session_maker() as session:
-        async with session.begin():
-            session.add(
-                WhatsAppEvent(
-                    dedupe_key="wa:audio-crashed",
-                    status="processed",
-                    query={},
-                    headers={},
-                    payload=_payload(_audio_message()),
-                    whatsapp_message_id=AUDIO_WAMID,
-                )
-            )
 
     provider = _CaptureProvider()
     async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
@@ -2547,14 +2612,13 @@ async def test_the_poll_cycle_settles_a_delivery_that_outlived_the_worker(
     assert claim.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
     assert claim.settled_at is not None
 
-    async with session_maker() as session:
-        recovered = (
-            (await session.execute(select(WhatsAppEvent).where(WhatsAppEvent.dedupe_key == "wa:audio-crashed")))
-            .scalars()
-            .one()
-        )
+    recovered = await _event_by_key(session_maker, "wa:audio-crashed")
     assert recovered.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
     assert recovered.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+    # The wamid the rolled-back transaction never wrote, which is what the next
+    # text reply resolves its native target against.
+    assert recovered.whatsapp_message_id == AUDIO_WAMID
+    assert recovered.error is None
 
     # And the acceptance criterion the operator sees: the next text reply to
     # that recording resolves natively, through the existing mechanism.
@@ -2761,20 +2825,39 @@ async def test_recovery_never_overwrites_an_event_that_already_has_its_pair(
 
 
 @pytest.fixture
-def httpx_request_log_at_production_level(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+def httpx_request_log_at_production_level(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
     """HTTPX's own request log, at the level a deployed worker actually runs.
 
-    The session fixture in ``conftest`` pins the ``httpx`` logger to WARNING so
-    webhook secrets in query strings cannot leak into test diagnostics. That is
-    a property of the TEST environment: in production the worker runs at INFO
-    and HTTPX writes one ``HTTP Request: <method> <url> "<status>"`` line per
-    request. Raising the level here restores the production configuration so the
-    redaction is proven where it has to hold — silencing HTTPX would hide the
-    record from this test rather than from the log.
+    Two things are made explicit here instead of being inherited:
+
+    * **the level.** The session fixture in ``conftest`` pins the ``httpx``
+      logger to WARNING so webhook secrets in query strings cannot leak into
+      test diagnostics. That is a property of the TEST environment: in
+      production the worker runs at INFO and HTTPX writes one
+      ``HTTP Request: <method> <url> "<status>"`` line per request. Raising the
+      level restores the production configuration, because silencing HTTPX
+      would hide the record from this test rather than from the log;
+    * **which filters are attached.** ``redact_easyweek_url_logging`` installs
+      a scrubber of its own on the same logger, and whether it has run depends
+      on what else the suite did first. These tests are about the redaction
+      the inbound path installs, so the logger starts from a known state: every
+      filter removed, then only the production installer under test, and the
+      original set put back afterwards.
     """
+    httpx_logger = logging.getLogger("httpx")
+    preexisting = list(httpx_logger.filters)
+    for existing in preexisting:
+        httpx_logger.removeFilter(existing)
+    ensure_request_log_redaction()
     caplog.set_level(logging.INFO, logger="httpx")
     caplog.set_level(logging.INFO)
-    return caplog
+    try:
+        yield caplog
+    finally:
+        for installed in list(httpx_logger.filters):
+            httpx_logger.removeFilter(installed)
+        for existing in preexisting:
+            httpx_logger.addFilter(existing)
 
 
 def _assert_no_signed_url(text: str) -> None:
@@ -2813,9 +2896,9 @@ async def test_a_successful_download_never_logs_the_signed_url(
         # Mutation: drop the redaction, keep every other thing identical, and
         # watch the whole signed URL — host, path, query and hash — appear in
         # the same log line. Restored in the `finally` below.
-        monkeypatch.setattr(wm, "_ensure_httpx_url_redaction", lambda: None)
+        monkeypatch.setattr(wm, "ensure_request_log_redaction", lambda: None)
         httpx_logger = logging.getLogger("httpx")
-        removed = [f for f in httpx_logger.filters if isinstance(f, MediaUrlRedactingFilter)]
+        removed = [f for f in httpx_logger.filters if isinstance(f, RequestLogRedactingFilter)]
         assert removed, "the production filter must be the thing under test"
         for existing in removed:
             httpx_logger.removeFilter(existing)
@@ -2880,7 +2963,7 @@ async def test_the_redaction_leaves_other_services_request_logs_alone(
     another.
     """
     caplog = httpx_request_log_at_production_level
-    wm._ensure_httpx_url_redaction()
+    ensure_request_log_redaction()
     async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
         router.get(f"{CHATWOOT_BASE_URL}/api/v1/accounts/1/conversations/5/messages").mock(
             return_value=httpx.Response(200, json={"payload": []})
@@ -3146,3 +3229,673 @@ async def test_a_cancelled_worker_is_never_retried(meta_access: None) -> None:
             await task
 
     assert attempts == 1
+
+
+# ---------------------------------------------------------------------------
+# The customer's phone must not reach the transport log either
+# ---------------------------------------------------------------------------
+
+
+def _assert_no_phone(text: str) -> None:
+    """Neither spelling. The URL carries the encoded one; a body the raw one."""
+    assert PHONE_E164 not in text
+    assert quote(PHONE_E164, safe="") not in text
+    assert FROM_PHONE not in text
+
+
+async def test_the_contact_search_url_never_logs_the_number(
+    httpx_request_log_at_production_level: pytest.LogCaptureFixture,
+) -> None:
+    """Resolving a contact is ``GET /contacts/search?q=<phone>``.
+
+    HTTPX logs that URL at INFO, so the number itself was being written to the
+    application log on the FIRST request of every inbound message. This runs a
+    real :class:`ChatwootClient` over a mocked transport and reads the log the
+    deployment would archive.
+
+    Sensitivity check: with the production filter removed, the same request
+    writes the percent-encoded number into the same line.
+    """
+    caplog = httpx_request_log_at_production_level
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(200, json={"payload": [{"id": CHATWOOT_CONTACT_ID, "phone_number": PHONE_E164}]})
+
+    client = ChatwootClient(
+        base_url=CHATWOOT_BASE_URL,
+        api_token="cw-token",
+        account_id=CHATWOOT_ACCOUNT_ID,
+        inbox_id=CHATWOOT_INBOX_ID,
+    )
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        assert await client.get_or_create_contact(PHONE_E164) == CHATWOOT_CONTACT_ID
+    finally:
+        await client.aclose()
+
+    # The request really did carry the number — the mask is on the log, not on
+    # the wire, which is what makes the search still work.
+    assert quote(PHONE_E164, safe="") in requested[0]
+
+    assert "HTTP Request: GET" in caplog.text
+    assert "/contacts/search?q=<redacted>" in caplog.text
+    # The useful half survives: host, path, the other parameter, the status.
+    assert "chatwoot.test/api/v1/accounts/1/contacts/search" in caplog.text
+    assert "include_contacts=true" in caplog.text
+    assert "200 OK" in caplog.text
+    _assert_no_phone(caplog.text)
+
+
+async def test_the_first_request_of_a_voice_note_is_already_masked(
+    session_maker: Any,
+    inbound_settings: None,
+    httpx_request_log_at_production_level: pytest.LogCaptureFixture,
+) -> None:
+    """An ordinary voice note with no reply context, end to end.
+
+    The contact search is the FIRST Chatwoot request the delivery makes, so a
+    mask installed any later than the client's construction would already be
+    too late. Nothing in the whole exchange — Chatwoot or Meta — may name the
+    customer or carry Meta's signed link.
+    """
+    caplog = httpx_request_log_at_production_level
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        routes = _chatwoot_rest_routes(router)
+        event, _ = await _run_handle_event(session_maker, _payload(_audio_message()))
+
+    assert event.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    assert routes["contact_search"].called
+    first_logged = next(line for line in caplog.text.splitlines() if "HTTP Request:" in line)
+    assert "/contacts/search" in first_logged
+    _assert_no_phone(caplog.text)
+    _assert_no_signed_url(caplog.text)
+
+
+async def test_removing_the_mask_shows_the_number_in_the_log(
+    httpx_request_log_at_production_level: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The mutation half: a scrubbing filter is what keeps the number out.
+
+    The fixture has already reduced the logger to one known filter, so taking
+    it away leaves nothing else that could mask the number — which is what
+    makes this a proof rather than a coincidence of test order. Then the
+    production installer puts it back and the very same request is masked
+    again.
+    """
+    caplog = httpx_request_log_at_production_level
+    monkeypatch.setattr("altegio_bot.chatwoot_client.ensure_request_log_redaction", lambda: None)
+    httpx_logger = logging.getLogger("httpx")
+    removed = [f for f in httpx_logger.filters if isinstance(f, RequestLogRedactingFilter)]
+    assert removed, "the production filter must be the thing under test"
+    for existing in removed:
+        httpx_logger.removeFilter(existing)
+    assert httpx_logger.filters == []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"payload": [{"id": CHATWOOT_CONTACT_ID, "phone_number": PHONE_E164}]})
+
+    async def search_once() -> None:
+        client = ChatwootClient(
+            base_url=CHATWOOT_BASE_URL,
+            api_token="cw-token",
+            account_id=CHATWOOT_ACCOUNT_ID,
+            inbox_id=CHATWOOT_INBOX_ID,
+        )
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            await client.get_or_create_contact(PHONE_E164)
+        finally:
+            await client.aclose()
+
+    await search_once()
+    assert quote(PHONE_E164, safe="") in caplog.text
+
+    # And back: the production installer closes it again.
+    caplog.clear()
+    ensure_request_log_redaction()
+    await search_once()
+    assert "/contacts/search?q=<redacted>" in caplog.text
+    _assert_no_phone(caplog.text)
+
+
+async def test_the_mask_leaves_an_ordinary_query_parameter_alone(
+    httpx_request_log_at_production_level: pytest.LogCaptureFixture,
+) -> None:
+    """Only contact-shaped values go. A log an operator reads stays readable."""
+    caplog = httpx_request_log_at_production_level
+    ensure_request_log_redaction()
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get("https://api.example.test/v1/records").mock(return_value=httpx.Response(200, json={}))
+        async with httpx.AsyncClient() as client:
+            await client.get("https://api.example.test/v1/records", params={"page": 3, "count": 50})
+
+    assert "api.example.test/v1/records?page=3&count=50" in caplog.text
+    assert "<redacted>" not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# A repeated webhook costs nothing: no Meta, no conversation, no POST
+# ---------------------------------------------------------------------------
+
+
+async def test_a_repeat_whose_routing_moved_still_adopts_the_original_conversation(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The hard shape of a redelivery, all three awkward parts at once.
+
+    Routing now resolves to a DIFFERENT conversation than the attempt chose,
+    the media is no longer available at Meta, and the attachment is sitting in
+    the original conversation. The attempt is found before any of that matters,
+    so the repeat makes zero Meta requests, opens zero conversations and posts
+    zero attachments — and the ids it records are the original ones.
+
+    Looking in today's conversation instead would find nothing and invite a
+    second POST for a recording the operator can already play.
+    """
+    original_conversation_id = 78100
+    todays_conversation_id = 78200
+    chatwoot_recorder.conversation_id = todays_conversation_id
+    chatwoot_recorder.lookup_by_conversation = {
+        original_conversation_id: IncomingAudioLookup(
+            message_id=CHATWOOT_AUDIO_MESSAGE_ID, conclusive=True, reason="found"
+        ),
+        todays_conversation_id: IncomingAudioLookup(message_id=None, conclusive=True, reason="absent"),
+    }
+    await _insert_claim(
+        session_maker,
+        provider_message_id=AUDIO_WAMID,
+        conversation_id=original_conversation_id,
+        inbox_id=CHATWOOT_INBOX_ID,
+        attempt_started_at=datetime.now(timezone.utc) - timedelta(minutes=10),
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        metadata = router.get(MEDIA_METADATA_URL).mock(return_value=httpx.Response(404, text="gone"))
+        download = router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(410))
+        event, provider = await _run_handle_event(
+            session_maker,
+            _payload(_audio_message()),
+            dedupe_key="wa:audio-repeat-moved",
+        )
+
+    assert not metadata.called
+    assert not download.called
+    assert chatwoot_recorder.conversation_calls == []
+    assert chatwoot_recorder.attachments == []
+    assert chatwoot_recorder.lookups == [(original_conversation_id, AUDIO_WAMID)]
+    assert event.forwarded_chatwoot_conversation_id == original_conversation_id
+    assert event.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    assert event.error is None
+    assert provider.sent == []
+
+
+async def test_a_repeat_of_a_settled_attempt_asks_chatwoot_nothing_at_all(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """A finished attempt is answered from its own record."""
+    await _insert_claim(
+        session_maker,
+        provider_message_id=AUDIO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        inbox_id=CHATWOOT_INBOX_ID,
+        attempt_started_at=datetime.now(timezone.utc) - timedelta(minutes=10),
+        chatwoot_message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+        settled_at=datetime.now(timezone.utc) - timedelta(minutes=9),
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        metadata = router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response())
+        event, _ = await _run_handle_event(
+            session_maker,
+            _payload(_audio_message()),
+            dedupe_key="wa:audio-repeat-settled",
+        )
+
+    assert not metadata.called
+    assert chatwoot_recorder.conversation_calls == []
+    assert chatwoot_recorder.lookups == []
+    assert chatwoot_recorder.attachments == []
+    assert event.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    assert event.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+
+
+# ---------------------------------------------------------------------------
+# Two explicit orderings of one wamid arriving twice
+# ---------------------------------------------------------------------------
+
+
+async def _deliver(
+    session_maker: Any,
+    provider: _CaptureProvider,
+    *,
+    dedupe_key: str,
+) -> tuple[str, int | None, int | None]:
+    """One whole delivery in its own session. Returns (outcome, conv, msg)."""
+    async with session_maker() as session:
+        try:
+            async with session.begin():
+                event = _event(_payload(_audio_message()), dedupe_key=dedupe_key)
+                session.add(event)
+                await session.flush()
+                await handle_event(session, event, provider)
+                return (
+                    "delivered",
+                    event.forwarded_chatwoot_conversation_id,
+                    event.chatwoot_message_id,
+                )
+        except RuntimeError as exc:
+            return f"refused:{exc}", None, None
+
+
+async def test_the_second_webhook_arriving_before_the_first_post_is_answered(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Ordering one, pinned rather than hoped for.
+
+    The second webhook is released exactly while the first delivery is inside
+    its POST: the claim is taken and no answer has come back. The second one
+    therefore finds an attempt whose outcome is unknown, reads the conversation
+    that attempt named, finds nothing there yet, and refuses — without a POST
+    of its own. One attachment in total.
+    """
+    await _seed_sender(session_maker)
+    provider = _CaptureProvider()
+    chatwoot_recorder.attachment_gate = asyncio.Event()
+    chatwoot_recorder.attachment_entered = asyncio.Event()
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+
+        first = asyncio.create_task(_deliver(session_maker, provider, dedupe_key="wa:audio-order-a-1"))
+        await asyncio.wait_for(chatwoot_recorder.attachment_entered.wait(), timeout=5)
+
+        second = await _deliver(session_maker, provider, dedupe_key="wa:audio-order-a-2")
+
+        chatwoot_recorder.attachment_gate.set()
+        first_outcome, first_conversation, first_message = await asyncio.wait_for(first, timeout=5)
+
+    assert len(chatwoot_recorder.attachments) == 1
+    assert first_outcome == "delivered"
+    assert first_conversation == CHATWOOT_CONVERSATION_ID
+    assert first_message == CHATWOOT_AUDIO_MESSAGE_ID
+    assert second[0].startswith("refused:")
+    assert "outstanding_attempt_unsettled" in second[0]
+    assert provider.sent == []
+
+
+async def test_the_second_webhook_arriving_after_the_first_post_adopts_its_ids(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Ordering two: the first delivery is finished before the second starts.
+
+    The attempt is settled, so the second webhook adopts its ids, downloads
+    nothing and posts nothing. One attachment in total here as well.
+    """
+    await _seed_sender(session_maker)
+    provider = _CaptureProvider()
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        download = _meta_routes(router)
+
+        first = await _deliver(session_maker, provider, dedupe_key="wa:audio-order-b-1")
+        assert first == ("delivered", CHATWOOT_CONVERSATION_ID, CHATWOOT_AUDIO_MESSAGE_ID)
+        assert len(download.calls) == 1
+
+        second = await _deliver(session_maker, provider, dedupe_key="wa:audio-order-b-2")
+
+    assert len(chatwoot_recorder.attachments) == 1
+    assert len(download.calls) == 1
+    assert second == ("delivered", CHATWOOT_CONVERSATION_ID, CHATWOOT_AUDIO_MESSAGE_ID)
+    assert chatwoot_recorder.lookups == []
+    assert provider.sent == []
+
+
+# ---------------------------------------------------------------------------
+# The bounded recovery queue has to advance
+# ---------------------------------------------------------------------------
+
+
+async def test_twenty_unconfirmable_attempts_cannot_hide_the_twenty_first(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Starvation, and the cursor that ends it.
+
+    Twenty attempts that can never be confirmed sit at the head of the queue by
+    age. A pass bounded at twenty and ordered by age alone would re-read exactly
+    those twenty for ever, and the twenty-first — already visible in Chatwoot —
+    would never be looked at. With ``last_checked_at`` advancing for every row
+    examined, the second bounded pass reaches it.
+    """
+    batch = worker._AUDIO_DELIVERY_RECOVERY_BATCH
+    assert batch == 20
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    stuck_conversation_id = 79000
+    recoverable_conversation_id = 79100
+
+    for index in range(batch):
+        await _insert_claim(
+            session_maker,
+            provider_message_id=f"wamid.STUCK-{index}",
+            conversation_id=stuck_conversation_id,
+            attempt_started_at=old + timedelta(seconds=index),
+        )
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:audio-twenty-first",
+        status="processing",
+        whatsapp_message_id=None,
+    )
+    await _insert_claim(
+        session_maker,
+        provider_message_id="wamid.TWENTY-FIRST",
+        conversation_id=recoverable_conversation_id,
+        attempt_started_at=old + timedelta(minutes=1),
+        whatsapp_event_id=event_id,
+    )
+
+    chatwoot_recorder.lookup_by_conversation = {
+        stuck_conversation_id: IncomingAudioLookup(message_id=None, conclusive=False, reason="page_unusable"),
+        recoverable_conversation_id: IncomingAudioLookup(
+            message_id=CHATWOOT_AUDIO_MESSAGE_ID, conclusive=True, reason="found"
+        ),
+    }
+
+    first_pass = await worker.recover_inbound_audio_deliveries()
+    assert first_pass == 0
+    assert len(chatwoot_recorder.lookups) == batch
+    assert all(conversation_id == stuck_conversation_id for conversation_id, _ in chatwoot_recorder.lookups)
+
+    second_pass = await worker.recover_inbound_audio_deliveries()
+
+    assert second_pass == 1
+    assert (recoverable_conversation_id, "wamid.TWENTY-FIRST") in chatwoot_recorder.lookups
+    assert chatwoot_recorder.attachments == []
+    settled = await _claim_row(session_maker, "wamid.TWENTY-FIRST")
+    assert settled is not None and settled.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    recovered = await _event_by_key(session_maker, "wa:audio-twenty-first")
+    assert recovered.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    assert recovered.whatsapp_message_id == "wamid.TWENTY-FIRST"
+
+
+async def test_every_examined_attempt_moves_to_the_back_of_the_queue(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The cursor is written even for an attempt the pass could not finish."""
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    await _insert_claim(
+        session_maker,
+        provider_message_id=AUDIO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=old,
+    )
+    chatwoot_recorder.lookup_by_conversation = {
+        CHATWOOT_CONVERSATION_ID: IncomingAudioLookup(message_id=None, conclusive=False, reason="page_unusable"),
+    }
+
+    assert await worker.recover_inbound_audio_deliveries() == 0
+
+    row = await _claim_row(session_maker, AUDIO_WAMID)
+    assert row is not None
+    assert row.last_checked_at is not None
+    assert row.chatwoot_message_id is None
+
+
+# ---------------------------------------------------------------------------
+# Bringing the event in line with the registry
+# ---------------------------------------------------------------------------
+
+
+async def test_a_late_confirmation_clears_this_deliverys_own_failure(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The event failed because this delivery could not be settled.
+
+    When the recording is finally proven, that verdict is wrong and is lifted:
+    the ids are written, the status goes back to ``processed`` and the error is
+    cleared — but only because the error was this delivery's own.
+    """
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:audio-late-confirm",
+        status="failed",
+        whatsapp_message_id=None,
+        error="inbound audio failed: attachment_outcome_unknown:http_502:absent conversation_id=77001",
+    )
+    await _insert_claim(
+        session_maker,
+        provider_message_id=AUDIO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        whatsapp_event_id=event_id,
+    )
+    chatwoot_recorder.lookup_by_conversation = {
+        CHATWOOT_CONVERSATION_ID: IncomingAudioLookup(
+            message_id=CHATWOOT_AUDIO_MESSAGE_ID, conclusive=True, reason="found"
+        ),
+    }
+
+    assert await worker.recover_inbound_audio_deliveries() == 1
+
+    event = await _event_by_key(session_maker, "wa:audio-late-confirm")
+    assert event.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    assert event.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+    assert event.whatsapp_message_id == AUDIO_WAMID
+    assert event.status == "processed"
+    assert event.error is None
+    assert event.processed_at is not None
+    assert chatwoot_recorder.attachments == []
+
+
+async def test_a_late_confirmation_leaves_an_unrelated_failure_alone(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """An event that failed for another reason keeps its verdict.
+
+    The ids are still recorded, because the recording really is in that
+    conversation — but a late audio confirmation must not launder a failure it
+    knows nothing about.
+    """
+    other_error = "chatwoot tenant routing failed: invalid_inbox_company_map"
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:audio-other-failure",
+        status="failed",
+        whatsapp_message_id=None,
+        error=other_error,
+    )
+    await _insert_claim(
+        session_maker,
+        provider_message_id=AUDIO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        whatsapp_event_id=event_id,
+    )
+    chatwoot_recorder.lookup_by_conversation = {
+        CHATWOOT_CONVERSATION_ID: IncomingAudioLookup(
+            message_id=CHATWOOT_AUDIO_MESSAGE_ID, conclusive=True, reason="found"
+        ),
+    }
+
+    assert await worker.recover_inbound_audio_deliveries() == 1
+
+    event = await _event_by_key(session_maker, "wa:audio-other-failure")
+    assert event.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    assert event.whatsapp_message_id == AUDIO_WAMID
+    assert event.status == "failed"
+    assert event.error == other_error
+
+
+async def test_a_settled_attempt_whose_event_never_heard_is_reconciled(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The second stop window: the registry knows, the event does not.
+
+    The POST was proven and recorded, and the process stopped before the event
+    was updated. Nothing is read from Chatwoot — the message is already proven —
+    and nothing is posted; only the event is brought in line.
+    """
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:audio-registry-only",
+        status="processing",
+        whatsapp_message_id=None,
+    )
+    moment = datetime.now(timezone.utc)
+    await _insert_claim(
+        session_maker,
+        provider_message_id=AUDIO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment - timedelta(hours=1),
+        whatsapp_event_id=event_id,
+        chatwoot_message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+        settled_at=moment - timedelta(minutes=59),
+    )
+
+    assert await worker.recover_inbound_audio_deliveries() == 1
+
+    assert chatwoot_recorder.lookups == []
+    assert chatwoot_recorder.attachments == []
+    event = await _event_by_key(session_maker, "wa:audio-registry-only")
+    assert event.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    assert event.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+    assert event.whatsapp_message_id == AUDIO_WAMID
+
+    # And the queue drains: a reconciled attempt is not selected again.
+    assert await worker.recover_inbound_audio_deliveries() == 0
+
+
+async def test_an_event_held_by_a_live_transaction_is_retried_not_declared_done(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Zero rows written is not a success.
+
+    While a worker transaction holds the event row, the reconciliation reads it
+    with ``SKIP LOCKED`` and gets nothing back — which looks exactly like a row
+    that does not exist. It must not report either as done: the attempt stays on
+    record, its reason says why, and a later pass finishes the job.
+    """
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:audio-locked",
+        status="processing",
+        whatsapp_message_id=None,
+    )
+    moment = datetime.now(timezone.utc)
+    await _insert_claim(
+        session_maker,
+        provider_message_id=AUDIO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment - timedelta(hours=1),
+        whatsapp_event_id=event_id,
+        chatwoot_message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+        settled_at=moment - timedelta(minutes=59),
+    )
+
+    holder = session_maker()
+    await holder.begin()
+    try:
+        # Exactly what `process_one_event` holds while it works.
+        await holder.execute(select(WhatsAppEvent).where(WhatsAppEvent.id == event_id).with_for_update())
+
+        assert await worker.recover_inbound_audio_deliveries() == 0
+        blocked = await _claim_row(session_maker, AUDIO_WAMID)
+        assert blocked is not None
+        assert blocked.last_reason == "event_not_reconciled:locked"
+    finally:
+        await holder.rollback()
+        await holder.close()
+
+    # The lock is gone, so the next pass completes it.
+    assert await worker.recover_inbound_audio_deliveries() == 1
+    event = await _event_by_key(session_maker, "wa:audio-locked")
+    assert event.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    assert chatwoot_recorder.attachments == []
+
+
+async def test_an_event_naming_another_message_is_never_overwritten(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """A conflict is reported, not resolved by writing over the evidence."""
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:audio-conflict",
+        status="processed",
+        whatsapp_message_id=AUDIO_WAMID,
+    )
+    async with session_maker() as session:
+        async with session.begin():
+            await session.execute(
+                sa_update(WhatsAppEvent)
+                .where(WhatsAppEvent.id == event_id)
+                .values(chatwoot_message_id=99999, forwarded_chatwoot_conversation_id=78999)
+            )
+    moment = datetime.now(timezone.utc)
+    await _insert_claim(
+        session_maker,
+        provider_message_id=AUDIO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment - timedelta(hours=1),
+        whatsapp_event_id=event_id,
+        chatwoot_message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+        settled_at=moment - timedelta(minutes=59),
+    )
+
+    # The event already carries a pair, so the queue does not select it at all —
+    # which is itself the protection. Asked directly, the reconciliation refuses.
+    assert await worker.recover_inbound_audio_deliveries() == 0
+    assert (
+        await worker._reconcile_audio_event(
+            session_maker,
+            event_id=event_id,
+            wamid=AUDIO_WAMID,
+            conversation_id=CHATWOOT_CONVERSATION_ID,
+            message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+        )
+        == "conflict"
+    )
+    event = await _event_by_key(session_maker, "wa:audio-conflict")
+    assert event.chatwoot_message_id == 99999
+    assert chatwoot_recorder.attachments == []
+
+
+async def test_reconciling_a_vanished_event_is_reported_as_missing(
+    session_maker: Any,
+    inbound_settings: None,
+) -> None:
+    """A deleted event is final, and is told apart from a locked one."""
+    assert (
+        await worker._reconcile_audio_event(
+            session_maker,
+            event_id=10_000_000,
+            wamid=AUDIO_WAMID,
+            conversation_id=CHATWOOT_CONVERSATION_ID,
+            message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+        )
+        == "missing"
+    )
