@@ -19,6 +19,7 @@ from altegio_bot.campaigns.runner import recompute_campaign_run_stats
 from altegio_bot.chatwoot_affinity import AffinityOutcome, resolve_tenant_affinity
 from altegio_bot.chatwoot_client import (
     OUTBOUND_MIRROR_MESSAGE_KIND,
+    ChatwootAttachmentError,
     ChatwootClient,
     build_wa_click_to_chat_url,
 )
@@ -96,6 +97,16 @@ from altegio_bot.whatsapp_consent import (
     ledger_state,
     lock_consent_addresses,
 )
+from altegio_bot.whatsapp_inbound_audio_registry import (
+    AudioDeliveryAttempt,
+    claim_audio_delivery,
+    deliveries_needing_attention,
+    find_audio_delivery,
+    record_audio_delivery_reason,
+    release_audio_delivery_claim,
+    settle_audio_delivery,
+    touch_audio_delivery_checked,
+)
 from altegio_bot.whatsapp_inbound_commands import START_KEYWORDS as _START_KEYWORDS
 from altegio_bot.whatsapp_inbound_commands import STOP_KEYWORDS as _STOP_KEYWORDS
 from altegio_bot.whatsapp_inbound_commands import (
@@ -104,6 +115,7 @@ from altegio_bot.whatsapp_inbound_commands import (
     first_command_token,
     normalize_command_text,
 )
+from altegio_bot.whatsapp_media import InboundMediaError, download_inbound_audio
 from altegio_bot.whatsapp_window import is_whatsapp_customer_window_open, normalize_phone
 from altegio_bot.workers.promo_lead_handler import (
     handle_promo_command,
@@ -1606,6 +1618,34 @@ def _extract_actions(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 context = msg.get("context")
                 if not isinstance(context, dict):
                     context = {}
+
+                # Inbound audio: a first-class action, like a reaction, and for
+                # the same reason — it has no text at all, so everything below
+                # would read it as an empty message and drop it. That is
+                # literally what used to happen: the event was marked processed
+                # with no Chatwoot message and no conversation, and the
+                # recording was simply never shown to anybody.
+                #
+                # `voice` is NOT required. Meta sets it on a recorded voice note
+                # and omits it for an audio file picked from the gallery; both
+                # are the customer sending audio, and both have to arrive.
+                if msg.get("type") == "audio":
+                    audio = mapping_or_empty(msg.get("audio"))
+                    actions.append(
+                        {
+                            "kind": "audio",
+                            "cmd": None,
+                            "phone_e164": phone,
+                            "phone_number_id": phone_number_id,
+                            "text": "",
+                            "media_id": nonempty_str(audio.get("id")),
+                            "media_mime_type": nonempty_str(audio.get("mime_type")),
+                            "media_voice": audio.get("voice") is True,
+                            "reply_to_provider_message_id": _normalize_reply_context_id(context.get("id")),
+                            "whatsapp_message_id": _normalize_reply_context_id(msg.get("id")),
+                        }
+                    )
+                    continue
 
                 actions.append(
                     {
@@ -3334,6 +3374,136 @@ def _raise_inbound_tenant_route_error(event: WhatsAppEvent, reason: str, *, acti
     raise RuntimeError(safe_error)
 
 
+@dataclass(frozen=True)
+class InboundDestination:
+    """Where ONE inbound Meta message belongs in Chatwoot.
+
+    ``exact_conversation_id`` is a proven prior conversation and bypasses inbox
+    selection entirely; otherwise ``inbox_id`` names the inbox whose
+    conversation is created or reused. ``route`` and ``target`` are carried so
+    the caller can still decide the contact name and any native reply metadata
+    exactly as the text path always has.
+
+    Lifted out of ``_forward_text_to_chatwoot`` so inbound AUDIO is routed by
+    the same code rather than by a second copy of these rules. A second copy is
+    how the General / tenant / affinity / exact-conversation / one-inbox
+    semantics would eventually disagree between two kinds of message from the
+    same customer — and disagreeing means showing a conversation in an inbox
+    the operator is not looking at, or in the wrong salon's.
+    """
+
+    inbox_id: int | None
+    exact_conversation_id: int | None
+    route: ChatwootRoute
+    target: ReplyContextTarget | None
+
+
+async def _resolve_inbound_destination(
+    session: AsyncSession,
+    event: WhatsAppEvent,
+    *,
+    phone_e164: str,
+    reply_to_provider_message_id: str | None,
+    action: str,
+) -> InboundDestination:
+    """Resolve the inbox/conversation an inbound customer message is shown in.
+
+    Behaviour is the text path's own, unchanged. ``action`` only labels the
+    routing-refusal reason an operator reads, so a blocked audio and a blocked
+    reply are distinguishable in the log without changing either verdict.
+    """
+    target: ReplyContextTarget | None = None
+    inbox_id: int | None = None
+    exact_conversation_id: int | None = None
+    destination_route = ChatwootRoute.GENERAL
+    if reply_to_provider_message_id:
+        # Resolve and prove tenant identity before a Chatwoot client exists or a
+        # conversation is selected. Unknown targets intentionally stay General.
+        target = await _get_reply_context_target(
+            session,
+            reply_to_provider_message_id,
+            phone_e164=phone_e164,
+        )
+        if target is not None:
+            if target.exact_conversation:
+                if target.tenant_error is not None:
+                    _raise_inbound_tenant_route_error(event, target.tenant_error, action=action)
+                exact_conversation_id = optional_chatwoot_id(target.chatwoot_conversation_id)
+                exact_message_id = optional_chatwoot_id(target.chatwoot_message_id)
+                if exact_conversation_id in (None, 0) or exact_message_id in (None, 0):
+                    _raise_inbound_tenant_route_error(
+                        event,
+                        "invalid_prior_inbound_conversation",
+                        action=action,
+                    )
+            else:
+                destination_route = target.chatwoot_route
+                inbox_id, routing_error = _inbound_target_inbox(
+                    chatwoot_route=target.chatwoot_route,
+                    tenant_provider=target.tenant_provider,
+                    company_id=target.company_id,
+                    tenant_error=target.tenant_error,
+                )
+                if routing_error is not None:
+                    _raise_inbound_tenant_route_error(event, routing_error, action=action)
+
+    if _inbound_mode_forces_general():
+        # One-inbox display rollback: drop any branch destination and any
+        # cross-inbox conversation, so nothing is shown in — or threaded into —
+        # an inbox the operator is not looking at.
+        inbox_id = None
+        exact_conversation_id = None
+        destination_route = ChatwootRoute.GENERAL
+    elif exact_conversation_id is None and inbox_id is None:
+        affinity_inbox, affinity_route, affinity_error = await _inbound_affinity_inbox(session, phone_e164)
+        if affinity_error is not None:
+            _raise_inbound_tenant_route_error(event, affinity_error, action=action)
+        if affinity_inbox is not None:
+            inbox_id = affinity_inbox
+            destination_route = affinity_route
+
+    if exact_conversation_id is None and inbox_id is None:
+        inbox_id, routing_error = _inbound_general_inbox()
+        if routing_error is not None:
+            _raise_inbound_tenant_route_error(event, routing_error, action=action)
+
+    return InboundDestination(
+        inbox_id=inbox_id,
+        exact_conversation_id=exact_conversation_id,
+        route=destination_route,
+        target=target,
+    )
+
+
+async def _resolve_inbound_contact_name(
+    session: AsyncSession,
+    destination: InboundDestination,
+    *,
+    phone_e164: str,
+) -> str | None:
+    """The contact name a NEW tenant-inbox conversation is created with.
+
+    Only for a tenant destination that still has to resolve its conversation:
+    an exact prior conversation already exists and is never renamed, and a
+    General conversation is deliberately left without a branch's client name.
+    """
+    if destination.exact_conversation_id is not None or destination.route is not ChatwootRoute.TENANT:
+        return None
+    stmt = (
+        select(Client.display_name)
+        .where(Client.phone_e164.in_(_phone_variants(phone_e164)))
+        .where(Client.display_name.is_not(None))
+        .limit(1)
+    )
+    target = destination.target
+    if target is not None:
+        stmt = stmt.where(
+            Client.provider == target.tenant_provider,
+            Client.company_id == target.company_id,
+        )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
 async def _forward_text_to_chatwoot(
     session: AsyncSession,
     event: WhatsAppEvent,
@@ -3359,77 +3529,17 @@ async def _forward_text_to_chatwoot(
     in ``forwarded_chatwoot_conversation_id`` — never in
     ``chatwoot_conversation_id``, which stays a Chatwoot-origin source marker.
     """
-    target: ReplyContextTarget | None = None
-    inbox_id: int | None = None
-    exact_conversation_id: int | None = None
-    destination_route = ChatwootRoute.GENERAL
-    if reply_to_provider_message_id:
-        # Resolve and prove tenant identity before a Chatwoot client exists or a
-        # conversation is selected. Unknown targets intentionally stay General.
-        target = await _get_reply_context_target(
-            session,
-            reply_to_provider_message_id,
-            phone_e164=phone_e164,
-        )
-        if target is not None:
-            if target.exact_conversation:
-                if target.tenant_error is not None:
-                    _raise_inbound_tenant_route_error(event, target.tenant_error, action="reply")
-                exact_conversation_id = optional_chatwoot_id(target.chatwoot_conversation_id)
-                exact_message_id = optional_chatwoot_id(target.chatwoot_message_id)
-                if exact_conversation_id in (None, 0) or exact_message_id in (None, 0):
-                    _raise_inbound_tenant_route_error(
-                        event,
-                        "invalid_prior_inbound_conversation",
-                        action="reply",
-                    )
-            else:
-                destination_route = target.chatwoot_route
-                inbox_id, routing_error = _inbound_target_inbox(
-                    chatwoot_route=target.chatwoot_route,
-                    tenant_provider=target.tenant_provider,
-                    company_id=target.company_id,
-                    tenant_error=target.tenant_error,
-                )
-                if routing_error is not None:
-                    _raise_inbound_tenant_route_error(event, routing_error, action="reply")
-
-    if _inbound_mode_forces_general():
-        # One-inbox display rollback: drop any branch destination and any
-        # cross-inbox conversation, so nothing is shown in — or threaded into —
-        # an inbox the operator is not looking at.
-        inbox_id = None
-        exact_conversation_id = None
-        destination_route = ChatwootRoute.GENERAL
-    elif exact_conversation_id is None and inbox_id is None:
-        affinity_inbox, affinity_route, affinity_error = await _inbound_affinity_inbox(session, phone_e164)
-        if affinity_error is not None:
-            _raise_inbound_tenant_route_error(event, affinity_error, action="reply")
-        if affinity_inbox is not None:
-            inbox_id = affinity_inbox
-            destination_route = affinity_route
-
-    if exact_conversation_id is None and inbox_id is None:
-        inbox_id, routing_error = _inbound_general_inbox()
-        if routing_error is not None:
-            _raise_inbound_tenant_route_error(event, routing_error, action="reply")
-
-    client_name: str | None = None
-    if exact_conversation_id is None and destination_route is ChatwootRoute.TENANT:
-        variants = _phone_variants(phone_e164)
-        stmt = (
-            select(Client.display_name)
-            .where(Client.phone_e164.in_(variants))
-            .where(Client.display_name.is_not(None))
-            .limit(1)
-        )
-        if target is not None:
-            stmt = stmt.where(
-                Client.provider == target.tenant_provider,
-                Client.company_id == target.company_id,
-            )
-        res = await session.execute(stmt)
-        client_name = res.scalar_one_or_none()
+    destination = await _resolve_inbound_destination(
+        session,
+        event,
+        phone_e164=phone_e164,
+        reply_to_provider_message_id=reply_to_provider_message_id,
+        action="reply",
+    )
+    target = destination.target
+    inbox_id = destination.inbox_id
+    exact_conversation_id = destination.exact_conversation_id
+    client_name = await _resolve_inbound_contact_name(session, destination, phone_e164=phone_e164)
 
     cw = ChatwootClient(inbox_id=inbox_id) if inbox_id is not None else ChatwootClient()
     try:
@@ -3532,6 +3642,715 @@ async def _forward_text_to_chatwoot(
         safe_log_value(message_id, limit=32),
         content_attributes is not None,
     )
+
+
+def _raise_inbound_audio_error(
+    event: WhatsAppEvent,
+    reason: str,
+    *,
+    conversation_id: int | None = None,
+) -> None:
+    """Persist a stable technical reason, then fail the event closed.
+
+    The reason is the diagnosable state. It names WHY the recording did not
+    land and, when one was already chosen, WHICH Chatwoot conversation to look
+    in — and nothing else: no access token, no Meta download URL, no phone
+    number, no webhook body, no byte of audio, no Chatwoot response body.
+
+    Failing closed is the point. ``process_one_event`` commits this event as
+    ``failed``, and a failed event is not picked up again by ``lock_next_batch``
+    or by the stale-``processing`` recovery, so an indeterminate attachment POST
+    can never be repeated blindly by the worker loop. Re-examining it is an
+    explicit operator action, and by then the reconciliation below will answer
+    the duplicate question for itself.
+    """
+    detail = reason if conversation_id is None else f"{reason} conversation_id={conversation_id}"
+    safe_error = f"inbound audio failed: {detail}"
+    event.error = safe_error
+    logger.warning(
+        "chatwoot: inbound audio blocked event_id=%s reason=%s conversation_id=%s",
+        event.id,
+        reason,
+        safe_log_value(conversation_id, limit=32),
+    )
+    raise RuntimeError(safe_error) from None
+
+
+async def _prior_forwarded_inbound_ids(
+    session: AsyncSession,
+    event: WhatsAppEvent,
+    *,
+    wamid: str,
+    phone_e164: str,
+) -> tuple[int, int] | None:
+    """The Chatwoot message/conversation a PREVIOUS envelope of this wamid became.
+
+    The event row cannot be the deduplication boundary for a recording. Meta
+    may redeliver the same message inside a different webhook envelope, and the
+    ingress stores that as a NEW event with a ``dedupe_key`` of its own — so the
+    only thing that identifies the message across envelopes is its wamid.
+
+    Scoped to the sender's phone as defense-in-depth, exactly like the reply
+    context lookup, so a malformed or spoofed id cannot resolve to another
+    client's conversation. Only a COMPLETE pair is evidence; an incomplete row
+    is an earlier attempt that did not land and proves nothing. Two distinct
+    complete pairs are refused rather than chosen between.
+    """
+    stmt = (
+        select(WhatsAppEvent)
+        .where(WhatsAppEvent.whatsapp_message_id == wamid)
+        .where(WhatsAppEvent.dedupe_key.like("wa:%"))
+        .order_by(WhatsAppEvent.received_at.desc(), WhatsAppEvent.id.desc())
+        .limit(20)
+    )
+    if event.id is not None:
+        stmt = stmt.where(WhatsAppEvent.id != event.id)
+
+    pairs: set[tuple[int, int]] = set()
+    for candidate in (await session.execute(stmt)).scalars().all():
+        candidate_payload = candidate.payload or {}
+        if not isinstance(candidate_payload, dict):
+            continue
+        if not _payload_message_from_matches_phone(candidate_payload, phone_e164):
+            continue
+        message_id = optional_chatwoot_id(candidate.chatwoot_message_id)
+        conversation_id = optional_chatwoot_id(candidate.forwarded_chatwoot_conversation_id)
+        if message_id in (None, 0) or conversation_id in (None, 0):
+            continue
+        pairs.add((int(message_id), int(conversation_id)))
+
+    if not pairs:
+        return None
+    if len(pairs) > 1:
+        _raise_inbound_audio_error(event, "ambiguous_prior_forwarded_message")
+    return next(iter(pairs))
+
+
+# How long an attempt must have been outstanding before a recovery pass may
+# treat it as abandoned. A claim taken a second ago is not a crashed delivery,
+# it is a delivery: the worker that owns it may be mid-upload, and reconciling
+# underneath it would read the conversation before Chatwoot finished writing.
+_AUDIO_DELIVERY_RECOVERY_MIN_AGE_SEC: Final[int] = 120
+
+# How many abandoned attempts one recovery pass settles. Bounded because the
+# pass runs before an ordinary poll cycle and must not delay it, and because
+# each row costs one Chatwoot read.
+_AUDIO_DELIVERY_RECOVERY_BATCH = 20
+
+
+async def _forward_audio_to_chatwoot(
+    session: AsyncSession,
+    event: WhatsAppEvent,
+    *,
+    phone_e164: str,
+    phone_number_id: object,
+    media_id: object,
+    media_mime_type: object,
+    media_voice: bool,
+    reply_to_provider_message_id: str | None,
+    whatsapp_message_id: str | None,
+    session_maker: async_sessionmaker[AsyncSession] | None = None,
+) -> int | None:
+    """Deliver ONE inbound WhatsApp audio into the operator's conversation.
+
+    Inbound-only. Nothing is ever sent back to WhatsApp from here, no command is
+    executed and no acknowledgement is produced: a customer sending a voice note
+    is not a customer sending a word.
+
+    Exactly-once comes from a durable CLAIM, not from a search
+    ------------------------------------------------------------
+    ``whatsapp_inbound_audio_deliveries`` holds one row per
+    ``(Chatwoot installation, wamid)``, inserted before the POST in a
+    transaction of its own. Its unique key is the right to create the message:
+    one caller inserts it, everybody else is told to reconcile.
+
+    Asking Chatwoot "is it there already?" cannot do that job, and the two ways
+    it fails are the two defects this path used to have:
+
+    * a bounded page walk of a LONG conversation runs out of budget, and when
+      that answer was allowed to block the POST, a customer's first recording
+      never arrived in a busy chat. Raising the page budget only moves the
+      number at which it happens;
+    * an EMPTY answer moments after a timed-out POST is not proof that nothing
+      was created — Chatwoot may still be committing the upload. Treating it as
+      proof is how a lost response becomes a second recording.
+
+    So the bounded search survives in exactly one role: settling an attempt the
+    claim already says was begun. It is never consulted on a first delivery.
+
+    The order of the steps, and why each one is where it is
+    ------------------------------------------------------
+    1. **This event, already settled.** A complete pair on the row means an
+       earlier run of this event finished. Adopt it; make no request.
+    2. **Another envelope of the same wamid.** A redelivery arrives as a new
+       event row with its own ``dedupe_key``, so the wamid is the boundary.
+    3. **A settled claim.** Covers the case the event rows cannot: the POST
+       landed and the event transaction did not commit. No media is fetched.
+    4. **Resolve the conversation, then fetch the media.** Both are safe reads,
+       and the media read is bounded, retried once and deadline-capped in
+       ``whatsapp_media``. Deliberately BEFORE the claim, so a stale link or an
+       unsupported type never takes a claim it would then have to give back.
+    5. **Claim, then POST.** Without the claim there is no POST at all.
+    6. **Reconcile an unknown outcome.** A proven refusal or failure before
+       sending releases the claim. For an ambiguous response, including HTTP
+       422, read the original conversation. If the message is still missing,
+       keep the claim for the recovery pass.
+
+    ``chatwoot_message_id`` and ``forwarded_chatwoot_conversation_id`` are
+    written only after delivery is CONFIRMED, and ``chatwoot_conversation_id``
+    is left alone — it means "this event came from Chatwoot", and populating it
+    here would make a Meta-origin recording look like a mirror of our own
+    message.
+
+    ``session_maker`` is the factory the claim's own transactions come from. It
+    must not be the caller's session: the event transaction rolls back on
+    failure and the process can die mid-attempt, and the claim has to survive
+    both — the same reason the inbound consent write has a transaction of its
+    own.
+    """
+    maker = session_maker if session_maker is not None else SessionLocal
+
+    wamid = _normalize_reply_context_id(whatsapp_message_id)
+    if wamid is None:
+        _raise_inbound_audio_error(event, "missing_inbound_message_id")
+    media = nonempty_str(media_id)
+    if media is None:
+        _raise_inbound_audio_error(event, "missing_media_id")
+    route_phone_number_id = nonempty_str(phone_number_id)
+    if route_phone_number_id is None:
+        # The media endpoint is scoped to the business number the message
+        # actually arrived on. Without it there is nothing to scope the read to,
+        # and guessing one from configuration could read another number's media.
+        _raise_inbound_audio_error(event, "missing_route_phone_number_id")
+
+    settled_message_id = optional_chatwoot_id(event.chatwoot_message_id)
+    settled_conversation_id = optional_chatwoot_id(event.forwarded_chatwoot_conversation_id)
+    if settled_message_id not in (None, 0) and settled_conversation_id not in (None, 0):
+        event.error = None
+        logger.info(
+            "inbound_audio: event already settled event_id=%s conversation_id=%s message_id=%s",
+            event.id,
+            safe_log_value(settled_conversation_id, limit=32),
+            safe_log_value(settled_message_id, limit=32),
+        )
+        return settled_message_id
+
+    prior = await _prior_forwarded_inbound_ids(session, event, wamid=wamid, phone_e164=phone_e164)
+    if prior is not None:
+        prior_message_id, prior_conversation_id = prior
+        _adopt_delivered_audio(
+            event,
+            conversation_id=prior_conversation_id,
+            message_id=prior_message_id,
+            how="another envelope",
+        )
+        return prior_message_id
+
+    # The attempt already on record is looked for BEFORE routing is resolved,
+    # before a conversation is opened and before any media is fetched, because a
+    # webhook redelivery must cost none of those. The client built here carries
+    # no inbox on purpose: it is used only to ask the registry's question and,
+    # if there is an outstanding attempt, to READ the conversation that attempt
+    # named — and a Chatwoot conversation id is account-global, so reading one
+    # does not depend on which inbox a client points at.
+    lookup_client = ChatwootClient()
+    try:
+        installation_id = lookup_client.installation_id
+        if installation_id is None:
+            # Without a namespace the claim cannot be keyed, and without the
+            # claim there is nothing stopping a redelivery from creating a
+            # second recording. Refuse rather than deliver unprotected.
+            _raise_inbound_audio_error(event, "delivery_claim_unavailable")
+
+        recorded = await find_audio_delivery(
+            maker,
+            installation_id=installation_id,
+            provider_message_id=wamid,
+        )
+        if recorded is not None and recorded.chatwoot_message_id is not None:
+            _adopt_delivered_audio(
+                event,
+                conversation_id=recorded.conversation_id,
+                message_id=recorded.chatwoot_message_id,
+                how="recorded attempt",
+            )
+            return recorded.chatwoot_message_id
+        if recorded is not None:
+            # An attempt was begun and never proven. Only the conversation IT
+            # chose may be read: today's routing can legitimately resolve
+            # somewhere else, and looking there would find nothing and invite a
+            # second POST for a recording the operator may already have.
+            return await _settle_unknown_audio_attempt(
+                session=session,
+                event=event,
+                cw=lookup_client,
+                maker=maker,
+                installation_id=installation_id,
+                wamid=wamid,
+                conversation_id=recorded.conversation_id,
+                reason_prefix="outstanding_attempt_unsettled",
+            )
+    finally:
+        await lookup_client.aclose()
+
+    destination = await _resolve_inbound_destination(
+        session,
+        event,
+        phone_e164=phone_e164,
+        reply_to_provider_message_id=reply_to_provider_message_id,
+        action="audio",
+    )
+    client_name = await _resolve_inbound_contact_name(session, destination, phone_e164=phone_e164)
+
+    cw = ChatwootClient(inbox_id=destination.inbox_id) if destination.inbox_id is not None else ChatwootClient()
+    try:
+        if destination.exact_conversation_id is not None:
+            conversation_id = destination.exact_conversation_id
+        else:
+            try:
+                conversation_id = await cw.get_or_create_incoming_conversation(
+                    phone_e164,
+                    contact_name=client_name,
+                )
+            except Exception as exc:
+                _raise_inbound_audio_error(event, f"conversation_unresolved:{type(exc).__name__}")
+
+        try:
+            audio = await download_inbound_audio(
+                media_id=media,
+                phone_number_id=route_phone_number_id,
+                declared_mime_type=media_mime_type,
+                voice=media_voice,
+            )
+        except InboundMediaError as exc:
+            _raise_inbound_audio_error(event, exc.reason, conversation_id=conversation_id)
+
+        claim = await claim_audio_delivery(
+            maker,
+            installation_id=installation_id,
+            provider_message_id=wamid,
+            conversation_id=conversation_id,
+            inbox_id=cw.inbox_id,
+            # Recorded now, so a late confirmation can find its way back to
+            # THIS event even when the transaction below never commits and the
+            # event's own wamid column stays NULL.
+            whatsapp_event_id=event.id,
+        )
+        if claim is None:
+            _raise_inbound_audio_error(event, "delivery_claim_unavailable", conversation_id=conversation_id)
+
+        if claim.chatwoot_message_id is not None:
+            _adopt_delivered_audio(
+                event,
+                conversation_id=claim.conversation_id,
+                message_id=claim.chatwoot_message_id,
+                how="settled claim",
+            )
+            return claim.chatwoot_message_id
+
+        if not claim.granted:
+            # Somebody else began this delivery — another webhook envelope of
+            # the same wamid, or a pass that died. Its outcome is unknown, so
+            # the ORIGINAL conversation is read once. Never the one resolved
+            # just now: re-resolving could name a different thread.
+            return await _settle_unknown_audio_attempt(
+                session=session,
+                event=event,
+                cw=cw,
+                maker=maker,
+                installation_id=installation_id,
+                wamid=wamid,
+                conversation_id=claim.conversation_id,
+                reason_prefix="concurrent_attempt_unsettled",
+            )
+
+        try:
+            message_id = await cw.send_incoming_attachment(
+                conversation_id,
+                attachment=audio.content,
+                filename=audio.filename,
+                mime_type=audio.mime_type,
+                source_id=wamid,
+            )
+        except ChatwootAttachmentError as exc:
+            if not exc.outcome_unknown:
+                # Delivery never happened. A later webhook can safely try again.
+                await release_audio_delivery_claim(
+                    maker,
+                    installation_id=installation_id,
+                    provider_message_id=wamid,
+                )
+                _raise_inbound_audio_error(
+                    event,
+                    f"attachment_not_created:{exc.reason}",
+                    conversation_id=conversation_id,
+                )
+            return await _settle_unknown_audio_attempt(
+                session=session,
+                event=event,
+                cw=cw,
+                maker=maker,
+                installation_id=installation_id,
+                wamid=wamid,
+                conversation_id=conversation_id,
+                reason_prefix=f"attachment_outcome_unknown:{exc.reason}",
+            )
+
+        await settle_audio_delivery(
+            maker,
+            installation_id=installation_id,
+            provider_message_id=wamid,
+            chatwoot_message_id=message_id,
+            settled_at=utcnow(),
+        )
+    finally:
+        await cw.aclose()
+
+    event.forwarded_chatwoot_conversation_id = conversation_id
+    event.chatwoot_message_id = message_id
+    event.error = None
+    # Technical ids, the proven media type and the byte count only — never the
+    # media id, the download URL, the phone number or the audio itself.
+    logger.info(
+        "inbound_audio: forwarded to Chatwoot event_id=%s conversation_id=%s message_id=%s mime=%s bytes=%s voice=%s",
+        event.id,
+        safe_log_value(conversation_id, limit=32),
+        safe_log_value(message_id, limit=32),
+        audio.mime_type,
+        audio.size_bytes,
+        audio.voice,
+    )
+    return message_id
+
+
+def _adopt_delivered_audio(
+    event: WhatsAppEvent,
+    *,
+    conversation_id: int,
+    message_id: int,
+    how: str,
+) -> None:
+    """Record a recording somebody else already delivered. No request, no POST."""
+    event.forwarded_chatwoot_conversation_id = conversation_id
+    event.chatwoot_message_id = message_id
+    event.error = None
+    logger.info(
+        "inbound_audio: adopted an existing delivery event_id=%s conversation_id=%s message_id=%s source=%s",
+        event.id,
+        safe_log_value(conversation_id, limit=32),
+        safe_log_value(message_id, limit=32),
+        how,
+    )
+
+
+async def _settle_unknown_audio_attempt(
+    *,
+    session: AsyncSession,
+    event: WhatsAppEvent,
+    cw: ChatwootClient,
+    maker: async_sessionmaker[AsyncSession],
+    installation_id: str,
+    wamid: str,
+    conversation_id: int,
+    reason_prefix: str,
+) -> int:
+    """Read the attempt's own conversation ONCE, and never post.
+
+    Finding the message settles the claim and the event. Not finding it is not
+    the opposite answer: an empty page straight after a timed-out POST is
+    exactly what a Chatwoot that is still committing the upload looks like. So
+    the reason is recorded on the claim, the event fails closed, and the
+    recovery pass asks again later — with no second POST in between.
+    """
+    lookup = await cw.find_incoming_audio_message(conversation_id, wamid)
+    if lookup.message_id is not None:
+        await settle_audio_delivery(
+            maker,
+            installation_id=installation_id,
+            provider_message_id=wamid,
+            chatwoot_message_id=lookup.message_id,
+            settled_at=utcnow(),
+        )
+        _adopt_delivered_audio(
+            event,
+            conversation_id=conversation_id,
+            message_id=lookup.message_id,
+            how="reconciled attempt",
+        )
+        return lookup.message_id
+
+    reason = f"{reason_prefix}:{lookup.reason}"
+    await record_audio_delivery_reason(
+        maker,
+        installation_id=installation_id,
+        provider_message_id=wamid,
+        reason=reason,
+    )
+    _raise_inbound_audio_error(event, reason, conversation_id=conversation_id)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+async def recover_inbound_audio_deliveries(
+    *,
+    session_maker: async_sessionmaker[AsyncSession] | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Finish inbound audio deliveries that were begun and left unfinished.
+
+    The narrow half of crash recovery, and narrow on purpose: it touches only
+    ``whatsapp_inbound_audio_deliveries`` rows this installation claimed and the
+    one ``whatsapp_events`` row each of them names. Every other event type keeps
+    the recovery rules it already had, and nothing here ever POSTs.
+
+    Two kinds of unfinished, because a settle alone leaves a second window open:
+
+    * the outcome was never proven — the conversation the attempt named is read
+      once, and a message found there settles the claim;
+    * the outcome was proven and the EVENT does not say so — the POST landed and
+      the event transaction never committed, or the process stopped between the
+      registry write and the event update. The recording is in Chatwoot while
+      the event still looks like a failure, which is what makes the next text
+      reply lose its native target.
+
+    Bounded to :data:`_AUDIO_DELIVERY_RECOVERY_BATCH` rows a pass, and the
+    cursor advances for EVERY row examined — including the ones it could not
+    finish. Without that, twenty attempts that can never be confirmed would be
+    re-read on every pass and the twenty-first would never be looked at.
+
+    Returns how many attempts this pass brought to a finished state.
+    """
+    maker = session_maker if session_maker is not None else SessionLocal
+    moment = now or utcnow()
+
+    cw = ChatwootClient()
+    try:
+        installation_id = cw.installation_id
+        if installation_id is None:
+            return 0
+        outstanding = await deliveries_needing_attention(
+            maker,
+            installation_id=installation_id,
+            started_before=moment - timedelta(seconds=_AUDIO_DELIVERY_RECOVERY_MIN_AGE_SEC),
+            limit=_AUDIO_DELIVERY_RECOVERY_BATCH,
+        )
+    finally:
+        await cw.aclose()
+
+    recovered = 0
+    for attempt in outstanding:
+        try:
+            if await _recover_one_audio_delivery(
+                maker,
+                attempt,
+                installation_id=installation_id,
+                moment=moment,
+            ):
+                recovered += 1
+        except Exception as exc:
+            # One stuck attempt must never stop the rest of the queue.
+            logger.error(
+                "inbound_audio_recovery: attempt failed conversation_id=%s error_type=%s",
+                safe_log_value(attempt.conversation_id, limit=32),
+                type(exc).__name__,
+            )
+        finally:
+            # Advanced whatever happened: this is what keeps the bounded pass
+            # moving through the queue instead of re-reading its head.
+            await touch_audio_delivery_checked(
+                maker,
+                installation_id=installation_id,
+                provider_message_id=attempt.provider_message_id,
+                checked_at=moment,
+            )
+    return recovered
+
+
+async def _recover_one_audio_delivery(
+    maker: async_sessionmaker[AsyncSession],
+    attempt: AudioDeliveryAttempt,
+    *,
+    installation_id: str,
+    moment: datetime,
+) -> bool:
+    """Prove one attempt's message if needed, then bring its event in line."""
+    message_id = attempt.chatwoot_message_id
+    if message_id is None:
+        client = ChatwootClient(inbox_id=attempt.inbox_id) if attempt.inbox_id is not None else ChatwootClient()
+        try:
+            lookup = await client.find_incoming_audio_message(
+                attempt.conversation_id,
+                attempt.provider_message_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "inbound_audio_recovery: lookup failed conversation_id=%s error_type=%s",
+                safe_log_value(attempt.conversation_id, limit=32),
+                type(exc).__name__,
+            )
+            return False
+        finally:
+            await client.aclose()
+
+        if lookup.message_id is None:
+            # Not found is not proof of absence, so the attempt stays on record
+            # and nothing is posted. The next pass asks again.
+            logger.info(
+                "inbound_audio_recovery: still unproven conversation_id=%s reason=%s",
+                safe_log_value(attempt.conversation_id, limit=32),
+                lookup.reason,
+            )
+            return False
+
+        message_id = lookup.message_id
+        await settle_audio_delivery(
+            maker,
+            installation_id=installation_id,
+            provider_message_id=attempt.provider_message_id,
+            chatwoot_message_id=message_id,
+            settled_at=moment,
+        )
+
+    if attempt.whatsapp_event_id is None:
+        # An attempt recorded before the event link existed. The message is
+        # proven and there is nothing this pass can reconcile it with.
+        logger.info(
+            "inbound_audio_recovery: settled with no linked event conversation_id=%s message_id=%s",
+            safe_log_value(attempt.conversation_id, limit=32),
+            safe_log_value(message_id, limit=32),
+        )
+        return True
+
+    outcome = await _reconcile_audio_event(
+        maker,
+        event_id=attempt.whatsapp_event_id,
+        wamid=attempt.provider_message_id,
+        conversation_id=attempt.conversation_id,
+        message_id=message_id,
+    )
+    if outcome in _AUDIO_EVENT_RECONCILED_OUTCOMES:
+        logger.info(
+            "inbound_audio_recovery: reconciled event_id=%s conversation_id=%s message_id=%s outcome=%s",
+            attempt.whatsapp_event_id,
+            safe_log_value(attempt.conversation_id, limit=32),
+            safe_log_value(message_id, limit=32),
+            outcome,
+        )
+        return True
+
+    # Locked by a live worker transaction, gone, or holding a different message.
+    # None of those is a success, and none of them licenses a POST.
+    await record_audio_delivery_reason(
+        maker,
+        installation_id=installation_id,
+        provider_message_id=attempt.provider_message_id,
+        reason=f"event_not_reconciled:{outcome}",
+    )
+    logger.info(
+        "inbound_audio_recovery: event not reconciled event_id=%s outcome=%s",
+        attempt.whatsapp_event_id,
+        outcome,
+    )
+    return False
+
+
+# The prefix `_raise_inbound_audio_error` writes, and the only error a late
+# confirmation of an audio delivery is allowed to clear. An event that failed
+# for some other reason keeps its own error and its own status.
+_AUDIO_EVENT_ERROR_PREFIX: Final = "inbound audio failed: "
+
+# Outcomes of `_reconcile_audio_event` that mean the event now agrees with the
+# registry. Everything else is explicitly NOT a success — in particular a zero
+# row count, which on its own says only that nothing was written.
+_AUDIO_EVENT_RECONCILED_OUTCOMES: Final[frozenset[str]] = frozenset({"updated", "already_consistent"})
+
+# Statuses a proven delivery may complete. `received` is deliberately absent:
+# that event has not been claimed by a worker yet, and marking it processed
+# would skip the handling it is still waiting for. `processing` is included
+# because an interrupted audio delivery leaves exactly that, and — unlike an
+# operator relay — nothing else ever re-queues or finishes it.
+_AUDIO_EVENT_UNFINISHED_STATUSES: Final[frozenset[str]] = frozenset({"failed", "processing"})
+
+
+async def _reconcile_audio_event(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    event_id: int,
+    wamid: str,
+    conversation_id: int,
+    message_id: int,
+) -> str:
+    """Make ONE event row agree with a proven delivery. Own transaction.
+
+    Writes the wamid as well as the Chatwoot pair, because the wamid is the
+    other thing a rolled-back event transaction lost: ``handle_event`` stamps
+    ``whatsapp_message_id`` inside that transaction, so the event this attempt
+    belongs to may still carry NULL there — which is the state the real
+    production webhook is in. Without it the next text reply has nothing to
+    resolve its ``in_reply_to`` against.
+
+    The status is completed when the delivery is proven and the event is still
+    unfinished — ``failed`` with this delivery's own error, or ``processing``
+    with no error at all, which is what an interrupted delivery leaves behind.
+    An event carrying somebody ELSE's error keeps its verdict and its status: a
+    late audio confirmation records the ids but must not launder a failure it
+    knows nothing about.
+
+    Returns a named outcome rather than a row count, because a row count of
+    zero is not an answer. The row may be LOCKED by a live worker transaction —
+    read with ``SKIP LOCKED`` and told apart from a missing row by a second,
+    lock-free read — it may be gone, or it may already name a DIFFERENT
+    message, and the caller has to treat those differently from done.
+    """
+    async with session_maker() as session:
+        async with session.begin():
+            event = (
+                await session.execute(
+                    select(WhatsAppEvent).where(WhatsAppEvent.id == event_id).with_for_update(skip_locked=True)
+                )
+            ).scalar_one_or_none()
+            if event is None:
+                # SKIP LOCKED hides a locked row exactly as it hides a missing
+                # one, so ask again without the lock to tell them apart.
+                still_there = (
+                    await session.execute(select(WhatsAppEvent.id).where(WhatsAppEvent.id == event_id))
+                ).scalar_one_or_none()
+                return "locked" if still_there is not None else "missing"
+
+            recorded_message_id = optional_chatwoot_id(event.chatwoot_message_id)
+            if recorded_message_id not in (None, 0) and recorded_message_id != message_id:
+                # The event names another Chatwoot message. Overwriting it would
+                # destroy the only record of whatever that was.
+                return "conflict"
+
+            consistent = (
+                recorded_message_id == message_id
+                and optional_chatwoot_id(event.forwarded_chatwoot_conversation_id) == conversation_id
+            )
+            if not consistent:
+                event.chatwoot_message_id = message_id
+                event.forwarded_chatwoot_conversation_id = conversation_id
+            if not event.whatsapp_message_id:
+                event.whatsapp_message_id = wamid
+            own_error = isinstance(event.error, str) and event.error.startswith(_AUDIO_EVENT_ERROR_PREFIX)
+            foreign_error = bool(event.error) and not own_error
+            if own_error:
+                event.error = None
+
+            finished = False
+            if not foreign_error and event.status in _AUDIO_EVENT_UNFINISHED_STATUSES:
+                # The delivery is proven, so the event is done. `processing`
+                # with no error is the shape a crash leaves behind, and nothing
+                # else ever clears it: the stale-`processing` recovery is
+                # scoped in SQL to operator-relay payloads, so an audio event
+                # would sit there for ever and no report would count it.
+                event.status = "processed"
+                if event.processed_at is None:
+                    event.processed_at = utcnow()
+                finished = True
+
+            if own_error or finished or not consistent:
+                return "updated"
+            return "already_consistent"
 
 
 @dataclass(frozen=True)
@@ -5579,6 +6398,33 @@ async def handle_event(
         )
         return
 
+    # Inbound audio: delivered to Chatwoot and nothing else. Before the
+    # text/command branches for the same reason the reaction is — a recording
+    # carries no text, so every one of them would read it as an empty message
+    # and the audio would be dropped. Nothing is ever sent back to the customer
+    # and no command can be triggered by a voice note.
+    if action.get("kind") == "audio":
+        if chatwoot_origin:
+            logger.info(
+                "Skipping Chatwoot delivery for chatwoot-origin audio event id=%s dedupe_key=%s",
+                event.id,
+                safe_log_value(event.dedupe_key, limit=128),
+            )
+            event.error = None
+            return
+        await _forward_audio_to_chatwoot(
+            session,
+            event,
+            phone_e164=phone_e164,
+            phone_number_id=phone_number_id,
+            media_id=action.get("media_id"),
+            media_mime_type=action.get("media_mime_type"),
+            media_voice=action.get("media_voice") is True,
+            reply_to_provider_message_id=reply_to_provider_message_id,
+            whatsapp_message_id=action.get("whatsapp_message_id"),
+        )
+        return
+
     if text and cmd is None:
         if chatwoot_origin:
             logger.debug(
@@ -5879,6 +6725,7 @@ class PollCycleStats:
     """Outcome of a single production poll iteration (for tests/observability)."""
 
     recovery: RecoveryStats | None = None
+    audio_deliveries_settled: int = 0
     processed: int = 0
     failed: int = 0
 
@@ -5901,6 +6748,17 @@ async def run_poll_cycle(
     stats = PollCycleStats()
     if run_recovery:
         stats.recovery = await recover_operator_relay_lifecycle(provider)
+        # Narrow, read-only, and never a send: an inbound audio whose POST
+        # landed while the worker was stopped is settled from the conversation
+        # the attempt recorded. A failure here must not cost the batch below,
+        # which is the only thing that moves new events.
+        try:
+            stats.audio_deliveries_settled = await recover_inbound_audio_deliveries()
+        except Exception as exc:
+            logger.error(
+                "inbound_audio_recovery: pass failed error_type=%s",
+                type(exc).__name__,
+            )
 
     async with SessionLocal() as session:
         async with session.begin():
