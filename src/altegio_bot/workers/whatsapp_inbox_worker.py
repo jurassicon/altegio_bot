@@ -3708,16 +3708,33 @@ class _InboundMediaSpec:
       would settle its claim and leave the clip undelivered;
     * ``error_prefix`` is the only error a late confirmation of this kind may
       clear, so a video confirmation cannot launder an audio failure;
-    * ``log_label`` and ``log_details`` keep each kind's log lines greppable and
-      carry nothing but technical facts.
+    * ``log_label``, ``blocked_marker`` and ``log_details`` keep each kind's log
+      lines greppable and carry nothing but technical facts.
+
+    ``blocked_marker`` is spelled out per kind rather than composed from
+    ``log_label`` because the audio one is an OPERATIONAL CONTRACT, not a
+    cosmetic string: the deployment's log filter is
+    ``inbound_audio:|inbound audio blocked|inbound_audio_recovery:``, and audio
+    refusals have always been written with spaces — "inbound audio blocked".
+    Composing the marker from ``log_label`` silently produced
+    "inbound_audio blocked", which that filter does not match, so every audio
+    refusal became invisible to the people watching for it. The video marker is
+    its own string for the same reason: a separate word an operator can grep for
+    on its own.
     """
 
     kind: str
     error_prefix: str
     log_label: str
+    blocked_marker: str
     retrieve: Callable[..., Awaitable[Any]]
     find_message: Callable[[ChatwootClient, int, str], Awaitable[Any]]
     log_details: Callable[[Any, str], str]
+
+    @property
+    def recovery_log_label(self) -> str:
+        """The recovery pass's prefix: ``inbound_audio_recovery`` for audio."""
+        return f"{self.log_label}_recovery"
 
 
 async def _retrieve_inbound_audio(
@@ -3756,6 +3773,8 @@ _AUDIO_MEDIA_SPEC: Final[_InboundMediaSpec] = _InboundMediaSpec(
     kind=MEDIA_KIND_AUDIO,
     error_prefix="inbound audio failed: ",
     log_label="inbound_audio",
+    # Unchanged since the audio path shipped, and watched by a deployed filter.
+    blocked_marker="inbound audio blocked",
     retrieve=_retrieve_inbound_audio,
     find_message=lambda cw, conversation_id, wamid: cw.find_incoming_audio_message(conversation_id, wamid),
     # `voice` marks a recorded note; an audio file picked from the gallery omits
@@ -3768,6 +3787,7 @@ _VIDEO_MEDIA_SPEC: Final[_InboundMediaSpec] = _InboundMediaSpec(
     kind=MEDIA_KIND_VIDEO,
     error_prefix="inbound video failed: ",
     log_label="inbound_video",
+    blocked_marker="inbound video blocked",
     retrieve=_retrieve_inbound_video,
     find_message=lambda cw, conversation_id, wamid: cw.find_incoming_video_message(conversation_id, wamid),
     # Whether a caption travelled with the clip, never the caption itself: the
@@ -3791,6 +3811,7 @@ def _raise_inbound_media_error(
     *,
     spec: _InboundMediaSpec,
     conversation_id: int | None = None,
+    bind_event: bool = True,
 ) -> None:
     """Persist a stable technical reason, then fail the event closed.
 
@@ -3808,10 +3829,15 @@ def _raise_inbound_media_error(
     """
     detail = reason if conversation_id is None else f"{reason} conversation_id={conversation_id}"
     safe_error = f"{spec.error_prefix}{detail}"
-    event.error = safe_error
+    if bind_event:
+        # Only the message the event row REPRESENTS may write its verdict there.
+        # A second clip in the same delivery that stamped its own failure here
+        # would overwrite the first message's outcome — which is the one
+        # `process_one_event` commits and an operator reads.
+        event.error = safe_error
     logger.warning(
-        "chatwoot: %s blocked event_id=%s reason=%s conversation_id=%s",
-        spec.log_label,
+        "chatwoot: %s event_id=%s reason=%s conversation_id=%s",
+        spec.blocked_marker,
         event.id,
         reason,
         safe_log_value(conversation_id, limit=32),
@@ -3841,6 +3867,7 @@ async def _prior_forwarded_inbound_ids(
     wamid: str,
     phone_e164: str,
     spec: _InboundMediaSpec,
+    bind_event: bool = True,
 ) -> tuple[int, int] | None:
     """The Chatwoot message/conversation a PREVIOUS envelope of this wamid became.
 
@@ -3885,7 +3912,12 @@ async def _prior_forwarded_inbound_ids(
     if not pairs:
         return None
     if len(pairs) > 1:
-        _raise_inbound_media_error(event, "ambiguous_prior_forwarded_message", spec=spec)
+        _raise_inbound_media_error(
+            event,
+            "ambiguous_prior_forwarded_message",
+            spec=spec,
+            bind_event=bind_event,
+        )
     return next(iter(pairs))
 
 
@@ -3943,6 +3975,7 @@ async def _forward_video_to_chatwoot(
     reply_to_provider_message_id: str | None,
     whatsapp_message_id: str | None,
     session_maker: async_sessionmaker[AsyncSession] | None = None,
+    bind_event: bool = True,
 ) -> int | None:
     """Deliver ONE inbound WhatsApp video into the operator's conversation.
 
@@ -3950,6 +3983,9 @@ async def _forward_video_to_chatwoot(
     incoming message rather than as a second one, so the operator reads it next
     to the player. It is content, never a command: a clip captioned ``STOP``
     does not touch the customer's marketing consent.
+
+    ``bind_event`` says whether this clip is the message the event row
+    represents. See :func:`_forward_media_to_chatwoot`.
     """
     return await _forward_media_to_chatwoot(
         session,
@@ -3964,7 +4000,106 @@ async def _forward_video_to_chatwoot(
         reply_to_provider_message_id=reply_to_provider_message_id,
         whatsapp_message_id=whatsapp_message_id,
         session_maker=session_maker,
+        bind_event=bind_event,
     )
+
+
+async def _forward_inbound_videos(
+    session: AsyncSession,
+    event: WhatsAppEvent,
+    *,
+    actions: list[dict[str, Any]],
+    primary: dict[str, Any],
+    chatwoot_origin: bool,
+) -> None:
+    """Deliver EVERY accepted clip in one delivery, not just the first message.
+
+    One Meta webhook can carry several messages, and this worker drives the rest
+    of its handling from ``actions[0]``. For a clip that is wrong rather than
+    merely incomplete: a delivery of ``[text, video]`` forwarded the text and
+    dropped the clip, and ``[video A, video B]`` delivered A and dropped B — the
+    customer saw a sent file and the operator never got it, which is the same
+    silence this whole path exists to remove.
+
+    Each clip is delivered on its OWN wamid, its own business route and its own
+    reply context, read from its own action rather than from ``actions[0]``.
+    Routing is therefore resolved per clip, exactly as it would be if the two had
+    arrived in separate webhooks. Refused routes never reach here: the ingress
+    verdict is applied per message by ``_actions_on_allowed_routes`` before this
+    runs, so a batch with one blocked clip delivers the others and not that one.
+
+    At most ONE clip binds to the event row — the one that IS ``actions[0]`` —
+    because the row has a single ``chatwoot_message_id`` and a single
+    ``whatsapp_message_id``. See :func:`_forward_media_to_chatwoot` for what the
+    unbound ones deliberately do not write; the short version is that a plain
+    loop over the actions would either overwrite the first message's Chatwoot
+    ids or report the second clip as already delivered under the first clip's id.
+
+    Failure handling, and why it is asymmetric
+    ------------------------------------------
+    The bound clip keeps the behaviour it has always had: its refusal is stamped
+    on the event and re-raised, so ``process_one_event`` commits the event as
+    ``failed`` with a diagnosable reason and the worker loop never repeats an
+    indeterminate POST. The raise is DEFERRED until every clip has been
+    attempted, so one unusable file cannot cost the operator the others.
+
+    An unbound clip's failure is logged with the event id and the same redacted
+    technical reason, and its claim keeps its own ``last_reason`` for the
+    recovery pass — but it does not become the event's verdict. The event's
+    verdict belongs to the message the row represents, and a clip Meta will not
+    serve must not stop a customer's question from reaching the operator. A
+    per-message event outcome is the general batched-webhook rework, which is
+    out of scope here.
+    """
+    video_actions = [candidate for candidate in actions if candidate.get("kind") == "video"]
+    if not video_actions:
+        return
+
+    if chatwoot_origin:
+        # A mirror of a message Meta already delivered is the SAME message.
+        logger.info(
+            "Skipping Chatwoot delivery for chatwoot-origin video event id=%s dedupe_key=%s clips=%s",
+            event.id,
+            safe_log_value(event.dedupe_key, limit=128),
+            len(video_actions),
+        )
+        return
+
+    bound_failure: BaseException | None = None
+    for video_action in video_actions:
+        bind_event = video_action is primary
+        try:
+            await _forward_video_to_chatwoot(
+                session,
+                event,
+                phone_e164=str(video_action["phone_e164"]),
+                phone_number_id=video_action.get("phone_number_id"),
+                media_id=video_action.get("media_id"),
+                media_mime_type=video_action.get("media_mime_type"),
+                caption=nonempty_str(video_action.get("media_caption")) or "",
+                reply_to_provider_message_id=video_action.get("reply_to_provider_message_id"),
+                whatsapp_message_id=video_action.get("whatsapp_message_id"),
+                bind_event=bind_event,
+            )
+        except Exception as exc:
+            if bind_event:
+                # Remembered, not raised yet: the clips after this one are
+                # independent messages and still have to be delivered.
+                bound_failure = exc
+                continue
+            # Already logged with its reason by `_raise_inbound_media_error`;
+            # this line is what ties it to the delivery it arrived in and says
+            # that the event's own verdict is about a different message. `exc`
+            # carries the same redacted technical string, never a token, a URL,
+            # a phone number or a caption.
+            logger.warning(
+                "inbound_video: a clip in a batched delivery was not delivered event_id=%s detail=%s",
+                event.id,
+                safe_log_value(str(exc), limit=200),
+            )
+
+    if bound_failure is not None:
+        raise bound_failure
 
 
 async def _forward_media_to_chatwoot(
@@ -3981,6 +4116,7 @@ async def _forward_media_to_chatwoot(
     reply_to_provider_message_id: str | None,
     whatsapp_message_id: str | None,
     session_maker: async_sessionmaker[AsyncSession] | None = None,
+    bind_event: bool = True,
 ) -> int | None:
     """Deliver ONE inbound WhatsApp media file into the operator's conversation.
 
@@ -4034,6 +4170,28 @@ async def _forward_media_to_chatwoot(
     is left alone — it means "this event came from Chatwoot", and populating it
     here would make a Meta-origin file look like a mirror of our own message.
 
+    ``bind_event``: whether this file is the message the ``WhatsAppEvent`` row
+    REPRESENTS. One webhook can carry several messages, and the row has one
+    ``whatsapp_message_id``, one ``chatwoot_message_id`` and one
+    ``forwarded_chatwoot_conversation_id`` — so at most one of them can be
+    recorded there, and it is the one the rest of ``handle_event`` already
+    treats as the event's own. For every other file in the same delivery
+    ``bind_event`` is false, and then this function:
+
+    * does NOT read the event's existing pair as its own. That shortcut is what
+      would hand a second clip the FIRST clip's Chatwoot message id;
+    * does NOT write the pair, the cleared error or a failure onto the row,
+      so the first message's outcome survives intact;
+    * records ``whatsapp_event_id=None`` on its claim, because the recovery
+      pass reconciles an attempt against the event that CARRIES its ids, and
+      this attempt's ids are not on that row. Two claims pointing at one event
+      would otherwise both try to write it and the second would be refused as a
+      conflict.
+
+    Its exactly-once guarantee is untouched by any of that: the claim is keyed
+    by ``(installation, wamid)``, so a redelivered or concurrent webhook and the
+    recovery pass each resolve this file on its own wamid.
+
     ``session_maker`` is the factory the claim's own transactions come from. It
     must not be the caller's session: the event transaction rolls back on
     failure and the process can die mid-attempt, and the claim has to survive
@@ -4044,19 +4202,23 @@ async def _forward_media_to_chatwoot(
 
     wamid = _normalize_reply_context_id(whatsapp_message_id)
     if wamid is None:
-        _raise_inbound_media_error(event, "missing_inbound_message_id", spec=spec)
+        _raise_inbound_media_error(event, "missing_inbound_message_id", spec=spec, bind_event=bind_event)
     media = nonempty_str(media_id)
     if media is None:
-        _raise_inbound_media_error(event, "missing_media_id", spec=spec)
+        _raise_inbound_media_error(event, "missing_media_id", spec=spec, bind_event=bind_event)
     route_phone_number_id = nonempty_str(phone_number_id)
     if route_phone_number_id is None:
         # The media endpoint is scoped to the business number the message
         # actually arrived on. Without it there is nothing to scope the read to,
         # and guessing one from configuration could read another number's media.
-        _raise_inbound_media_error(event, "missing_route_phone_number_id", spec=spec)
+        _raise_inbound_media_error(event, "missing_route_phone_number_id", spec=spec, bind_event=bind_event)
 
-    settled_message_id = optional_chatwoot_id(event.chatwoot_message_id)
-    settled_conversation_id = optional_chatwoot_id(event.forwarded_chatwoot_conversation_id)
+    # Only for the message this row represents. For any other file in the same
+    # delivery the pair on the row belongs to somebody else, and reading it here
+    # is precisely how a second clip would be reported as already delivered,
+    # carrying the first clip's Chatwoot message id.
+    settled_message_id = optional_chatwoot_id(event.chatwoot_message_id) if bind_event else None
+    settled_conversation_id = optional_chatwoot_id(event.forwarded_chatwoot_conversation_id) if bind_event else None
     if settled_message_id not in (None, 0) and settled_conversation_id not in (None, 0):
         event.error = None
         logger.info(
@@ -4068,12 +4230,15 @@ async def _forward_media_to_chatwoot(
         )
         return settled_message_id
 
-    prior = await _prior_forwarded_inbound_ids(session, event, wamid=wamid, phone_e164=phone_e164, spec=spec)
+    prior = await _prior_forwarded_inbound_ids(
+        session, event, wamid=wamid, phone_e164=phone_e164, spec=spec, bind_event=bind_event
+    )
     if prior is not None:
         prior_message_id, prior_conversation_id = prior
         _adopt_delivered_media(
             event,
             spec=spec,
+            bind_event=bind_event,
             conversation_id=prior_conversation_id,
             message_id=prior_message_id,
             how="another envelope",
@@ -4094,7 +4259,7 @@ async def _forward_media_to_chatwoot(
             # Without a namespace the claim cannot be keyed, and without the
             # claim there is nothing stopping a redelivery from creating a
             # second attachment. Refuse rather than deliver unprotected.
-            _raise_inbound_media_error(event, "delivery_claim_unavailable", spec=spec)
+            _raise_inbound_media_error(event, "delivery_claim_unavailable", spec=spec, bind_event=bind_event)
 
         recorded = await find_audio_delivery(
             maker,
@@ -4111,12 +4276,14 @@ async def _forward_media_to_chatwoot(
                 event,
                 f"recorded_attempt_kind_mismatch:{recorded.media_kind}",
                 spec=spec,
+                bind_event=bind_event,
                 conversation_id=recorded.conversation_id,
             )
         if recorded is not None and recorded.chatwoot_message_id is not None:
             _adopt_delivered_media(
                 event,
                 spec=spec,
+                bind_event=bind_event,
                 conversation_id=recorded.conversation_id,
                 message_id=recorded.chatwoot_message_id,
                 how="recorded attempt",
@@ -4131,6 +4298,7 @@ async def _forward_media_to_chatwoot(
                 session=session,
                 event=event,
                 spec=spec,
+                bind_event=bind_event,
                 cw=lookup_client,
                 maker=maker,
                 installation_id=installation_id,
@@ -4161,7 +4329,12 @@ async def _forward_media_to_chatwoot(
                     contact_name=client_name,
                 )
             except Exception as exc:
-                _raise_inbound_media_error(event, f"conversation_unresolved:{type(exc).__name__}", spec=spec)
+                _raise_inbound_media_error(
+                    event,
+                    f"conversation_unresolved:{type(exc).__name__}",
+                    spec=spec,
+                    bind_event=bind_event,
+                )
 
         try:
             retrieved = await spec.retrieve(
@@ -4171,7 +4344,9 @@ async def _forward_media_to_chatwoot(
                 voice=media_voice,
             )
         except InboundMediaError as exc:
-            _raise_inbound_media_error(event, exc.reason, spec=spec, conversation_id=conversation_id)
+            _raise_inbound_media_error(
+                event, exc.reason, spec=spec, conversation_id=conversation_id, bind_event=bind_event
+            )
 
         claim = await claim_audio_delivery(
             maker,
@@ -4181,12 +4356,16 @@ async def _forward_media_to_chatwoot(
             inbox_id=cw.inbox_id,
             # Recorded now, so a late confirmation can find its way back to
             # THIS event even when the transaction below never commits and the
-            # event's own wamid column stays NULL.
-            whatsapp_event_id=event.id,
+            # event's own wamid column stays NULL. Left NULL for a file the row
+            # does not represent: that event carries another message's ids, so
+            # there is nothing here for a recovery pass to reconcile against.
+            whatsapp_event_id=event.id if bind_event else None,
             media_kind=spec.kind,
         )
         if claim is None:
-            _raise_inbound_media_error(event, "delivery_claim_unavailable", spec=spec, conversation_id=conversation_id)
+            _raise_inbound_media_error(
+                event, "delivery_claim_unavailable", spec=spec, conversation_id=conversation_id, bind_event=bind_event
+            )
 
         if claim.media_kind != spec.kind:
             # Same impossibility as above, reached through the claim's own
@@ -4195,6 +4374,7 @@ async def _forward_media_to_chatwoot(
                 event,
                 f"concurrent_attempt_kind_mismatch:{claim.media_kind}",
                 spec=spec,
+                bind_event=bind_event,
                 conversation_id=claim.conversation_id,
             )
 
@@ -4202,6 +4382,7 @@ async def _forward_media_to_chatwoot(
             _adopt_delivered_media(
                 event,
                 spec=spec,
+                bind_event=bind_event,
                 conversation_id=claim.conversation_id,
                 message_id=claim.chatwoot_message_id,
                 how="settled claim",
@@ -4217,6 +4398,7 @@ async def _forward_media_to_chatwoot(
                 session=session,
                 event=event,
                 spec=spec,
+                bind_event=bind_event,
                 cw=cw,
                 maker=maker,
                 installation_id=installation_id,
@@ -4256,6 +4438,7 @@ async def _forward_media_to_chatwoot(
                 session=session,
                 event=event,
                 spec=spec,
+                bind_event=bind_event,
                 cw=cw,
                 maker=maker,
                 installation_id=installation_id,
@@ -4274,9 +4457,10 @@ async def _forward_media_to_chatwoot(
     finally:
         await cw.aclose()
 
-    event.forwarded_chatwoot_conversation_id = conversation_id
-    event.chatwoot_message_id = message_id
-    event.error = None
+    if bind_event:
+        event.forwarded_chatwoot_conversation_id = conversation_id
+        event.chatwoot_message_id = message_id
+        event.error = None
     # Technical ids, the proven media type and the byte count only — never the
     # media id, the download URL, the phone number, the caption or the file.
     logger.info(
@@ -4299,11 +4483,17 @@ def _adopt_delivered_media(
     conversation_id: int,
     message_id: int,
     how: str,
+    bind_event: bool = True,
 ) -> None:
-    """Record a file somebody else already delivered. No request, no POST."""
-    event.forwarded_chatwoot_conversation_id = conversation_id
-    event.chatwoot_message_id = message_id
-    event.error = None
+    """Record a file somebody else already delivered. No request, no POST.
+
+    ``bind_event`` false means the event row represents another message of the
+    same delivery, so the adoption is logged and nothing is written there.
+    """
+    if bind_event:
+        event.forwarded_chatwoot_conversation_id = conversation_id
+        event.chatwoot_message_id = message_id
+        event.error = None
     logger.info(
         "%s: adopted an existing delivery event_id=%s conversation_id=%s message_id=%s source=%s",
         spec.log_label,
@@ -4325,6 +4515,7 @@ async def _settle_unknown_media_attempt(
     wamid: str,
     conversation_id: int,
     reason_prefix: str,
+    bind_event: bool = True,
 ) -> int:
     """Read the attempt's own conversation ONCE, and never post.
 
@@ -4353,6 +4544,7 @@ async def _settle_unknown_media_attempt(
             conversation_id=conversation_id,
             message_id=lookup.message_id,
             how="reconciled attempt",
+            bind_event=bind_event,
         )
         return lookup.message_id
 
@@ -4363,7 +4555,13 @@ async def _settle_unknown_media_attempt(
         provider_message_id=wamid,
         reason=reason,
     )
-    _raise_inbound_media_error(event, reason, spec=spec, conversation_id=conversation_id)
+    _raise_inbound_media_error(
+        event,
+        reason,
+        spec=spec,
+        conversation_id=conversation_id,
+        bind_event=bind_event,
+    )
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -4430,8 +4628,18 @@ async def recover_inbound_audio_deliveries(
                 recovered += 1
         except Exception as exc:
             # One stuck attempt must never stop the rest of the queue.
+            #
+            # Prefixed with the attempt's OWN kind, so this line stays under
+            # `inbound_audio_recovery:` for an audio attempt — the prefix the
+            # deployment's log filter watches — and under
+            # `inbound_video_recovery:` for a clip. An attempt whose kind cannot
+            # be read falls back to the audio prefix rather than to a new one
+            # nobody is grepping for: a row that can no longer be classified is
+            # exactly the row an operator must still see.
+            spec = _MEDIA_SPEC_BY_KIND.get(attempt.media_kind, _AUDIO_MEDIA_SPEC)
             logger.error(
-                "inbound_media_recovery: attempt failed conversation_id=%s error_type=%s",
+                "%s: attempt failed conversation_id=%s error_type=%s",
+                spec.recovery_log_label,
                 safe_log_value(attempt.conversation_id, limit=32),
                 type(exc).__name__,
             )
@@ -4463,7 +4671,8 @@ async def _recover_one_media_delivery(
         # against the audio scan could settle a claim with somebody else's
         # message, and an attempt nobody can finish is the lesser harm.
         logger.error(
-            "inbound_media_recovery: attempt records an unknown media kind conversation_id=%s",
+            "%s: attempt records an unknown media kind conversation_id=%s",
+            _AUDIO_MEDIA_SPEC.recovery_log_label,
             safe_log_value(attempt.conversation_id, limit=32),
         )
         return False
@@ -4479,8 +4688,8 @@ async def _recover_one_media_delivery(
             )
         except Exception as exc:
             logger.warning(
-                "%s_recovery: lookup failed conversation_id=%s error_type=%s",
-                spec.log_label,
+                "%s: lookup failed conversation_id=%s error_type=%s",
+                spec.recovery_log_label,
                 safe_log_value(attempt.conversation_id, limit=32),
                 type(exc).__name__,
             )
@@ -4492,8 +4701,8 @@ async def _recover_one_media_delivery(
             # Not found is not proof of absence, so the attempt stays on record
             # and nothing is posted. The next pass asks again.
             logger.info(
-                "%s_recovery: still unproven conversation_id=%s reason=%s",
-                spec.log_label,
+                "%s: still unproven conversation_id=%s reason=%s",
+                spec.recovery_log_label,
                 safe_log_value(attempt.conversation_id, limit=32),
                 lookup.reason,
             )
@@ -4512,8 +4721,8 @@ async def _recover_one_media_delivery(
         # An attempt recorded before the event link existed. The message is
         # proven and there is nothing this pass can reconcile it with.
         logger.info(
-            "%s_recovery: settled with no linked event conversation_id=%s message_id=%s",
-            spec.log_label,
+            "%s: settled with no linked event conversation_id=%s message_id=%s",
+            spec.recovery_log_label,
             safe_log_value(attempt.conversation_id, limit=32),
             safe_log_value(message_id, limit=32),
         )
@@ -4529,8 +4738,8 @@ async def _recover_one_media_delivery(
     )
     if outcome in _AUDIO_EVENT_RECONCILED_OUTCOMES:
         logger.info(
-            "%s_recovery: reconciled event_id=%s conversation_id=%s message_id=%s outcome=%s",
-            spec.log_label,
+            "%s: reconciled event_id=%s conversation_id=%s message_id=%s outcome=%s",
+            spec.recovery_log_label,
             attempt.whatsapp_event_id,
             safe_log_value(attempt.conversation_id, limit=32),
             safe_log_value(message_id, limit=32),
@@ -4547,8 +4756,8 @@ async def _recover_one_media_delivery(
         reason=f"event_not_reconciled:{outcome}",
     )
     logger.info(
-        "%s_recovery: event not reconciled event_id=%s outcome=%s",
-        spec.log_label,
+        "%s: event not reconciled event_id=%s outcome=%s",
+        spec.recovery_log_label,
         attempt.whatsapp_event_id,
         outcome,
     )
@@ -6682,6 +6891,32 @@ async def handle_event(
     if not chatwoot_origin and action.get("whatsapp_message_id"):
         event.whatsapp_message_id = action["whatsapp_message_id"]
 
+    # Inbound video: EVERY accepted clip in this delivery, not only the message
+    # that drives the handling below.
+    #
+    # First among the dispatch branches, and that position is the fix rather
+    # than a preference: each branch below ends in `return`, so a clip that
+    # arrived behind a text, a reaction or a recording was never reached and was
+    # simply never shown to anybody. Clips are delivered on their own wamids and
+    # routes here, and the branch that owns `actions[0]` then runs as before.
+    #
+    # A caption is forwarded as the attachment's body and is never read as a
+    # command, so a clip captioned STOP cannot withdraw consent.
+    await _forward_inbound_videos(
+        session,
+        event,
+        actions=actions,
+        primary=action,
+        chatwoot_origin=chatwoot_origin,
+    )
+    if action.get("kind") == "video":
+        # The clip that drives this event is delivered; nothing below applies to
+        # it. A Chatwoot-origin mirror is the same message Meta already
+        # delivered, so it is a clean no-op rather than a failure.
+        if chatwoot_origin:
+            event.error = None
+        return
+
     # Inbound reaction: mirror to Chatwoot and stop.  Must run before any
     # text/command/opt-out/promo/LLM logic so an emoji never triggers them, and
     # never sends anything back to WhatsApp.  Status webhooks above already ran.
@@ -6726,33 +6961,6 @@ async def handle_event(
             media_id=action.get("media_id"),
             media_mime_type=action.get("media_mime_type"),
             media_voice=action.get("media_voice") is True,
-            reply_to_provider_message_id=reply_to_provider_message_id,
-            whatsapp_message_id=action.get("whatsapp_message_id"),
-        )
-        return
-
-    # Inbound video: delivered to Chatwoot and nothing else, for the same
-    # reasons as the audio branch above and in the same place relative to the
-    # text/command branches. A caption is forwarded as the attachment's body and
-    # is never read as a command, so a clip captioned STOP cannot withdraw
-    # consent.
-    if action.get("kind") == "video":
-        if chatwoot_origin:
-            logger.info(
-                "Skipping Chatwoot delivery for chatwoot-origin video event id=%s dedupe_key=%s",
-                event.id,
-                safe_log_value(event.dedupe_key, limit=128),
-            )
-            event.error = None
-            return
-        await _forward_video_to_chatwoot(
-            session,
-            event,
-            phone_e164=phone_e164,
-            phone_number_id=phone_number_id,
-            media_id=action.get("media_id"),
-            media_mime_type=action.get("media_mime_type"),
-            caption=nonempty_str(action.get("media_caption")) or "",
             reply_to_provider_message_id=reply_to_provider_message_id,
             whatsapp_message_id=action.get("whatsapp_message_id"),
         )
@@ -7092,8 +7300,13 @@ async def run_poll_cycle(
         try:
             stats.audio_deliveries_settled = await recover_inbound_audio_deliveries()
         except Exception as exc:
+            # One pass covers both media kinds, so there is no single kind to
+            # name — and the prefix stays the audio one because that is what the
+            # deployment's log filter watches, and a pass that failed outright
+            # is the first thing it has to show.
             logger.error(
-                "inbound_media_recovery: pass failed error_type=%s",
+                "%s: pass failed for all inbound media error_type=%s",
+                _AUDIO_MEDIA_SPEC.recovery_log_label,
                 type(exc).__name__,
             )
 

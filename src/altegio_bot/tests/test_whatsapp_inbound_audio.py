@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -4285,3 +4286,133 @@ async def test_an_event_waiting_to_be_picked_up_is_not_marked_processed(
     assert event.status == "received"
     assert event.processed_at is None
     assert event.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+
+
+# ---------------------------------------------------------------------------
+# The log contract the deployment greps for
+# ---------------------------------------------------------------------------
+
+# The filter the deployment actually watches for inbound-audio trouble. It is
+# reproduced here verbatim, as a contract rather than as a convenience: an audio
+# refusal that this expression does not match is a refusal nobody sees, which is
+# how a customer's recording goes missing in silence. The marker has spaces —
+# "inbound audio blocked" — and generalising the media path once composed it
+# from a log label and produced "inbound_audio blocked" instead.
+OPS_AUDIO_LOG_FILTER = re.compile(r"inbound_audio:|inbound audio blocked|inbound_audio_recovery:")
+
+
+def _records_matching_the_ops_filter(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The rendered records an operator's filter would actually show."""
+    return [record.getMessage() for record in caplog.records if OPS_AUDIO_LOG_FILTER.search(record.getMessage())]
+
+
+async def test_an_audio_download_failure_is_visible_under_the_ops_log_filter(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A refused media download must show the event id and the technical reason.
+
+    Asserted on the RECORDS, not on ``caplog.text``, so this is about what the
+    filter selects rather than about what happens to be somewhere in the output.
+    """
+    caplog.set_level(logging.DEBUG)
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response())
+        router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(410, text="expired"))
+
+        error = await _run_handle_event_like_the_worker(session_maker, _payload(_audio_message()))
+
+    assert error == (f"inbound audio failed: media_download_http_410 conversation_id={CHATWOOT_CONVERSATION_ID}")
+
+    shown = _records_matching_the_ops_filter(caplog)
+    assert shown, "the deployment's audio log filter matched nothing at all"
+
+    blocked = [message for message in shown if "inbound audio blocked" in message]
+    assert len(blocked) == 1
+    assert "event_id=" in blocked[0]
+    assert "reason=media_download_http_410" in blocked[0]
+
+    # And nothing the filter shows may carry a secret, a signed URL, a phone
+    # number or a byte of the recording.
+    for message in shown:
+        assert ACCESS_TOKEN not in message
+        assert "secret-hash" not in message
+        assert MEDIA_DOWNLOAD_URL not in message
+        assert PHONE_E164 not in message
+        assert FROM_PHONE not in message
+
+
+async def test_an_unproven_audio_recovery_keeps_its_own_filterable_prefix(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``inbound_audio_recovery:`` is the second half of the same filter.
+
+    An attempt the pass could not prove is exactly what an operator goes looking
+    for, so the prefix it is logged under is part of the contract too.
+    """
+    caplog.set_level(logging.INFO)
+    moment = datetime.now(timezone.utc)
+    await _insert_claim(
+        session_maker,
+        provider_message_id=AUDIO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment - timedelta(hours=1),
+    )
+    chatwoot_recorder.lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingAudioLookup(
+        message_id=None,
+        conclusive=False,
+        reason="page_unusable",
+    )
+
+    assert await worker.recover_inbound_audio_deliveries() == 0
+
+    shown = _records_matching_the_ops_filter(caplog)
+    unproven = [message for message in shown if "inbound_audio_recovery:" in message]
+    assert len(unproven) == 1
+    assert "still unproven" in unproven[0]
+    assert "reason=page_unusable" in unproven[0]
+
+
+async def test_a_video_refusal_is_not_filed_under_the_audio_marker(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Video keeps a marker of its own, so the two can be watched apart.
+
+    This is the other half of the compatibility requirement: restoring the audio
+    marker must not make a clip's refusal look like a recording's.
+    """
+    caplog.set_level(logging.DEBUG)
+    video_payload = _payload(
+        {
+            "from": FROM_PHONE,
+            "id": "wamid.A-CLIP",
+            "timestamp": "1700000009",
+            "type": "video",
+            "video": {"id": MEDIA_ID, "mime_type": "video/mp4"},
+        }
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response(mime_type="video/mp4"))
+        router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(410, text="expired"))
+
+        error = await _run_handle_event_like_the_worker(
+            session_maker,
+            video_payload,
+            dedupe_key="wa:video-marker-split",
+        )
+
+    assert error.startswith("inbound video failed: ")
+    blocked = [record.getMessage() for record in caplog.records if "blocked" in record.getMessage()]
+    assert any("inbound video blocked" in message for message in blocked)
+    assert not any("inbound audio blocked" in message for message in blocked)
+    assert _records_matching_the_ops_filter(caplog) == []
