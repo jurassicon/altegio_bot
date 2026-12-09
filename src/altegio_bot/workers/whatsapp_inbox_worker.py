@@ -3791,12 +3791,10 @@ async def _forward_audio_to_chatwoot(
        ``whatsapp_media``. Deliberately BEFORE the claim, so a stale link or an
        unsupported type never takes a claim it would then have to give back.
     5. **Claim, then POST.** Without the claim there is no POST at all.
-    6. **An unknown outcome is reconciled, never retried.** A 4xx is a proven
-       refusal: the claim is released, restoring the pre-attempt state so a
-       later redelivery may try again. A timeout, a transport error, a 5xx or a
-       success body with no usable id leave the question open, so the
-       conversation is read once; if that does not find the message the event
-       keeps a diagnosable reason and the recovery pass settles it later.
+    6. **Reconcile an unknown outcome.** A proven refusal or failure before
+       sending releases the claim. For an ambiguous response, including HTTP
+       422, read the original conversation. If the message is still missing,
+       keep the claim for the recovery pass.
 
     ``chatwoot_message_id`` and ``forwarded_chatwoot_conversation_id`` are
     written only after delivery is CONFIRMED, and ``chatwoot_conversation_id``
@@ -3976,12 +3974,7 @@ async def _forward_audio_to_chatwoot(
             )
         except ChatwootAttachmentError as exc:
             if not exc.outcome_unknown:
-                # Nothing can have been created — Chatwoot answered 4xx, or the
-                # request never reached a connected socket at all. Releasing the
-                # claim restores the state from before the attempt, so a
-                # redelivery, a transient 429 a minute later or a Chatwoot that
-                # was simply unreachable is not blocked for ever by a failure
-                # that provably produced no message.
+                # Delivery never happened. A later webhook can safely try again.
                 await release_audio_delivery_claim(
                     maker,
                     installation_id=installation_id,

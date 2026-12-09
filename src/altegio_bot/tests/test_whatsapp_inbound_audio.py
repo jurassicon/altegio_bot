@@ -847,9 +847,9 @@ async def test_the_attachment_post_is_multipart_with_the_wamid_as_source_id(chat
 
 
 async def test_a_refused_attachment_post_is_a_proven_failure(chatwoot_client) -> None:
-    """A 4xx means Chatwoot created nothing, so nothing has to be reconciled."""
+    """A rate-limited upload can release its claim for the next delivery."""
     async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
-        router.post(_messages_url()).mock(return_value=httpx.Response(422, json={"error": "nope"}))
+        router.post(_messages_url()).mock(return_value=httpx.Response(429))
 
         with pytest.raises(ChatwootAttachmentError) as excinfo:
             await chatwoot_client.send_incoming_attachment(
@@ -861,12 +861,13 @@ async def test_a_refused_attachment_post_is_a_proven_failure(chatwoot_client) ->
             )
 
     assert excinfo.value.outcome_unknown is False
-    assert excinfo.value.reason == "http_422"
+    assert excinfo.value.reason == "http_429"
 
 
 @pytest.mark.parametrize(
     "response,expected_reason",
     [
+        (httpx.Response(422, json={"error": "could not create"}), "http_422"),
         (httpx.Response(502, text="bad gateway"), "http_502"),
         (httpx.Response(201, text="not json"), "malformed_json"),
         (httpx.Response(201, json={"id": 0}), "missing_message_id"),
@@ -1979,21 +1980,7 @@ async def test_two_concurrent_events_for_one_wamid_create_one_attachment(
     inbound_settings: None,
     chatwoot_recorder: _ChatwootRecorder,
 ) -> None:
-    """One wamid handled from two webhook envelopes AT THE SAME TIME.
-
-    Neither pass can see the other's uncommitted event row, so nothing local
-    can order them — the claim's unique key does. The INTERLEAVING, though, is
-    genuinely free: the loser may discover the attempt in the registry lookup
-    that runs before routing, or only when its own insert conflicts. Both are
-    correct, so this test asserts what every admissible order has to
-    guarantee rather than pinning one of them. The two orders that ARE worth
-    pinning get their own tests below, where the hand-off point is held open
-    with an event.
-
-    The guarantees: exactly one attachment is created, exactly one pass reports
-    a delivery and it carries the right ids, the other is refused by one of the
-    two claim protections, and nothing is ever sent to WhatsApp.
-    """
+    """A concurrent webhook can see a pending attempt or adopt a settled delivery."""
     await _seed_sender(session_maker)
     provider = _CaptureProvider()
 
@@ -2004,24 +1991,26 @@ async def test_two_concurrent_events_for_one_wamid_create_one_attachment(
             _deliver(session_maker, provider, dedupe_key="wa:audio-concurrent-b"),
         )
 
-    assert len(chatwoot_recorder.created) == 1
+    assert chatwoot_recorder.created == [CHATWOOT_AUDIO_MESSAGE_ID]
     assert len(chatwoot_recorder.attachments) == 1
-
-    delivered = [outcome for outcome in outcomes if outcome[0] == "delivered"]
-    refused = [outcome for outcome in outcomes if outcome[0].startswith("refused:")]
-    assert len(delivered) == 1
-    assert len(refused) == 1
-    assert delivered[0][1] == CHATWOOT_CONVERSATION_ID
-    assert delivered[0][2] == CHATWOOT_AUDIO_MESSAGE_ID
-    # Either protection may be the one that fires; neither is a second POST.
-    assert any(reason in refused[0][0] for reason in ("outstanding_attempt_unsettled", "concurrent_attempt_unsettled"))
     assert provider.sent == []
 
-    # And whichever order it was, the registry agrees with the delivery.
     claim = await _claim_row(session_maker, AUDIO_WAMID)
     assert claim is not None
     assert claim.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
     assert claim.chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+    assert any(status == "delivered" for status, _, _ in outcomes)
+    for status, conversation_id, message_id in outcomes:
+        if status == "delivered":
+            assert (conversation_id, message_id) == (claim.chatwoot_conversation_id, claim.chatwoot_message_id)
+        else:
+            assert status.startswith(
+                (
+                    "refused:inbound audio failed: outstanding_attempt_unsettled:",
+                    "refused:inbound audio failed: concurrent_attempt_unsettled:",
+                )
+            )
+            assert (conversation_id, message_id) == (None, None)
 
 
 async def test_an_unknown_post_outcome_is_reconciled_rather_than_repeated(
@@ -2087,12 +2076,7 @@ async def test_a_refused_post_releases_the_claim_so_a_redelivery_may_try_again(
     inbound_settings: None,
     chatwoot_recorder: _ChatwootRecorder,
 ) -> None:
-    """A 4xx is the one answer that PROVES nothing was created.
-
-    Releasing the attempt restores the state from before it, so a redelivery —
-    or a 429 a minute later — is not blocked for ever by a failure that
-    provably produced no message. No reconciliation is needed either.
-    """
+    """A rate limit releases the claim so a later delivery can post the recording."""
     chatwoot_recorder.attachment_error = ChatwootAttachmentError("http_429", outcome_unknown=False)
 
     async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
@@ -3929,10 +3913,7 @@ async def test_a_request_that_never_reached_chatwoot_is_a_clean_failure(
 ) -> None:
     """No connection, or none even taken from the pool: nothing was created.
 
-    So this is as clean a failure as a 4xx, and clean matters — the caller
-    releases the delivery attempt on a clean failure, which is what lets a
-    later pass for the same wamid actually deliver the recording instead of
-    leaving it stuck behind an attempt nobody can ever confirm.
+    Releasing the claim lets a later pass deliver the same recording.
     """
     async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
         router.post(_messages_url()).mock(side_effect=raised)
@@ -4090,6 +4071,51 @@ async def test_a_lost_answer_after_acceptance_never_posts_a_second_time(
     assert provider.sent == []
     claim = await _claim_row(session_maker, AUDIO_WAMID)
     assert claim is not None and claim.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+
+
+async def test_422_after_saving_audio_survives_an_empty_history_and_redelivery(
+    session_maker: Any,
+    inbound_settings: None,
+) -> None:
+    """Chatwoot saves the attachment but its after-commit callback returns 422."""
+    saved: list[dict[str, Any]] = []
+
+    def save_then_fail(request: httpx.Request) -> httpx.Response:
+        saved.append(_audio_message_row(message_id=CHATWOOT_AUDIO_MESSAGE_ID + len(saved)))
+        return httpx.Response(422, json={"error": "callback failed"})
+
+    payload = _payload(_audio_message())
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        routes = _chatwoot_rest_routes(router)
+        routes["messages_post"].mock(side_effect=save_then_fail)
+
+        first = await _run_handle_event_like_the_worker(session_maker, payload, dedupe_key="wa:audio-422")
+        assert "attachment_outcome_unknown:http_422:absent" in first
+        pending = await _claim_row(session_maker, AUDIO_WAMID)
+        assert pending is not None and pending.chatwoot_message_id is None
+
+        repeat = await _run_handle_event_like_the_worker(session_maker, payload, dedupe_key="wa:audio-422-repeat")
+        assert "outstanding_attempt_unsettled:absent" in repeat
+        assert len(routes["messages_get"].calls) == 2
+        assert len(saved) == 1
+
+        routes["messages_get"].mock(return_value=_page(*saved))
+        await _age_claim(session_maker, AUDIO_WAMID, age=timedelta(minutes=30))
+        assert await worker.recover_inbound_audio_deliveries() == 1
+        original = await _event_by_key(session_maker, "wa:audio-422")
+        assert original.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+        assert original.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+        assert original.status == "processed"
+        assert original.error is None
+
+        delivered, provider = await _run_handle_event(session_maker, payload, dedupe_key="wa:audio-422-settled")
+
+    assert delivered.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    assert delivered.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+    assert len(routes["messages_post"].calls) == 1
+    assert len(saved) == 1
+    assert provider.sent == []
 
 
 # ---------------------------------------------------------------------------

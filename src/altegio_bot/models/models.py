@@ -5558,7 +5558,7 @@ class WhatsAppInboundAudioDelivery(Base):
     whose outcome is unknown. It is settled by whoever proves the message —
     the caller that got the POST response, or the narrow recovery pass that
     finds it afterwards in ``chatwoot_conversation_id``. A PROVEN refusal
-    (Chatwoot answered 4xx, so nothing was created) deletes the row instead,
+    (for example, a rate limit before creation) deletes the row instead,
     which restores the pre-attempt state and lets a later redelivery try again.
     """
 

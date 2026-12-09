@@ -461,14 +461,9 @@ class ChatwootAttachmentError(RuntimeError):
     ``outcome_unknown`` is the whole point of this type, and it is a statement
     about EVIDENCE rather than about severity.
 
-    It is false only when nothing can have been created: a 4xx refusal, and a
-    transport failure that proves the request never left this process (see
-    :data:`_NEVER_SENT_ERRORS`). The caller may then release the delivery
-    attempt, so a later pass for the same wamid still delivers the recording.
-
-    It is true for a read timeout, a write error, a 5xx and a success body with
-    no usable id — Chatwoot may well hold the attachment — so the caller must
-    reconcile instead of posting again.
+    A proven refusal or a failure before sending lets the caller release the
+    attempt. A 422, a 5xx, a lost reply or a success body without an id leaves
+    the attempt open for reconciliation in its original conversation.
     """
 
     def __init__(self, reason: str, *, outcome_unknown: bool) -> None:
@@ -1505,11 +1500,8 @@ class ChatwootClient:
         except _NEVER_SENT_ERRORS as exc:
             # The request never reached a connected socket: no connection was
             # established, or none was ever taken from the pool. Chatwoot
-            # therefore cannot hold the attachment, which makes this as clean a
-            # failure as a 4xx — and clean matters, because the caller releases
-            # the delivery attempt on a clean failure and a later pass for the
-            # same wamid can then actually deliver the recording. Reporting it
-            # as "unknown" left the attempt outstanding and the audio stuck.
+            # therefore cannot hold the attachment. Releasing the attempt lets
+            # a later pass for the same wamid deliver the recording.
             logger.warning(
                 "chatwoot: incoming attachment not sent conversation_id=%s error_type=%s",
                 conversation_id,
@@ -1535,9 +1527,11 @@ class ChatwootClient:
                 outcome_unknown=True,
             ) from None
 
-        if res.status_code >= 500:
+        if res.status_code == 422 or res.status_code >= 500:
+            # Chatwoot 4.11.1 also returns 422 when a callback raises after
+            # the message and attachment have been committed.
             logger.warning(
-                "chatwoot: incoming attachment server error conversation_id=%s status=%s",
+                "chatwoot: incoming attachment outcome unknown conversation_id=%s status=%s",
                 conversation_id,
                 res.status_code,
             )

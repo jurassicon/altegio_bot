@@ -336,11 +336,8 @@ async def release_audio_delivery_claim(
 ) -> bool:
     """Roll an attempt back, and ONLY after a proven refusal.
 
-    Chatwoot answering 4xx means it created nothing, so removing the row
-    restores the state from before the attempt and a later redelivery may try
-    again. Calling this on an unknown outcome would be the bug the claim exists
-    to prevent, which is why it refuses a settled row and why no caller reaches
-    it from the unknown-outcome path.
+    Removing the row lets a later webhook try again. Callers must establish
+    that the attachment was never created before releasing the claim.
     """
     key = _key(installation_id, provider_message_id)
     if key is None:
