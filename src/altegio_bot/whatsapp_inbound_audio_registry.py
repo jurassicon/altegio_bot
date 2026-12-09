@@ -56,7 +56,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, bindparam, delete, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -147,6 +147,23 @@ class AudioDeliveryAttempt:
     # a second file in the same delivery: its ids are not on that row, so a
     # recovery pass must settle the claim and leave the event alone.
     binds_event: bool = True
+    # When this file was refused for good. Set means the row is FINAL and says
+    # the file cannot be delivered — never that its POST outcome is unknown.
+    refused_at: datetime | None = None
+
+    @property
+    def refused(self) -> bool:
+        return self.refused_at is not None
+
+    @property
+    def final(self) -> bool:
+        """Whether this row is the last word on the file, either way.
+
+        What the continuation pass asks: a delivery it must not begin again.
+        An attempt that is neither settled nor refused is NOT final — its POST
+        may have landed, so the reconciliation owns it.
+        """
+        return self.settled or self.refused
 
     @property
     def settled(self) -> bool:
@@ -327,6 +344,7 @@ def _as_attempt(row: WhatsAppInboundAudioDelivery) -> AudioDeliveryAttempt:
         last_reason=row.last_reason,
         media_kind=_media_kind_of(row.media_kind),
         binds_event=bool(row.binds_event),
+        refused_at=row.refused_at,
     )
 
 
@@ -406,6 +424,69 @@ async def record_audio_delivery_reason(
             return bool(result.rowcount)
 
 
+async def record_media_delivery_refusal(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    installation_id: str | None,
+    provider_message_id: str | None,
+    conversation_id: Any,
+    media_kind: str = MEDIA_KIND_AUDIO,
+    inbox_id: Any = None,
+    whatsapp_event_id: Any = None,
+    binds_event: bool = True,
+    reason: str,
+    refused_at: datetime,
+) -> bool:
+    """Write down that one file can never be delivered. Idempotent.
+
+    Only for a refusal that is a property of the FILE or of the payload — a
+    media type this project does not accept, a size over the inbound ceiling, a
+    message with no media id. Those answers do not change, so without this row
+    every recovery pass fetches the metadata from Meta again to be told the same
+    thing, for ever.
+
+    Never for a transient failure. Meta answering 503, a transport error, an
+    expired signed link and a conversation that could not be resolved are all
+    moments; a file that failed on one of them must stay with no row at all, so
+    the next pass tries again.
+
+    ``ON CONFLICT DO NOTHING`` because a row that already exists is a stronger
+    statement than this one: an attempt in flight has to be reconciled, and a
+    proven delivery has already happened. Returns whether this call wrote the
+    refusal.
+    """
+    key = _key(installation_id, provider_message_id)
+    conversation = _positive_int(conversation_id)
+    if key is None or conversation is None:
+        return False
+    if media_kind not in MEDIA_KINDS:
+        logger.error("inbound_media_refusal: refusing to record an unknown media kind")
+        return False
+    installation, wamid = key
+
+    async with session_maker() as session:
+        async with session.begin():
+            inserted = (
+                await session.execute(
+                    pg_insert(WhatsAppInboundAudioDelivery)
+                    .values(
+                        chatwoot_installation_id=installation,
+                        provider_message_id=wamid,
+                        chatwoot_conversation_id=conversation,
+                        chatwoot_inbox_id=_positive_int(inbox_id),
+                        whatsapp_event_id=_positive_int(whatsapp_event_id),
+                        media_kind=media_kind,
+                        binds_event=bool(binds_event),
+                        refused_at=refused_at,
+                        last_reason=reason[:_REASON_MAX_CHARS],
+                    )
+                    .on_conflict_do_nothing(constraint=CLAIM_CONSTRAINT)
+                    .returning(WhatsAppInboundAudioDelivery.id)
+                )
+            ).scalar_one_or_none()
+            return inserted is not None
+
+
 async def release_audio_delivery_claim(
     session_maker: async_sessionmaker[AsyncSession],
     *,
@@ -429,6 +510,10 @@ async def release_audio_delivery_claim(
                     WhatsAppInboundAudioDelivery.chatwoot_installation_id == installation,
                     WhatsAppInboundAudioDelivery.provider_message_id == wamid,
                     WhatsAppInboundAudioDelivery.chatwoot_message_id.is_(None),
+                    # A refusal is an outcome, not an attempt in flight: rolling
+                    # it back would put the file straight back on the list of
+                    # things to fetch from Meta.
+                    WhatsAppInboundAudioDelivery.refused_at.is_(None),
                 )
             )
             return bool(result.rowcount)
@@ -491,6 +576,10 @@ async def deliveries_needing_attention(
                     .where(
                         WhatsAppInboundAudioDelivery.chatwoot_installation_id == installation,
                         WhatsAppInboundAudioDelivery.attempt_started_at < started_before,
+                        # A refused file is FINAL. Asking Chatwoot for a message
+                        # that was never posted would answer "absent" for ever,
+                        # which keeps the row in the queue and reports nothing.
+                        WhatsAppInboundAudioDelivery.refused_at.is_(None),
                         or_(
                             # Unsettled: both kinds of attempt, bound or not.
                             WhatsAppInboundAudioDelivery.chatwoot_message_id.is_(None),
@@ -517,56 +606,110 @@ async def deliveries_needing_attention(
     return [_as_attempt(row) for row in rows]
 
 
-async def events_with_unfinished_media_batches(
+# Which deliveries a continuation pass will still look at. Beyond this the
+# media ids in the payload are of no practical use anyway, and an operator — not
+# a background pass — is the right answer to a webhook this old.
+_MEDIA_RECOVERY_HORIZON_HOURS = 48
+
+# A webhook that still has an inbound video NOBODY has a row for.
+#
+# Decided by the payload itself, in SQL, because the registry cannot answer the
+# first half: the shape this exists for is a delivery with NO row at all —
+# `[text, video]` or `[STOP, video]` stopped while the clip was being fetched,
+# which is exactly when nothing was recorded.
+#
+# The anti-join is the second half, and it is what makes the candidate list
+# DRAIN: once every video in the payload has a row, the webhook stops being a
+# candidate. "Has a row" rather than "is final" on purpose — an attempt whose
+# POST outcome is unknown belongs to the reconciliation, so there is nothing to
+# continue; and if that reconciliation later proves the POST never happened it
+# DELETES the row, which puts the clip straight back on this list.
+#
+# A video leaf with no id is skipped rather than counted, so a malformed message
+# cannot keep a finished webhook on the list until the horizon expires.
+_PAYLOAD_HAS_AN_UNRECORDED_VIDEO = text(
+    """
+    EXISTS (
+        SELECT 1
+        FROM jsonb_path_query(
+            whatsapp_events.payload,
+            '$.entry[*].changes[*].value.messages[*] ? (@.type == "video")'
+        ) AS video_message
+        WHERE video_message ->> 'id' IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1
+              FROM whatsapp_inbound_audio_deliveries recorded
+              WHERE recorded.chatwoot_installation_id = :installation
+                AND recorded.provider_message_id = video_message ->> 'id'
+          )
+    )
+    """
+).bindparams(bindparam("installation"))
+
+
+async def events_with_inbound_video(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     installation_id: str | None,
-    started_before: datetime,
+    received_before: datetime,
+    received_after: datetime,
     limit: int,
 ) -> list[int]:
-    """Events still mid-flight that already have a media attempt on record.
+    """Meta webhooks carrying inbound video that a continuation pass may finish.
 
-    The shape a stopped worker leaves behind for a webhook carrying SEVERAL
-    messages: ``lock_next_batch`` committed ``processing``, one file's claim
-    committed in its own transaction, and the event transaction — which would
-    have delivered the rest — rolled back. Nothing re-queues such an event:
-    the stale-``processing`` recovery is scoped in SQL to operator relays, and a
-    settled claim only brings the event's own ids in line. So the files that had
-    not been started yet are simply never delivered.
+    Deliberately NOT joined to the delivery registry, and that is the fix rather
+    than a simplification. The shape a stopped worker leaves behind for
+    ``[text, video]`` or ``[STOP, video]`` is an event with no registry row at
+    all — the text was forwarded, the clip was still being fetched, and the
+    event transaction rolled back — so a candidate list built from the registry
+    could never see it. The same is true of ``[A delivered by an earlier
+    webhook, new B]``, where the only row for A belongs to that other event.
 
-    Narrow on purpose, in three ways at once, because this must not become a
-    general retry of ``processing`` events:
+    Nor is it filtered by ``status``. A webhook whose first clip was proven is
+    moved to ``processed`` by the settle pass, and a clip that failed on a
+    transient Meta error has to survive that: filtering by ``processing`` made
+    one 503 permanent.
 
-    * ``status = 'processing'`` only — the state that commit left and that
-      nothing else clears for a media event;
-    * it must already have a media attempt of THIS installation, so an event
-      this worker never began is not picked up here;
-    * that attempt must be older than ``started_before``, so a delivery running
-      right now is not mistaken for a crashed one.
+    What bounds it instead:
 
-    Newest first, so fresh crash residue is always served; an ancient event that
-    can never be finished therefore cannot starve it out of a bounded pass.
+    * the payload must actually carry an inbound video, asked in SQL so an
+      event without one is never read;
+    * ``dedupe_key LIKE 'wa:%'`` — Meta-origin only. A Chatwoot mirror is the
+      same message arriving a second time, and an operator relay is somebody
+      else's pipeline;
+    * ``received_before`` keeps the pass off a delivery that may be running
+      right now, and ``received_after`` is the horizon past which nothing is
+      continued at all, so the candidate list cannot grow without end;
+    * every video in the payload having a row at all, which is what makes the
+      list drain — see :data:`_PAYLOAD_HAS_AN_UNRECORDED_VIDEO`;
+    * ``limit``, newest first.
+
+    One honest limit: SQL cannot see the per-message ROUTE verdict, which lives
+    in the receipts. A webhook carrying a clip the ingress refused therefore
+    stays a candidate until the horizon passes, and each pass loads it, filters
+    that clip out and does nothing — no media is ever fetched for it. Bounded,
+    and cheaper than teaching this query a join it would have to keep in step
+    with the routing rules.
     """
+    if limit <= 0:
+        return []
     installation = (installation_id or "").strip()
-    if not installation or limit <= 0:
+    if not installation:
         return []
 
     async with session_maker() as session:
         rows = (
             await session.execute(
                 select(WhatsAppEvent.id)
-                .join(
-                    WhatsAppInboundAudioDelivery,
-                    WhatsAppInboundAudioDelivery.whatsapp_event_id == WhatsAppEvent.id,
-                )
                 .where(
-                    WhatsAppInboundAudioDelivery.chatwoot_installation_id == installation,
-                    WhatsAppInboundAudioDelivery.attempt_started_at < started_before,
-                    WhatsAppEvent.status == "processing",
+                    WhatsAppEvent.dedupe_key.like("wa:%"),
+                    WhatsAppEvent.received_at < received_before,
+                    WhatsAppEvent.received_at >= received_after,
+                    _PAYLOAD_HAS_AN_UNRECORDED_VIDEO,
                 )
-                .group_by(WhatsAppEvent.id, WhatsAppEvent.received_at)
                 .order_by(WhatsAppEvent.received_at.desc(), WhatsAppEvent.id.desc())
-                .limit(limit)
+                .limit(limit),
+                {"installation": installation},
             )
         ).all()
 
@@ -710,6 +853,7 @@ async def settled_deliveries_for_chatwoot_message(
 
 
 __all__ = [
+    "_MEDIA_RECOVERY_HORIZON_HOURS",
     "MEDIA_KINDS",
     "MEDIA_KIND_AUDIO",
     "MEDIA_KIND_VIDEO",
@@ -718,9 +862,10 @@ __all__ = [
     "SettledMediaDelivery",
     "claim_audio_delivery",
     "deliveries_needing_attention",
-    "events_with_unfinished_media_batches",
+    "events_with_inbound_video",
     "find_audio_delivery",
     "record_audio_delivery_reason",
+    "record_media_delivery_refusal",
     "release_audio_delivery_claim",
     "settle_audio_delivery",
     "settled_deliveries_for_chatwoot_message",

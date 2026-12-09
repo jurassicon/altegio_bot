@@ -100,15 +100,17 @@ from altegio_bot.whatsapp_consent import (
     lock_consent_addresses,
 )
 from altegio_bot.whatsapp_inbound_audio_registry import (
+    _MEDIA_RECOVERY_HORIZON_HOURS,
     MEDIA_KIND_AUDIO,
     MEDIA_KIND_VIDEO,
     AudioDeliveryAttempt,
     SettledMediaDelivery,
     claim_audio_delivery,
     deliveries_needing_attention,
-    events_with_unfinished_media_batches,
+    events_with_inbound_video,
     find_audio_delivery,
     record_audio_delivery_reason,
+    record_media_delivery_refusal,
     release_audio_delivery_claim,
     settle_audio_delivery,
     settled_deliveries_for_chatwoot_message,
@@ -4124,6 +4126,24 @@ async def _prior_forwarded_inbound_ids(
     return next(iter(pairs))
 
 
+# Refusals that are a property of the FILE, not of the moment. Meta will answer
+# the same way on every pass, so a recovery that does not write them down pays a
+# metadata request each time to be told the same thing — which is what made an
+# unsupported container a permanent background cost.
+#
+# Everything else is a moment and is deliberately absent: a 5xx, a transport
+# error, an expired signed link, an exhausted deadline, a missing access token,
+# an unresolved conversation. A file that failed on one of those keeps NO row,
+# which is what lets the next pass try it again.
+_PERMANENT_MEDIA_REFUSAL_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        "media_unsupported_mime",
+        "media_unknown_mime",
+        "media_too_large",
+    }
+)
+
+
 # How long an attempt must have been outstanding before a recovery pass may
 # treat it as abandoned. A claim taken a second ago is not a crashed delivery,
 # it is a delivery: the worker that owns it may be mid-upload, and reconciling
@@ -4532,6 +4552,24 @@ async def _forward_media_to_chatwoot(
                 voice=media_voice,
             )
         except InboundMediaError as exc:
+            if exc.reason in _PERMANENT_MEDIA_REFUSAL_REASONS:
+                # Final, and written down so no later pass fetches this file
+                # again. The conversation is already resolved here, which the
+                # row needs; the refusals raised before routing — a missing
+                # media id, wamid or route — cost no Meta request to reach, so
+                # they need no row to stay cheap.
+                await record_media_delivery_refusal(
+                    maker,
+                    installation_id=installation_id,
+                    provider_message_id=wamid,
+                    conversation_id=conversation_id,
+                    media_kind=spec.kind,
+                    inbox_id=cw.inbox_id,
+                    whatsapp_event_id=event.id,
+                    binds_event=bind_event,
+                    reason=exc.reason,
+                    refused_at=utcnow(),
+                )
             _raise_inbound_media_error(
                 event, exc.reason, spec=spec, conversation_id=conversation_id, bind_event=bind_event
             )
@@ -4785,6 +4823,31 @@ async def recover_unstarted_batch_videos(
     Only ``_forward_video_to_chatwoot`` is called, and only for a clip that has
     no attempt on record at all.
 
+    Candidates come from the PAYLOAD, not from the registry and not from the
+    event's status, and both of those were defects rather than details:
+
+    * a registry-backed list could never see ``[text, video]`` or
+      ``[STOP, video]`` stopped while the clip was being fetched, because
+      nothing had been recorded for that webhook at all — nor
+      ``[A delivered by an earlier webhook, new B]``, where the only row for A
+      belongs to that other event;
+    * a status-backed list lost a clip to a single Meta 503. Proving the first
+      clip moves the event to ``processed``, so filtering on ``processing``
+      turned one transient failure into a permanent loss. A clip that failed
+      before any POST keeps no row, and that — not the event's status — is what
+      says it still has to be tried.
+
+    Three outcomes are told apart, because treating any two of them alike loses
+    a file or duplicates one:
+
+    * **transient, before any POST** — no row. Tried again next pass.
+    * **final refusal** — a ``refused_at`` row, written where the answer is a
+      property of the file. Never fetched again.
+    * **a POST whose result is unknown** — an unsettled row. Left alone here;
+      the reconciliation reads the conversation it named before anything is
+      repeated, and if it proves the POST never happened it deletes the row,
+      which returns the clip to this pass.
+
     What is preserved, per message:
 
     * the ORDER — the clips are walked in payload order;
@@ -4809,10 +4872,11 @@ async def recover_unstarted_batch_videos(
         installation_id = cw.installation_id
         if installation_id is None:
             return 0
-        event_ids = await events_with_unfinished_media_batches(
+        event_ids = await events_with_inbound_video(
             maker,
             installation_id=installation_id,
-            started_before=moment - timedelta(seconds=_AUDIO_DELIVERY_RECOVERY_MIN_AGE_SEC),
+            received_before=moment - timedelta(seconds=_AUDIO_DELIVERY_RECOVERY_MIN_AGE_SEC),
+            received_after=moment - timedelta(hours=_MEDIA_RECOVERY_HORIZON_HOURS),
             limit=_AUDIO_DELIVERY_RECOVERY_BATCH,
         )
     finally:
@@ -4869,17 +4933,17 @@ async def _continue_one_media_batch(
                 wamid = _normalize_reply_context_id(candidate.get("whatsapp_message_id"))
                 if wamid is None:
                     continue
-                # "Not started" means no attempt was ever recorded. An attempt
-                # that exists — settled or not — belongs to the ordinary
-                # reconciliation, which must run before any repeat.
-                if (
-                    await find_audio_delivery(
-                        maker,
-                        installation_id=installation_id,
-                        provider_message_id=wamid,
-                    )
-                    is not None
-                ):
+                # "Not started" means no row at all. Every other state belongs
+                # to somebody else: a settled row is proven, a refused row is
+                # final, and an unsettled row is a POST whose result only the
+                # reconciliation may decide — repeating it here is exactly how a
+                # lost response becomes a second attachment.
+                recorded = await find_audio_delivery(
+                    maker,
+                    installation_id=installation_id,
+                    provider_message_id=wamid,
+                )
+                if recorded is not None:
                     continue
 
                 try:

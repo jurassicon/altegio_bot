@@ -5611,6 +5611,12 @@ class WhatsAppInboundAudioDelivery(Base):
             "(chatwoot_message_id IS NULL) = (settled_at IS NULL)",
             name="ck_wa_inbound_audio_delivery_settled_paired",
         ),
+        # A row cannot be both proven and refused: those are answers to the same
+        # question and holding both would make every reader pick one.
+        CheckConstraint(
+            "chatwoot_message_id IS NULL OR refused_at IS NULL",
+            name="ck_wa_inbound_audio_delivery_refused_exclusive",
+        ),
         # The recovery pass asks exactly this question: which attempts were
         # begun and never settled?
         Index(
@@ -5704,6 +5710,23 @@ class WhatsAppInboundAudioDelivery(Base):
     # A stable technical reason code for the last unsettled outcome, for ops.
     # Never a token, a URL, a phone number or any message content.
     last_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # When this file was refused for good, and therefore the third and last
+    # thing a row can say about an attempt.
+    #
+    # The other two are ``chatwoot_message_id`` set — delivered, proven — and
+    # both NULL, which means a POST may have happened and nobody knows: the
+    # reconciliation owns that one and must run before any repeat. A refusal is
+    # neither. It is written when the file CANNOT be delivered as a property of
+    # itself rather than of the moment — a media type this project does not
+    # accept, a size over the ceiling, a payload with no media id — so retrying
+    # would spend a Meta request every recovery pass to get the same answer.
+    #
+    # Deliberately NOT written for a transient failure. Meta answering 503, a
+    # transport error, an expired signed link and an unresolved conversation are
+    # all moments, and a file that failed on one of them has no row at all, so
+    # the next pass picks it up and tries again.
+    refused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # The WhatsAppEvent this attempt was begun for.
     #

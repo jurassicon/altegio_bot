@@ -75,6 +75,7 @@ from altegio_bot.whatsapp_inbound_audio_registry import (
     MEDIA_KIND_AUDIO,
     MEDIA_KIND_VIDEO,
     claim_audio_delivery,
+    events_with_inbound_video,
     find_audio_delivery,
 )
 from altegio_bot.whatsapp_media import (
@@ -1317,6 +1318,7 @@ async def _insert_claim(
     chatwoot_message_id: int | None = None,
     settled_at: datetime | None = None,
     binds_event: bool = True,
+    refused_at: datetime | None = None,
 ) -> None:
     """Leave behind exactly the row a worker that died mid-attempt would leave."""
     async with session_maker() as session:
@@ -1333,6 +1335,7 @@ async def _insert_claim(
                     settled_at=settled_at,
                     media_kind=media_kind,
                     binds_event=binds_event,
+                    refused_at=refused_at,
                 )
             )
 
@@ -1646,13 +1649,24 @@ async def test_an_unsupported_container_is_refused_at_the_worker_too(
         assert error == (f"inbound video failed: media_unsupported_mime conversation_id={CHATWOOT_CONVERSATION_ID}")
         assert not download.called
         assert chatwoot_recorder.attachments == []
-        assert await _claim_row(session_maker, VIDEO_WAMID) is None
+        # Recorded as FINAL, so no recovery pass fetches this file again. It is
+        # not a delivery and not an attempt in flight: no message id, and a
+        # refusal time with the technical reason beside it.
+        refusal = await _claim_row(session_maker, VIDEO_WAMID)
+        assert refusal is not None
+        assert refusal.refused_at is not None
+        assert refusal.chatwoot_message_id is None
+        assert refusal.last_reason == "media_unsupported_mime"
 
+        # A different wamid, because the refusal above is now RECORDED against
+        # the first one: a file refused for what it is stays refused, which is
+        # what stops every recovery pass re-fetching it. The mutation is still
+        # the acceptance set and nothing else.
         monkeypatch.setattr(wm, "SUPPORTED_VIDEO_MIME_TYPES", frozenset({"video/3gpp"}))
         assert (
             await _run_handle_event_like_the_worker(
                 session_maker,
-                _payload(_video_message()),
+                _payload(_video_message(wamid="wamid.VIDEO-WIDENED")),
                 dedupe_key="wa:video-widened",
             )
             == ""
@@ -1674,13 +1688,22 @@ async def test_a_clip_over_the_ceiling_is_refused_at_the_worker_too(
         assert error == f"inbound video failed: media_too_large conversation_id={CHATWOOT_CONVERSATION_ID}"
         assert not download.called
         assert chatwoot_recorder.attachments == []
-        assert await _claim_row(session_maker, VIDEO_WAMID) is None
+        # Recorded as FINAL, so no recovery pass fetches this file again. It is
+        # not a delivery and not an attempt in flight: no message id, and a
+        # refusal time with the technical reason beside it.
+        refusal = await _claim_row(session_maker, VIDEO_WAMID)
+        assert refusal is not None
+        assert refusal.refused_at is not None
+        assert refusal.chatwoot_message_id is None
+        assert refusal.last_reason == "media_too_large"
 
+        # A different wamid, for the same reason as the unsupported-container
+        # check above: the refusal is recorded against the first one.
         monkeypatch.setattr(wm, "INBOUND_VIDEO_MAX_BYTES", INBOUND_VIDEO_MAX_BYTES + 2)
         assert (
             await _run_handle_event_like_the_worker(
                 session_maker,
-                _payload(_video_message()),
+                _payload(_video_message(wamid="wamid.VIDEO-RAISED")),
                 dedupe_key="wa:video-raised",
             )
             == ""
@@ -3698,9 +3721,10 @@ async def test_the_same_routing_refusal_on_the_primary_still_fails_the_event(
 async def _age_every_attempt(session_maker: Any, *, minutes: int = 30) -> None:
     """The time a restart takes.
 
-    Both recovery passes deliberately ignore an attempt young enough to still
-    be running, so a scenario that models a worker coming back up has to model
-    the downtime too.
+    Every recovery pass deliberately ignores work young enough to still be
+    running — an attempt by its ``attempt_started_at``, a webhook by its
+    ``received_at`` — so a scenario that models a worker coming back up has to
+    model the downtime too, on both.
     """
     async with session_maker() as session:
         async with session.begin():
@@ -3709,6 +3733,10 @@ async def _age_every_attempt(session_maker: Any, *, minutes: int = 30) -> None:
                     "UPDATE whatsapp_inbound_audio_deliveries "
                     "SET attempt_started_at = now() - make_interval(mins => :mins)"
                 ),
+                {"mins": minutes},
+            )
+            await session.execute(
+                sa_text("UPDATE whatsapp_events SET received_at = now() - make_interval(mins => :mins)"),
                 {"mins": minutes},
             )
 
@@ -4033,19 +4061,10 @@ async def test_continuing_a_clip_never_repeats_the_primary_text_or_its_reply(
         error=primary_error,
         payload=_payload(_text_message("STOP", wamid="wamid.STOP-1"), _video_message()),
     )
-    moment = datetime.now(timezone.utc) - timedelta(minutes=30)
-    # A media attempt of this installation already exists for the event, which
-    # is what makes it a batch this worker had begun.
-    await _insert_claim(
-        session_maker,
-        provider_message_id="wamid.ALREADY-DONE",
-        conversation_id=CHATWOOT_CONVERSATION_ID,
-        attempt_started_at=moment,
-        whatsapp_event_id=event_id,
-        chatwoot_message_id=CHATWOOT_AUDIO_MESSAGE_ID,
-        settled_at=moment,
-        binds_event=False,
-    )
+    # Nothing is seeded for a message the payload does not carry: candidacy now
+    # comes from the webhook itself, so the clip in it is enough.
+    assert event_id is not None
+    await _age_every_attempt(session_maker)
 
     provider = _CaptureProvider()
     async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
@@ -4252,3 +4271,630 @@ async def test_a_bound_delivery_still_recovers_its_events_missing_ids(
     assert event.whatsapp_message_id == VIDEO_WAMID
     assert event.status == "processed"
     assert event.error is None
+
+
+# ---------------------------------------------------------------------------
+# Continuation without a registry row to start from
+# ---------------------------------------------------------------------------
+
+THIRD_MEDIA_ID = "MEDIA-9913"
+THIRD_METADATA_URL = f"{GRAPH_URL}/{API_VERSION}/{THIRD_MEDIA_ID}"
+THIRD_DOWNLOAD_URL = "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=MEDIA-9913&hash=third"
+THIRD_MP4_BYTES = b"\x00\x00\x00\x18ftypmp42third-clip-bytes"
+CHATWOOT_THIRD_VIDEO_MESSAGE_ID = 91600
+
+
+def _third_clip_routes(router: respx.Router) -> respx.Route:
+    router.get(THIRD_METADATA_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": THIRD_MEDIA_ID,
+                "messaging_product": "whatsapp",
+                "url": THIRD_DOWNLOAD_URL,
+                "mime_type": MP4_MIME,
+                "file_size": len(THIRD_MP4_BYTES),
+            },
+        )
+    )
+    return router.get(THIRD_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=THIRD_MP4_BYTES))
+
+
+async def _stop_the_cycle_while_fetching(
+    session_maker: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    payload: dict[str, Any],
+    dedupe_key: str,
+    provider: _CaptureProvider,
+    stop_on_media_id: str,
+    extra_routes: Any = None,
+) -> None:
+    """Start from ``received`` and let the REAL poll cycle be stopped mid-fetch.
+
+    ``lock_next_batch`` commits ``processing`` itself. The stop is an
+    ``asyncio.CancelledError`` raised while one clip's media is being fetched —
+    what a shutdown actually raises, and not an ``Exception``, so it passes
+    through every handler that isolates ordinary failures and the event
+    transaction rolls back with nothing recorded for that clip.
+    """
+    await _seed_sender(session_maker)
+    await _insert_event(session_maker, dedupe_key=dedupe_key, status="received", payload=payload)
+    real_download = worker.download_inbound_video
+
+    async def stop(*, media_id: object, **kwargs: Any) -> Any:
+        if media_id == stop_on_media_id:
+            raise asyncio.CancelledError("worker stopped")
+        return await real_download(media_id=media_id, **kwargs)
+
+    monkeypatch.setattr(worker, "download_inbound_video", stop)
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        _second_clip_routes(router)
+        if extra_routes is not None:
+            extra_routes(router)
+        with pytest.raises(asyncio.CancelledError):
+            await worker.run_poll_cycle(provider, batch_size=10, run_recovery=False)
+    monkeypatch.setattr(worker, "download_inbound_video", real_download)
+
+
+@pytest.mark.parametrize("primary_text", ["Guten Tag", "STOP"])
+async def test_a_batch_with_no_registry_row_still_finishes_its_clip(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    primary_text: str,
+) -> None:
+    """[text, B] and [STOP, B], stopped while B was being fetched.
+
+    Nothing was recorded for this webhook at all — the text had been forwarded
+    and B's attempt did not exist yet — so a candidate list built from the
+    delivery registry could never see it and B was lost for good.
+
+    B must now arrive exactly once, and neither the text nor the answer to the
+    command may be repeated: the continuation delivers video and touches
+    nothing else. Nothing is seeded here for a message the payload does not
+    carry.
+    """
+    provider = _CaptureProvider()
+    await _stop_the_cycle_while_fetching(
+        session_maker,
+        monkeypatch,
+        payload=_payload(
+            _text_message(primary_text, wamid="wamid.PRIMARY-1"),
+            _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+        ),
+        dedupe_key="wa:no-registry-row",
+        provider=provider,
+        stop_on_media_id=SECOND_MEDIA_ID,
+    )
+
+    # Exactly the shape the stop leaves: no row for this webhook at all.
+    assert await _claim_row(session_maker, "wamid.CLIP-B") is None
+    sends_before = list(provider.sent)
+    texts_before = [value for kind, value in chatwoot_recorder.calls if kind == "message"]
+
+    await _age_every_attempt(session_maker)
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_SECOND_VIDEO_MESSAGE_ID]
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        second_media = _second_clip_routes(router)
+        recovery = await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        control = await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        assert second_media.called
+
+    assert recovery.batch_videos_continued == 1
+    assert control.batch_videos_continued == 0
+
+    posted = [value for kind, value in chatwoot_recorder.calls if kind == "attachment"]
+    assert posted.count("wamid.CLIP-B") == 1
+
+    # The text and any acknowledgement are exactly as the first cycle left them.
+    assert [value for kind, value in chatwoot_recorder.calls if kind == "message"] == texts_before
+    assert provider.sent == sends_before
+
+    claim_b = await _claim_row(session_maker, "wamid.CLIP-B")
+    assert claim_b is not None
+    assert claim_b.chatwoot_message_id == CHATWOOT_SECOND_VIDEO_MESSAGE_ID
+    assert claim_b.binds_event is False
+
+
+async def test_a_clip_already_delivered_by_an_earlier_webhook_is_not_a_blocker(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[A delivered earlier, new B]: A's only row belongs to the other webhook.
+
+    So this event has no row of its own either, and the same loss applied. A is
+    adopted from its existing claim without a POST and without a media read; B
+    is delivered once.
+    """
+    moment = datetime.now(timezone.utc) - timedelta(hours=1)
+    earlier_event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:earlier-webhook",
+        status="processed",
+        whatsapp_message_id="wamid.CLIP-A",
+        payload=_payload(_video_message(wamid="wamid.CLIP-A")),
+        chatwoot_message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+        forwarded_chatwoot_conversation_id=CHATWOOT_CONVERSATION_ID,
+    )
+    await _insert_claim(
+        session_maker,
+        provider_message_id="wamid.CLIP-A",
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment,
+        whatsapp_event_id=earlier_event_id,
+        chatwoot_message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+        settled_at=moment,
+        binds_event=True,
+    )
+
+    provider = _CaptureProvider()
+    await _stop_the_cycle_while_fetching(
+        session_maker,
+        monkeypatch,
+        payload=_payload(
+            _video_message(wamid="wamid.CLIP-A"),
+            _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+        ),
+        dedupe_key="wa:redelivered-plus-new",
+        provider=provider,
+        stop_on_media_id=SECOND_MEDIA_ID,
+    )
+    await _age_every_attempt(session_maker)
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_SECOND_VIDEO_MESSAGE_ID]
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        first_media = _meta_routes(router)
+        second_media = _second_clip_routes(router)
+        await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        assert not first_media.called
+        assert second_media.called
+
+    posted = [value for kind, value in chatwoot_recorder.calls if kind == "attachment"]
+    assert posted.count("wamid.CLIP-A") == 0
+    assert posted.count("wamid.CLIP-B") == 1
+
+
+async def test_a_transient_meta_failure_leaves_the_clip_for_the_next_pass(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """503 on both attempts of one pass, success on the next.
+
+    A transient Meta failure before any POST must leave NO row, which is what
+    keeps the clip on the list. Proving A must not hide B either: the pass that
+    settles A is the one that moves the event to ``processed``, and a candidate
+    list that depended on that status turned a single 503 into a permanent loss.
+
+    Exactly one copy of each clip in Chatwoot at the end.
+    """
+    provider = _CaptureProvider()
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_VIDEO_MESSAGE_ID]
+    await _stop_the_cycle_while_fetching(
+        session_maker,
+        monkeypatch,
+        payload=_payload(
+            _video_message(wamid="wamid.CLIP-A"),
+            _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+        ),
+        dedupe_key="wa:transient-then-ok",
+        provider=provider,
+        stop_on_media_id=SECOND_MEDIA_ID,
+    )
+    await _age_every_attempt(session_maker)
+
+    # Meta is unavailable for the whole first recovery pass. The media layer
+    # retries once inside its own budget, so both attempts see the 503.
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        failing = router.get(SECOND_METADATA_URL).mock(return_value=httpx.Response(503, text="try later"))
+        first_pass = await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        assert len(failing.calls) == 2
+
+    assert first_pass.batch_videos_continued == 0
+    # No row: a moment is not an outcome, so the clip is still to be tried.
+    assert await _claim_row(session_maker, "wamid.CLIP-B") is None
+    # And proving A has already moved the event on, which must not matter.
+    settled_event = await _event_by_key(session_maker, "wa:transient-then-ok")
+    assert settled_event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_SECOND_VIDEO_MESSAGE_ID]
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        _second_clip_routes(router)
+        second_pass = await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+
+    assert second_pass.batch_videos_continued == 1
+    posted = [value for kind, value in chatwoot_recorder.calls if kind == "attachment"]
+    assert posted.count("wamid.CLIP-A") == 1
+    assert posted.count("wamid.CLIP-B") == 1
+
+
+async def test_a_final_format_refusal_is_not_fetched_again_on_every_pass(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The three outcomes told apart: a refusal is final, a moment is not.
+
+    An unsupported container is a property of the file, so it is recorded and
+    never fetched again — otherwise every recovery pass spends a Meta request
+    to be told the same thing. The refusal also takes the webhook off the
+    candidate list, because every clip in it now has a row.
+    """
+    provider = _CaptureProvider()
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_VIDEO_MESSAGE_ID]
+    await _stop_the_cycle_while_fetching(
+        session_maker,
+        monkeypatch,
+        payload=_payload(
+            _video_message(wamid="wamid.CLIP-A"),
+            _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+        ),
+        dedupe_key="wa:final-refusal",
+        provider=provider,
+        stop_on_media_id=SECOND_MEDIA_ID,
+    )
+    await _age_every_attempt(session_maker)
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        metadata = router.get(SECOND_METADATA_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": SECOND_MEDIA_ID,
+                    "messaging_product": "whatsapp",
+                    "url": SECOND_DOWNLOAD_URL,
+                    "mime_type": "video/quicktime",
+                    "file_size": 10,
+                },
+            )
+        )
+        download = router.get(SECOND_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=b"x"))
+
+        await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        calls_after_the_refusal = len(metadata.calls)
+        assert calls_after_the_refusal >= 1
+        assert not download.called
+
+        await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        # Not one more metadata request across two further passes.
+        assert len(metadata.calls) == calls_after_the_refusal
+
+    refusal = await _claim_row(session_maker, "wamid.CLIP-B")
+    assert refusal is not None
+    assert refusal.refused_at is not None
+    assert refusal.chatwoot_message_id is None
+    assert refusal.last_reason == "media_unsupported_mime"
+
+    # The settle pass must not chase it either: a refusal is not a POST whose
+    # result is unknown, so asking Chatwoot for a message that was never sent
+    # would answer "absent" on every pass and keep the row in the queue for
+    # ever. Aged first, because that queue ignores an attempt young enough to
+    # still be running — without the ageing the refusal is simply too new to be
+    # selected and this would prove nothing.
+    await _age_every_attempt(session_maker)
+    chatwoot_recorder.video_lookups.clear()
+    assert await worker.recover_inbound_audio_deliveries() == 0
+    assert chatwoot_recorder.video_lookups == []
+
+    # And the webhook has left the candidate list.
+    assert await _video_candidates(session_maker) == []
+
+
+async def _video_candidates(session_maker: Any) -> list[int]:
+    """The continuation's own candidate list, asked directly."""
+    now = datetime.now(timezone.utc)
+    return await events_with_inbound_video(
+        session_maker,
+        installation_id=INSTALLATION_ID,
+        received_before=now,
+        received_after=now - timedelta(hours=48),
+        limit=worker._AUDIO_DELIVERY_RECOVERY_BATCH,
+    )
+
+
+async def test_a_finished_batch_leaves_the_candidate_list(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[text, B, C] stopped after B: C is continued, then the batch is done.
+
+    Two further cycles must find nothing, and the webhook must be gone from the
+    candidate list — otherwise a finished delivery is re-read until the horizon
+    expires.
+    """
+    provider = _CaptureProvider()
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_SECOND_VIDEO_MESSAGE_ID]
+    await _stop_the_cycle_while_fetching(
+        session_maker,
+        monkeypatch,
+        payload=_payload(
+            _text_message("Drei Sachen", wamid="wamid.TEXT-1"),
+            _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+            _video_message(wamid="wamid.CLIP-C", media_id=THIRD_MEDIA_ID),
+        ),
+        dedupe_key="wa:text-b-c",
+        provider=provider,
+        stop_on_media_id=THIRD_MEDIA_ID,
+        extra_routes=_third_clip_routes,
+    )
+
+    # B landed before the stop; C never started.
+    assert await _claim_row(session_maker, "wamid.CLIP-B") is not None
+    assert await _claim_row(session_maker, "wamid.CLIP-C") is None
+    await _age_every_attempt(session_maker)
+    assert await _video_candidates(session_maker) != []
+
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_THIRD_VIDEO_MESSAGE_ID]
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        _second_clip_routes(router)
+        _third_clip_routes(router)
+        recovery = await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        control_one = await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        control_two = await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+
+    assert recovery.batch_videos_continued == 1
+    assert control_one.batch_videos_continued == 0
+    assert control_two.batch_videos_continued == 0
+
+    posted = [value for kind, value in chatwoot_recorder.calls if kind == "attachment"]
+    assert posted.count("wamid.CLIP-B") == 1
+    assert posted.count("wamid.CLIP-C") == 1
+    assert [value for kind, value in chatwoot_recorder.calls if kind == "message"] == ["Drei Sachen"]
+
+    assert await _video_candidates(session_maker) == []
+
+
+async def test_the_limit_boundary_does_not_strand_the_oldest_batch(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """21 candidates against a pass that takes 20.
+
+    The newest 20 are continued first and then leave the list, so the oldest one
+    is reached on the next pass. An earlier clip being proven must not be what
+    decides it: candidacy is the payload's unrecorded clip, so the 21st webhook
+    keeps its turn.
+    """
+    await _seed_sender(session_maker)
+    assert worker._AUDIO_DELIVERY_RECOVERY_BATCH == 20
+    base = datetime.now(timezone.utc) - timedelta(hours=2)
+
+    for index in range(21):
+        async with session_maker() as session:
+            async with session.begin():
+                event = _event(
+                    _payload(_video_message(wamid=f"wamid.BULK-{index}")),
+                    dedupe_key=f"wa:bulk-{index}",
+                )
+                event.status = "processing"
+                # Ascending age: index 0 is the OLDEST, so it is the one the
+                # newest-first limit leaves for the second pass.
+                event.received_at = base + timedelta(minutes=index)
+                session.add(event)
+
+    assert len(await _video_candidates(session_maker)) == 20
+
+    provider = _CaptureProvider()
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        first_pass = await worker.run_poll_cycle(provider, batch_size=0, run_recovery=True)
+        second_pass = await worker.run_poll_cycle(provider, batch_size=0, run_recovery=True)
+
+    assert first_pass.batch_videos_continued == 20
+    assert second_pass.batch_videos_continued == 1
+
+    delivered = {value for kind, value in chatwoot_recorder.calls if kind == "attachment"}
+    assert delivered == {f"wamid.BULK-{index}" for index in range(21)}
+    assert await _video_candidates(session_maker) == []
+
+
+async def test_a_refused_route_is_never_fetched_by_the_continuation(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The per-message routing verdict survives into the continuation.
+
+    The refused clip is not fetched and takes no row. The webhook does stay a
+    candidate, because SQL cannot see the receipts — but every pass costs one
+    read of the event and no Meta request at all.
+    """
+    await _seed_sender(session_maker)
+    async with session_maker() as session:
+        async with session.begin():
+            event = _event(
+                _two_route_payload(
+                    _video_message(wamid="wamid.CLIP-ALLOWED"),
+                    _video_message(wamid="wamid.CLIP-REFUSED", media_id=SECOND_MEDIA_ID),
+                ),
+                dedupe_key="wa:continuation-refused-route",
+            )
+            event.status = "processing"
+            event.received_at = datetime.now(timezone.utc) - timedelta(hours=1)
+            session.add(event)
+            await session.flush()
+            await _write_receipts(session, event, allowed={PHONE_NUMBER_ID})
+
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_VIDEO_MESSAGE_ID]
+    provider = _CaptureProvider()
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        allowed_media = _meta_routes(router)
+        refused_media = _second_clip_routes(router)
+        await worker.run_poll_cycle(provider, batch_size=0, run_recovery=True)
+        assert allowed_media.called
+        assert not refused_media.called
+
+        before = len(refused_media.calls)
+        await worker.run_poll_cycle(provider, batch_size=0, run_recovery=True)
+        assert len(refused_media.calls) == before
+
+    assert [value for kind, value in chatwoot_recorder.calls if kind == "attachment"] == ["wamid.CLIP-ALLOWED"]
+    assert await _claim_row(session_maker, "wamid.CLIP-REFUSED") is None
+
+
+async def test_an_unknown_post_outcome_is_reconciled_and_never_continued(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The third outcome: a POST that may have landed.
+
+    Such a clip has an unsettled row, so the continuation leaves it alone and
+    the reconciliation reads the conversation THAT attempt named, by wamid and
+    attachment type. An empty answer does not license a second POST.
+    """
+    await _seed_sender(session_maker)
+    moment = datetime.now(timezone.utc) - timedelta(hours=1)
+    async with session_maker() as session:
+        async with session.begin():
+            event = _event(
+                _payload(
+                    _text_message("Hallo", wamid="wamid.TEXT-1"),
+                    _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+                ),
+                dedupe_key="wa:unknown-outcome",
+            )
+            event.status = "processed"
+            event.received_at = moment
+            session.add(event)
+            await session.flush()
+            event_id = int(event.id)
+    await _insert_claim(
+        session_maker,
+        provider_message_id="wamid.CLIP-B",
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment,
+        whatsapp_event_id=event_id,
+        binds_event=False,
+    )
+    chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=None,
+        conclusive=True,
+        reason="absent",
+    )
+
+    provider = _CaptureProvider()
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        second_media = _second_clip_routes(router)
+        stats = await worker.run_poll_cycle(provider, batch_size=0, run_recovery=True)
+        # Never fetched: the row says a POST may already have happened.
+        assert not second_media.called
+
+    assert stats.batch_videos_continued == 0
+    assert chatwoot_recorder.attachments == []
+    # Asked about B's own wamid, in the conversation its attempt named.
+    assert chatwoot_recorder.video_lookups == [(CHATWOOT_CONVERSATION_ID, "wamid.CLIP-B")]
+
+    claim_b = await _claim_row(session_maker, "wamid.CLIP-B")
+    assert claim_b is not None
+    assert claim_b.chatwoot_message_id is None
+    assert claim_b.refused_at is None
+
+
+@pytest.mark.parametrize(
+    "recorded_state,expected_lookups",
+    [
+        # An unsettled attempt is the settle pass's business, and it reads the
+        # conversation once. The continuation must add nothing to that.
+        ("unsettled", 1),
+        # A refusal is final: nobody reads Chatwoot about it at all.
+        ("refused", 0),
+    ],
+)
+async def test_the_continuation_skips_a_recorded_clip_beside_an_unrecorded_one(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    recorded_state: str,
+    expected_lookups: int,
+) -> None:
+    """A webhook that is a candidate BECAUSE of one clip must not touch another.
+
+    The candidate list only knows that some clip has no row; the per-clip check
+    is what keeps the pass off the others. Here C has no row — so the webhook is
+    a candidate — while B already has one, either a POST whose result is unknown
+    or a final refusal. Only C may be fetched and delivered: repeating B's POST
+    is how a lost response becomes a second attachment, and re-fetching a
+    refusal is the cost this change exists to remove.
+
+    The number of Chatwoot reads is asserted too, and that is the part only this
+    check keeps honest. Handing B to the delivery path anyway would not create a
+    second attachment — that path finds B's row itself and reconciles instead of
+    posting — but it WOULD spend a page walk of the conversation on a file whose
+    answer is already written down.
+    """
+    await _seed_sender(session_maker)
+    moment = datetime.now(timezone.utc) - timedelta(hours=1)
+    async with session_maker() as session:
+        async with session.begin():
+            event = _event(
+                _payload(
+                    _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+                    _video_message(wamid="wamid.CLIP-C", media_id=THIRD_MEDIA_ID),
+                ),
+                dedupe_key=f"wa:mixed-{recorded_state}",
+            )
+            event.status = "processed"
+            event.received_at = moment
+            session.add(event)
+            await session.flush()
+            event_id = int(event.id)
+
+    await _insert_claim(
+        session_maker,
+        provider_message_id="wamid.CLIP-B",
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment,
+        whatsapp_event_id=event_id,
+        binds_event=True,
+        refused_at=moment if recorded_state == "refused" else None,
+    )
+    assert await _video_candidates(session_maker) != []
+
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_THIRD_VIDEO_MESSAGE_ID]
+    chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=None,
+        conclusive=True,
+        reason="absent",
+    )
+
+    provider = _CaptureProvider()
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        second_media = _second_clip_routes(router)
+        third_media = _third_clip_routes(router)
+        stats = await worker.run_poll_cycle(provider, batch_size=0, run_recovery=True)
+
+        # B is never fetched; C is.
+        assert not second_media.called
+        assert third_media.called
+
+    assert stats.batch_videos_continued == 1
+    assert [value for kind, value in chatwoot_recorder.calls if kind == "attachment"] == ["wamid.CLIP-C"]
+
+    assert len(chatwoot_recorder.video_lookups) == expected_lookups
+    assert all(source_id == "wamid.CLIP-B" for _, source_id in chatwoot_recorder.video_lookups)
+
+    recorded_b = await _claim_row(session_maker, "wamid.CLIP-B")
+    assert recorded_b is not None
+    assert recorded_b.chatwoot_message_id is None
+    # And the webhook has drained now that both clips have a row.
+    assert await _video_candidates(session_maker) == []
