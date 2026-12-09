@@ -1029,8 +1029,19 @@ class _ChatwootRecorder:
     # When set, each POST is answered with the next id. Chatwoot gives every
     # message its own id, and a batch of two clips must end up with two.
     attachment_message_ids: list[int] = field(default_factory=list)
+    # When set, each conversation resolution is answered with the next id. A
+    # delivery whose second message re-resolves routing instead of reusing the
+    # proven conversation then lands somewhere visibly different.
+    conversation_ids: list[int] = field(default_factory=list)
+    # ONE ordered log of everything asked of Chatwoot. Two separate lists —
+    # attachments and messages — cannot show that the clip was posted before the
+    # text it was sent after, which is exactly the defect this records.
+    calls: list[tuple[str, Any]] = field(default_factory=list)
     text_message_id: int = CHATWOOT_TEXT_MESSAGE_ID
     attachment_error: ChatwootAttachmentError | None = None
+    # How many POSTs succeed before `attachment_error` starts being raised. 0
+    # means every POST raises, which is the original behaviour.
+    attachment_error_after: int = 0
     video_lookup_by_conversation: dict[int, IncomingMediaLookup] = field(default_factory=dict)
     audio_lookup_by_conversation: dict[int, IncomingMediaLookup] = field(default_factory=dict)
     attachment_gate: asyncio.Event | None = None
@@ -1077,7 +1088,11 @@ def _patch_chatwoot(monkeypatch: pytest.MonkeyPatch, recorder: _ChatwootRecorder
             contact_name: str | None = None,
         ) -> int:
             recorder.conversation_calls.append((phone_e164, contact_name))
-            return recorder.conversation_id
+            conversation_id = (
+                recorder.conversation_ids.pop(0) if recorder.conversation_ids else recorder.conversation_id
+            )
+            recorder.calls.append(("conversation", conversation_id))
+            return conversation_id
 
         async def find_incoming_video_message(self, conversation_id: int, source_id: str) -> IncomingMediaLookup:
             recorder.video_lookups.append((conversation_id, source_id))
@@ -1097,6 +1112,7 @@ def _patch_chatwoot(monkeypatch: pytest.MonkeyPatch, recorder: _ChatwootRecorder
             source_id: str,
             content: str = "",
         ) -> int:
+            recorder.calls.append(("attachment", source_id))
             recorder.attachments.append(
                 {
                     "conversation_id": conversation_id,
@@ -1113,7 +1129,7 @@ def _patch_chatwoot(monkeypatch: pytest.MonkeyPatch, recorder: _ChatwootRecorder
                 # Held here so a test can decide exactly what a second webhook
                 # sees: a claim taken and a POST not yet answered.
                 await recorder.attachment_gate.wait()
-            if recorder.attachment_error is not None:
+            if recorder.attachment_error is not None and len(recorder.attachments) > recorder.attachment_error_after:
                 raise recorder.attachment_error
             # `attachments` counts POST ATTEMPTS; `created` counts the ones
             # Chatwoot actually answered for.
@@ -1135,7 +1151,15 @@ def _patch_chatwoot(monkeypatch: pytest.MonkeyPatch, recorder: _ChatwootRecorder
             content_attributes: dict[str, Any] | None = None,
             log_response_body: bool = True,
         ) -> int:
-            recorder.messages.append({"conversation_id": conversation_id, "content": content})
+            recorder.calls.append(("message", content))
+            recorder.messages.append(
+                {
+                    "conversation_id": conversation_id,
+                    "content": content,
+                    "message_type": message_type,
+                    "content_attributes": content_attributes,
+                }
+            )
             return recorder.text_message_id
 
         async def aclose(self) -> None:
@@ -1291,6 +1315,7 @@ async def _insert_claim(
     whatsapp_event_id: int | None = None,
     chatwoot_message_id: int | None = None,
     settled_at: datetime | None = None,
+    binds_event: bool = True,
 ) -> None:
     """Leave behind exactly the row a worker that died mid-attempt would leave."""
     async with session_maker() as session:
@@ -1306,6 +1331,7 @@ async def _insert_claim(
                     chatwoot_message_id=chatwoot_message_id,
                     settled_at=settled_at,
                     media_kind=media_kind,
+                    binds_event=binds_event,
                 )
             )
 
@@ -1318,6 +1344,8 @@ async def _insert_event(
     whatsapp_message_id: str | None = None,
     error: str | None = None,
     payload: dict[str, Any] | None = None,
+    chatwoot_message_id: int | None = None,
+    forwarded_chatwoot_conversation_id: int | None = None,
 ) -> int:
     async with session_maker() as session:
         async with session.begin():
@@ -1329,6 +1357,8 @@ async def _insert_event(
                 headers={},
                 payload=payload if payload is not None else _payload(_video_message()),
                 whatsapp_message_id=whatsapp_message_id,
+                chatwoot_message_id=chatwoot_message_id,
+                forwarded_chatwoot_conversation_id=forwarded_chatwoot_conversation_id,
             )
             session.add(event)
             await session.flush()
@@ -2483,13 +2513,16 @@ async def test_a_text_and_a_clip_in_one_delivery_both_arrive(
     assert event.whatsapp_message_id == "wamid.TEXT-1"
     assert event.chatwoot_message_id == CHATWOOT_TEXT_MESSAGE_ID
 
-    # The clip's own exactly-once record is complete and carries no event link:
-    # that row's ids are not on the event, so there is nothing to reconcile.
+    # The clip's own exactly-once record is complete. It NAMES the event it
+    # arrived in — that link is how its sender is proven when somebody later
+    # replies to it — but it does not bind it, so the recovery pass will settle
+    # the claim and leave the text's ids on the row untouched.
     claim = await _claim_row(session_maker, VIDEO_WAMID)
     assert claim is not None
     assert claim.media_kind == MEDIA_KIND_VIDEO
     assert claim.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
-    assert claim.whatsapp_event_id is None
+    assert claim.whatsapp_event_id == event.id
+    assert claim.binds_event is False
 
 
 async def test_two_clips_in_one_delivery_become_two_distinct_messages(
@@ -2548,10 +2581,12 @@ async def test_two_clips_in_one_delivery_become_two_distinct_messages(
     assert claim_a is not None and claim_b is not None
     assert claim_a.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
     assert claim_b.chatwoot_message_id == CHATWOOT_SECOND_VIDEO_MESSAGE_ID
-    # B did NOT inherit A's id, and only A links to the event.
+    # B did NOT inherit A's id, and only A binds the event row.
     assert claim_b.chatwoot_message_id != claim_a.chatwoot_message_id
     assert claim_a.whatsapp_event_id == event.id
-    assert claim_b.whatsapp_event_id is None
+    assert claim_b.whatsapp_event_id == event.id
+    assert claim_a.binds_event is True
+    assert claim_b.binds_event is False
 
 
 async def test_redelivering_a_two_clip_batch_creates_no_second_attachment(
@@ -2650,19 +2685,13 @@ async def test_a_recording_and_a_clip_in_one_delivery_both_arrive(
     binds the event and is recorded there. The clip is delivered too, on its own
     claim, with its own media kind.
 
-    Both messages are matched by their own ``source_id`` rather than by
-    position, because the clip pass deliberately runs BEFORE the branch that
-    handles ``actions[0]`` — it has to, since that branch returns — so a clip
-    sent after a voice note is posted first. That is a sub-second cosmetic
-    inversion inside one delivery, accepted in exchange for a pass no returning
-    branch can bypass. What is asserted here is the contract: each message
-    arrives exactly once, as its own type.
+    Payload order is part of the contract: the recording was sent first, so the
+    operator must see it first, and its Chatwoot ids must exist before the clip
+    behind it is processed at all.
     """
-    # The clip is posted first (see the docstring), so the queue is ordered to
-    # match and each message's id is then checked through its own claim.
     chatwoot_recorder.attachment_message_ids = [
-        CHATWOOT_VIDEO_MESSAGE_ID,
         CHATWOOT_AUDIO_MESSAGE_ID,
+        CHATWOOT_VIDEO_MESSAGE_ID,
     ]
 
     async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
@@ -2676,12 +2705,15 @@ async def test_a_recording_and_a_clip_in_one_delivery_both_arrive(
         assert audio.called
 
     assert len(chatwoot_recorder.attachments) == 2
-    by_source = {posted["source_id"]: posted for posted in chatwoot_recorder.attachments}
-    assert set(by_source) == {"wamid.VOICE-1", VIDEO_WAMID}
-    assert by_source["wamid.VOICE-1"]["mime_type"] == "audio/ogg"
-    assert by_source["wamid.VOICE-1"]["filename"].endswith(".ogg")
-    assert by_source[VIDEO_WAMID]["mime_type"] == MP4_MIME
-    assert by_source[VIDEO_WAMID]["filename"].endswith(".mp4")
+    # In payload order: the recording, then the clip.
+    assert [posted["source_id"] for posted in chatwoot_recorder.attachments] == [
+        "wamid.VOICE-1",
+        VIDEO_WAMID,
+    ]
+    assert chatwoot_recorder.attachments[0]["mime_type"] == "audio/ogg"
+    assert chatwoot_recorder.attachments[0]["filename"].endswith(".ogg")
+    assert chatwoot_recorder.attachments[1]["mime_type"] == MP4_MIME
+    assert chatwoot_recorder.attachments[1]["filename"].endswith(".mp4")
 
     # The recording is the message the event represents.
     assert event.whatsapp_message_id == "wamid.VOICE-1"
@@ -2693,9 +2725,11 @@ async def test_a_recording_and_a_clip_in_one_delivery_both_arrive(
     assert voice_claim.media_kind == MEDIA_KIND_AUDIO
     assert voice_claim.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
     assert voice_claim.whatsapp_event_id == event.id
+    assert voice_claim.binds_event is True
     assert clip_claim.media_kind == MEDIA_KIND_VIDEO
     assert clip_claim.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
-    assert clip_claim.whatsapp_event_id is None
+    assert clip_claim.whatsapp_event_id == event.id
+    assert clip_claim.binds_event is False
     # Neither message took the other's id.
     assert voice_claim.chatwoot_message_id != clip_claim.chatwoot_message_id
 
@@ -2765,7 +2799,8 @@ async def test_recovery_settles_each_clip_of_a_batch_on_its_own_wamid(
         provider_message_id="wamid.CLIP-B",
         conversation_id=CHATWOOT_CONVERSATION_ID,
         attempt_started_at=moment - timedelta(hours=1),
-        whatsapp_event_id=None,
+        whatsapp_event_id=event_id,
+        binds_event=False,
     )
 
     found = {
@@ -2954,3 +2989,701 @@ async def test_the_same_batch_from_meta_is_the_positive_control(
         )
 
     assert len(chatwoot_recorder.attachments) == 2
+
+
+# ---------------------------------------------------------------------------
+# Defect 1 — the order of the sends, and the conversation a quote resolves to
+# ---------------------------------------------------------------------------
+
+PROVEN_CONVERSATION_ID = CHATWOOT_CONVERSATION_ID
+OTHER_CONVERSATION_ID = CHATWOOT_CONVERSATION_ID + 909
+
+
+async def test_a_text_is_posted_before_the_clip_that_followed_it(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Payload order, asserted on ONE ordered log of Chatwoot calls.
+
+    Two separate lists — the attachments and the text messages — cannot show
+    that the clip was posted first, because each of them is in order on its own.
+    The interleaved log is what makes the inversion visible, so that is what is
+    asserted here.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        event, _ = await _run_handle_event(
+            session_maker,
+            _payload(_text_message("Guten Tag", wamid="wamid.TEXT-1"), _video_message()),
+            dedupe_key="wa:order-text-clip",
+        )
+
+    kinds = [kind for kind, _ in chatwoot_recorder.calls]
+    assert kinds.index("message") < kinds.index("attachment")
+    assert ("message", "Guten Tag") in chatwoot_recorder.calls
+    assert ("attachment", VIDEO_WAMID) in chatwoot_recorder.calls
+    # The text's ids were on the row before the clip was processed at all.
+    assert event.chatwoot_message_id == CHATWOOT_TEXT_MESSAGE_ID
+
+
+async def test_a_recording_is_posted_before_the_clip_that_followed_it(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The same for [audio, video], through the same single log."""
+    chatwoot_recorder.attachment_message_ids = [
+        CHATWOOT_AUDIO_MESSAGE_ID,
+        CHATWOOT_VIDEO_MESSAGE_ID,
+    ]
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        _audio_clip_routes(router)
+        await _run_handle_event(
+            session_maker,
+            _payload(_voice_message(wamid="wamid.VOICE-1"), _video_message()),
+            dedupe_key="wa:order-voice-clip",
+        )
+
+    assert [value for kind, value in chatwoot_recorder.calls if kind == "attachment"] == [
+        "wamid.VOICE-1",
+        VIDEO_WAMID,
+    ]
+
+
+async def test_a_clip_quoting_the_text_of_its_own_delivery_uses_that_conversation(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The quote resolves against the PROVEN conversation of the first message.
+
+    Chatwoot is made to answer a second conversation resolution with a different
+    id, so a clip that re-resolved its routing instead of adopting the
+    conversation the text was just confirmed in would land visibly elsewhere.
+    Exactly one conversation is resolved, and the clip is posted into it.
+    """
+    chatwoot_recorder.conversation_ids = [PROVEN_CONVERSATION_ID, OTHER_CONVERSATION_ID]
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        event, _ = await _run_handle_event(
+            session_maker,
+            _payload(
+                _text_message("Sehen Sie das Video", wamid="wamid.TEXT-Q"),
+                _video_message(context_id="wamid.TEXT-Q"),
+            ),
+            dedupe_key="wa:clip-quotes-text",
+        )
+
+    assert event.forwarded_chatwoot_conversation_id == PROVEN_CONVERSATION_ID
+    assert len(chatwoot_recorder.attachments) == 1
+    assert chatwoot_recorder.attachments[0]["conversation_id"] == PROVEN_CONVERSATION_ID
+    # The clip did not open a conversation of its own: it used the proven one.
+    assert chatwoot_recorder.conversation_calls == [(PHONE_E164, None)]
+    assert OTHER_CONVERSATION_ID not in [posted["conversation_id"] for posted in chatwoot_recorder.attachments]
+
+
+async def test_a_clip_quoting_the_first_clip_of_its_own_delivery_uses_that_conversation(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """And when the quoted message is itself a clip from the same webhook."""
+    chatwoot_recorder.attachment_message_ids = [
+        CHATWOOT_VIDEO_MESSAGE_ID,
+        CHATWOOT_SECOND_VIDEO_MESSAGE_ID,
+    ]
+    chatwoot_recorder.conversation_ids = [PROVEN_CONVERSATION_ID, OTHER_CONVERSATION_ID]
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        _second_clip_routes(router)
+        await _run_handle_event(
+            session_maker,
+            _payload(
+                _video_message(wamid="wamid.CLIP-A"),
+                _video_message(
+                    wamid="wamid.CLIP-B",
+                    media_id=SECOND_MEDIA_ID,
+                    context_id="wamid.CLIP-A",
+                ),
+            ),
+            dedupe_key="wa:clip-quotes-clip",
+        )
+
+    assert [posted["conversation_id"] for posted in chatwoot_recorder.attachments] == [
+        PROVEN_CONVERSATION_ID,
+        PROVEN_CONVERSATION_ID,
+    ]
+    assert chatwoot_recorder.conversation_calls == [(PHONE_E164, None)]
+
+
+# ---------------------------------------------------------------------------
+# Defect 2 — a delivered clip must be quotable, in both directions
+# ---------------------------------------------------------------------------
+
+
+async def _deliver_two_clips(
+    session_maker: Any,
+    chatwoot_recorder: _ChatwootRecorder,
+    *,
+    dedupe_key: str = "wa:quotable-batch",
+) -> WhatsAppEvent:
+    chatwoot_recorder.attachment_message_ids = [
+        CHATWOOT_VIDEO_MESSAGE_ID,
+        CHATWOOT_SECOND_VIDEO_MESSAGE_ID,
+    ]
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        _second_clip_routes(router)
+        event, _ = await _run_handle_event(
+            session_maker,
+            _payload(
+                _video_message(wamid="wamid.CLIP-A"),
+                _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+            ),
+            dedupe_key=dedupe_key,
+        )
+    return event
+
+
+async def test_a_client_reply_to_the_second_clip_resolves_that_clips_message(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The customer replies in WhatsApp to the second clip.
+
+    The second clip's Chatwoot ids live on its delivery claim and on no event
+    row, so before this the reply resolved nothing and lost its target. It must
+    now resolve to the SECOND clip's message and conversation — not the first
+    clip's, which is the trap a weaker lookup falls into.
+    """
+    await _deliver_two_clips(session_maker, chatwoot_recorder)
+
+    async with session_maker() as session:
+        target = await worker._get_reply_context_target(session, "wamid.CLIP-B", phone_e164=PHONE_E164)
+
+    assert target is not None
+    assert target.exact_conversation is True
+    assert target.tenant_error is None
+    assert target.chatwoot_message_id == CHATWOOT_SECOND_VIDEO_MESSAGE_ID
+    assert target.chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+
+
+async def test_a_client_reply_to_the_first_clip_still_resolves_the_first_clip(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Positive control: the two clips are told apart, not merged."""
+    await _deliver_two_clips(session_maker, chatwoot_recorder)
+
+    async with session_maker() as session:
+        target = await worker._get_reply_context_target(session, "wamid.CLIP-A", phone_e164=PHONE_E164)
+
+    assert target is not None
+    assert target.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+
+async def test_an_operator_reply_to_the_second_clip_resolves_that_clips_wamid(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The operator replies in Chatwoot to the second clip's message.
+
+    The answer must carry the SECOND clip's wamid as its Meta reply context, so
+    the customer sees it quoted against the file they actually sent.
+    """
+    await _deliver_two_clips(session_maker, chatwoot_recorder)
+
+    async with session_maker() as session:
+        target = await worker._get_whatsapp_reply_context_target(
+            session,
+            CHATWOOT_SECOND_VIDEO_MESSAGE_ID,
+            chatwoot_conversation_id=CHATWOOT_CONVERSATION_ID,
+            phone_e164=PHONE_E164,
+        )
+
+    assert target is not None
+    assert target.provider_message_id == "wamid.CLIP-B"
+    assert target.source == "inbound_media_delivery"
+
+
+async def test_an_operator_reply_to_the_first_clip_resolves_the_first_clips_wamid(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Positive control for the operator's direction."""
+    await _deliver_two_clips(session_maker, chatwoot_recorder)
+
+    async with session_maker() as session:
+        target = await worker._get_whatsapp_reply_context_target(
+            session,
+            CHATWOOT_VIDEO_MESSAGE_ID,
+            chatwoot_conversation_id=CHATWOOT_CONVERSATION_ID,
+            phone_e164=PHONE_E164,
+        )
+
+    assert target is not None
+    assert target.provider_message_id == "wamid.CLIP-A"
+
+
+@pytest.mark.parametrize(
+    "wrong_phone",
+    ["+49555999888", "+1555000111"],
+)
+async def test_a_clip_is_never_quotable_by_another_sender(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    wrong_phone: str,
+) -> None:
+    """The wamid, the installation, the conversation AND the sender must agree.
+
+    A spoofed or malformed ``context.id`` from another number must not resolve
+    to this customer's clip, in either direction. The sender is proven from the
+    event payload that carries this exact wamid.
+    """
+    await _deliver_two_clips(session_maker, chatwoot_recorder)
+
+    async with session_maker() as session:
+        assert await worker._get_reply_context_target(session, "wamid.CLIP-B", phone_e164=wrong_phone) is None
+        assert (
+            await worker._get_whatsapp_reply_context_target(
+                session,
+                CHATWOOT_SECOND_VIDEO_MESSAGE_ID,
+                chatwoot_conversation_id=CHATWOOT_CONVERSATION_ID,
+                phone_e164=wrong_phone,
+            )
+            is None
+        )
+
+
+async def test_a_clip_is_never_quotable_from_another_conversation(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """A Chatwoot message id only means anything inside its own conversation."""
+    await _deliver_two_clips(session_maker, chatwoot_recorder)
+
+    async with session_maker() as session:
+        assert (
+            await worker._get_whatsapp_reply_context_target(
+                session,
+                CHATWOOT_SECOND_VIDEO_MESSAGE_ID,
+                chatwoot_conversation_id=OTHER_CONVERSATION_ID,
+                phone_e164=PHONE_E164,
+            )
+            is None
+        )
+
+
+async def test_a_clip_is_never_quotable_from_another_installation(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The claim is namespaced, and the namespace is part of the proof.
+
+    Sensitivity check included: restoring the account id resolves the same clip,
+    so the refusal is the namespace and not a missing row.
+    """
+    await _deliver_two_clips(session_maker, chatwoot_recorder)
+
+    monkeypatch.setattr(settings, "chatwoot_account_id", CHATWOOT_ACCOUNT_ID + 7)
+    async with session_maker() as session:
+        assert await worker._get_reply_context_target(session, "wamid.CLIP-B", phone_e164=PHONE_E164) is None
+
+    monkeypatch.setattr(settings, "chatwoot_account_id", CHATWOOT_ACCOUNT_ID)
+    async with session_maker() as session:
+        restored = await worker._get_reply_context_target(session, "wamid.CLIP-B", phone_e164=PHONE_E164)
+    assert restored is not None
+    assert restored.chatwoot_message_id == CHATWOOT_SECOND_VIDEO_MESSAGE_ID
+
+
+async def test_two_proven_pairs_for_one_clip_keep_the_safe_refusal(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Ambiguity fails closed, exactly as it already did for event rows.
+
+    The claim's unique key means one installation can hold only ONE attempt per
+    wamid, so two claims cannot disagree. What can is a claim and an EVENT row
+    that name the same wamid with different proven pairs — a shape an older
+    audit row can leave behind. Merging the registry into the same ambiguity
+    test rather than preferring it is what keeps that from silently resolving to
+    whichever source was consulted first: the existing refusal stands, with the
+    tenant error and no ids.
+    """
+    await _deliver_two_clips(session_maker, chatwoot_recorder)
+
+    # An audit row for the same wamid, with a DIFFERENT complete pair.
+    await _insert_event(
+        session_maker,
+        dedupe_key="wa:older-audit-row",
+        status="processed",
+        whatsapp_message_id="wamid.CLIP-B",
+        payload=_payload(_video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID)),
+        chatwoot_message_id=CHATWOOT_SECOND_VIDEO_MESSAGE_ID + 1,
+        forwarded_chatwoot_conversation_id=OTHER_CONVERSATION_ID,
+    )
+
+    async with session_maker() as session:
+        target = await worker._get_reply_context_target(session, "wamid.CLIP-B", phone_e164=PHONE_E164)
+
+    assert target is not None
+    assert target.exact_conversation is True
+    assert target.tenant_error == "ambiguous_prior_inbound_conversation"
+    assert target.chatwoot_message_id is None
+    assert target.chatwoot_conversation_id is None
+
+
+async def test_an_agreeing_audit_row_and_claim_are_not_ambiguous(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Positive control: identical pairs from both sources still resolve.
+
+    Only a DISAGREEMENT fails closed. Two sources saying the same thing is the
+    ordinary case once an event row and a claim both describe one delivery.
+    """
+    await _deliver_two_clips(session_maker, chatwoot_recorder)
+
+    await _insert_event(
+        session_maker,
+        dedupe_key="wa:agreeing-audit-row",
+        status="processed",
+        whatsapp_message_id="wamid.CLIP-B",
+        payload=_payload(_video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID)),
+        chatwoot_message_id=CHATWOOT_SECOND_VIDEO_MESSAGE_ID,
+        forwarded_chatwoot_conversation_id=CHATWOOT_CONVERSATION_ID,
+    )
+
+    async with session_maker() as session:
+        target = await worker._get_reply_context_target(session, "wamid.CLIP-B", phone_e164=PHONE_E164)
+
+    assert target is not None
+    assert target.tenant_error is None
+    assert target.chatwoot_message_id == CHATWOOT_SECOND_VIDEO_MESSAGE_ID
+    assert target.chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+
+
+# ---------------------------------------------------------------------------
+# Defect 3 — the loss window a crash leaves between two clips
+# ---------------------------------------------------------------------------
+
+
+async def test_the_ordinary_cycle_delivers_the_second_clip_after_a_crash(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """A crashed delivery of [video A, video B] finishes on the next pass.
+
+    The state the test starts from is exactly what the crash leaves, and it
+    starts BEFORE B's attempt exists: the ingress committed the event, A's claim
+    is settled in its own transaction, and B has no claim at all because the
+    worker died while fetching its media. The event's own
+    ``whatsapp_message_id`` is still NULL, because the worker stamps that inside
+    the transaction that rolled back.
+
+    Afterwards: B is delivered exactly once, A keeps the single copy it already
+    had and is adopted without a POST, and nothing is sent back to the customer.
+    """
+    await _seed_sender(session_maker)
+    batch = _payload(
+        _video_message(wamid="wamid.CLIP-A"),
+        _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+    )
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:crashed-batch",
+        status="received",
+        whatsapp_message_id=None,
+        payload=batch,
+    )
+    settled_at = datetime.now(timezone.utc) - timedelta(minutes=30)
+    await _insert_claim(
+        session_maker,
+        provider_message_id="wamid.CLIP-A",
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        inbox_id=CHATWOOT_INBOX_ID,
+        attempt_started_at=settled_at,
+        whatsapp_event_id=event_id,
+        chatwoot_message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+        settled_at=settled_at,
+        binds_event=True,
+    )
+    assert await _claim_row(session_maker, "wamid.CLIP-B") is None
+
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_SECOND_VIDEO_MESSAGE_ID]
+    provider = _CaptureProvider()
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        first = _meta_routes(router)
+        second = _second_clip_routes(router)
+        stats = await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+
+        # A's media is never fetched again: its claim already proves it.
+        assert not first.called
+        assert second.called
+
+    assert stats.failed == 0
+    # Exactly one POST in this pass, and it is B's.
+    assert [value for kind, value in chatwoot_recorder.calls if kind == "attachment"] == ["wamid.CLIP-B"]
+    # Nothing was sent back to the customer and no text was forwarded.
+    assert provider.sent == []
+    assert chatwoot_recorder.messages == []
+
+    claim_a = await _claim_row(session_maker, "wamid.CLIP-A")
+    claim_b = await _claim_row(session_maker, "wamid.CLIP-B")
+    assert claim_a is not None and claim_b is not None
+    # A is untouched: one copy, the same message, the same settle time.
+    assert claim_a.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert claim_a.settled_at == settled_at
+    # B is now proven, on its own id, bound to nothing.
+    assert claim_b.chatwoot_message_id == CHATWOOT_SECOND_VIDEO_MESSAGE_ID
+    assert claim_b.binds_event is False
+    assert claim_b.whatsapp_event_id == event_id
+
+    recovered = await _event_by_key(session_maker, "wa:crashed-batch")
+    assert recovered.status == "processed"
+    assert recovered.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert recovered.whatsapp_message_id == "wamid.CLIP-A"
+    assert recovered.error is None
+
+
+async def test_a_crashed_batch_whose_second_post_is_unproven_is_reconciled_not_repeated(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The other half of the window: B's POST outcome is already unknown.
+
+    Here B's claim exists and is unsettled, which is what a lost response leaves.
+    The existing rule must stand ahead of any repeat: the conversation the
+    attempt named is read once, and a message found there settles it with no
+    second POST.
+    """
+    await _seed_sender(session_maker)
+    batch = _payload(
+        _video_message(wamid="wamid.CLIP-A"),
+        _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+    )
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:crashed-batch-unproven",
+        status="received",
+        whatsapp_message_id=None,
+        payload=batch,
+    )
+    moment = datetime.now(timezone.utc) - timedelta(minutes=30)
+    await _insert_claim(
+        session_maker,
+        provider_message_id="wamid.CLIP-A",
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment,
+        whatsapp_event_id=event_id,
+        chatwoot_message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+        settled_at=moment,
+        binds_event=True,
+    )
+    await _insert_claim(
+        session_maker,
+        provider_message_id="wamid.CLIP-B",
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment,
+        whatsapp_event_id=event_id,
+        binds_event=False,
+    )
+    chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=CHATWOOT_SECOND_VIDEO_MESSAGE_ID,
+        conclusive=True,
+        reason="found",
+    )
+
+    provider = _CaptureProvider()
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        second = _second_clip_routes(router)
+        await worker.run_poll_cycle(provider, batch_size=10, run_recovery=True)
+        # B's media is not fetched either: an attempt on record costs no read.
+        assert not second.called
+
+    assert chatwoot_recorder.attachments == []
+    claim_b = await _claim_row(session_maker, "wamid.CLIP-B")
+    assert claim_b is not None
+    assert claim_b.chatwoot_message_id == CHATWOOT_SECOND_VIDEO_MESSAGE_ID
+
+    # And the event still carries the message it represents, not B's.
+    recovered = await _event_by_key(session_maker, "wa:crashed-batch-unproven")
+    assert recovered.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+
+# ---------------------------------------------------------------------------
+# Defect 4 — one bad extra clip may not rewrite another message's outcome
+# ---------------------------------------------------------------------------
+
+
+async def test_a_proven_chatwoot_refusal_of_the_second_clip_leaves_the_first_intact(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Chatwoot refuses B with 429 after A was delivered.
+
+    A 429 proves nothing was created, so B's attempt is rolled back and a later
+    redelivery may try again. What must not change is A: its ids, the event's
+    status and its own ``error`` value all stay exactly as A left them.
+    """
+    caplog.set_level(logging.INFO)
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_VIDEO_MESSAGE_ID]
+    chatwoot_recorder.attachment_error_after = 1
+    chatwoot_recorder.attachment_error = ChatwootAttachmentError("http_429", outcome_unknown=False)
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        _second_clip_routes(router)
+        error = await _run_handle_event_like_the_worker(
+            session_maker,
+            _payload(
+                _video_message(wamid="wamid.CLIP-A"),
+                _video_message(wamid="wamid.CLIP-B", media_id=SECOND_MEDIA_ID),
+            ),
+            dedupe_key="wa:b-refused-429",
+        )
+
+    # A's outcome owns the event: no error, and the event is not failed.
+    assert error == ""
+    recovered = await _event_by_key(session_maker, "wa:b-refused-429")
+    assert recovered.status == "processed"
+    assert recovered.error is None
+    assert recovered.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert recovered.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+    assert recovered.whatsapp_message_id == "wamid.CLIP-A"
+
+    claim_a = await _claim_row(session_maker, "wamid.CLIP-A")
+    assert claim_a is not None
+    assert claim_a.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    # A proven refusal rolls B's attempt back, so a redelivery may retry it.
+    assert await _claim_row(session_maker, "wamid.CLIP-B") is None
+
+    # B's reason stays diagnosable, from safe technical facts only.
+    assert "a clip in a batched delivery was not delivered" in caplog.text
+    assert "attachment_not_created:http_429" in caplog.text
+    assert ACCESS_TOKEN not in caplog.text
+    assert PHONE_E164 not in caplog.text
+    assert SECOND_DOWNLOAD_URL not in caplog.text
+
+
+async def test_a_routing_refusal_of_the_second_clip_leaves_the_first_intact(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """B's routing is refused after A was delivered.
+
+    A tenant-routing refusal writes its own error and fails the event closed,
+    which is right for the message the row represents and wrong for a file that
+    arrived beside it. A's ids, the event's status and its ``error`` must
+    survive, and B's refusal must still be readable.
+    """
+    caplog.set_level(logging.INFO)
+
+    # Two audit rows for one wamid with different complete pairs: the
+    # disagreement the existing routing refusal exists for.
+    for suffix, message_id, conversation_id in (
+        ("one", 70001, 71001),
+        ("two", 70002, 71002),
+    ):
+        await _insert_event(
+            session_maker,
+            dedupe_key=f"wa:ambig-{suffix}",
+            status="processed",
+            whatsapp_message_id="wamid.AMBIGUOUS",
+            payload=_payload(_video_message(wamid="wamid.AMBIGUOUS")),
+            chatwoot_message_id=message_id,
+            forwarded_chatwoot_conversation_id=conversation_id,
+        )
+
+    chatwoot_recorder.attachment_message_ids = [CHATWOOT_VIDEO_MESSAGE_ID]
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        second = _second_clip_routes(router)
+        error = await _run_handle_event_like_the_worker(
+            session_maker,
+            _payload(
+                _video_message(wamid="wamid.CLIP-A"),
+                _video_message(
+                    wamid="wamid.CLIP-B",
+                    media_id=SECOND_MEDIA_ID,
+                    context_id="wamid.AMBIGUOUS",
+                ),
+            ),
+            dedupe_key="wa:b-routing-refused",
+        )
+        # Refused before any media was read for B.
+        assert not second.called
+
+    assert error == ""
+    recovered = await _event_by_key(session_maker, "wa:b-routing-refused")
+    assert recovered.status == "processed"
+    assert recovered.error is None
+    assert recovered.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert recovered.whatsapp_message_id == "wamid.CLIP-A"
+
+    assert len(chatwoot_recorder.attachments) == 1
+    assert chatwoot_recorder.attachments[0]["source_id"] == "wamid.CLIP-A"
+    assert await _claim_row(session_maker, "wamid.CLIP-B") is None
+
+    assert "inbound tenant routing blocked" in caplog.text
+    assert "ambiguous_prior_inbound_conversation" in caplog.text
+    assert "a clip in a batched delivery was not delivered" in caplog.text
+
+
+async def test_the_same_routing_refusal_on_the_primary_still_fails_the_event(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Positive control: a refusal of the message the row represents still owns it.
+
+    Only the binding differed, so the isolation above is the binding and not a
+    refusal that stopped working.
+    """
+    for suffix, message_id, conversation_id in (
+        ("one", 70001, 71001),
+        ("two", 70002, 71002),
+    ):
+        await _insert_event(
+            session_maker,
+            dedupe_key=f"wa:ambig-primary-{suffix}",
+            status="processed",
+            whatsapp_message_id="wamid.AMBIGUOUS",
+            payload=_payload(_video_message(wamid="wamid.AMBIGUOUS")),
+            chatwoot_message_id=message_id,
+            forwarded_chatwoot_conversation_id=conversation_id,
+        )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        error = await _run_handle_event_like_the_worker(
+            session_maker,
+            _payload(_video_message(wamid="wamid.CLIP-A", context_id="wamid.AMBIGUOUS")),
+            dedupe_key="wa:primary-routing-refused",
+        )
+
+    assert error == "chatwoot tenant routing failed: ambiguous_prior_inbound_conversation"
+    assert chatwoot_recorder.attachments == []

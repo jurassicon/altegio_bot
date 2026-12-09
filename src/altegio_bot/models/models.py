@@ -5642,6 +5642,29 @@ class WhatsAppInboundAudioDelivery(Base):
     # The exact Meta wamid of the inbound audio message.
     provider_message_id: Mapped[str] = mapped_column(String(128), nullable=False)
 
+    # Whether THIS attempt is the one the linked ``whatsapp_events`` row
+    # represents, and may therefore write its Chatwoot ids onto it.
+    #
+    # One webhook can carry several messages; the event row has a single
+    # ``whatsapp_message_id`` and a single ``chatwoot_message_id``, so only one
+    # delivery can be recorded there. Every attempt still records
+    # ``whatsapp_event_id``, because that is how a wamid is tied back to the
+    # sender that sent it — the event's payload — which the reply-context
+    # lookups verify before they will quote an attachment. What `binds_event`
+    # decides is narrower: whether the recovery pass may reconcile the event
+    # against this attempt. Without it, two attempts from one delivery would
+    # both try to write that row and the second would be refused as a conflict
+    # for ever.
+    #
+    # NOT NULL, server default TRUE: every row that predates the column is an
+    # attempt that did own its event, and an older worker that omits the column
+    # can only be delivering one message per event.
+    binds_event: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("true"),
+    )
+
     # Which inbound media type this attempt uploaded: `audio` or `video`.
     #
     # NOT NULL with a server default of `audio`, and both halves of that are

@@ -143,6 +143,10 @@ class AudioDeliveryAttempt:
     # Which attachment type this attempt uploaded, and therefore the only type
     # a reconciliation of it may accept as proof.
     media_kind: str
+    # Whether the event this attempt names is the one it REPRESENTS. False for
+    # a second file in the same delivery: its ids are not on that row, so a
+    # recovery pass must settle the claim and leave the event alone.
+    binds_event: bool = True
 
     @property
     def settled(self) -> bool:
@@ -158,6 +162,7 @@ async def claim_audio_delivery(
     inbox_id: Any = None,
     whatsapp_event_id: Any = None,
     media_kind: str = MEDIA_KIND_AUDIO,
+    binds_event: bool = True,
 ) -> AudioDeliveryClaim | None:
     """Take the right to deliver one media file, or report who already has it.
 
@@ -206,6 +211,7 @@ async def claim_audio_delivery(
                         # `whatsapp_message_id` is still NULL.
                         whatsapp_event_id=_positive_int(whatsapp_event_id),
                         media_kind=media_kind,
+                        binds_event=bool(binds_event),
                     )
                     .on_conflict_do_nothing(constraint=CLAIM_CONSTRAINT)
                     .returning(WhatsAppInboundAudioDelivery.id)
@@ -320,6 +326,7 @@ def _as_attempt(row: WhatsAppInboundAudioDelivery) -> AudioDeliveryAttempt:
         attempt_started_at=row.attempt_started_at,
         last_reason=row.last_reason,
         media_kind=_media_kind_of(row.media_kind),
+        binds_event=bool(row.binds_event),
     )
 
 
@@ -528,17 +535,125 @@ async def touch_audio_delivery_checked(
             )
 
 
+@dataclass(frozen=True)
+class SettledMediaDelivery:
+    """One PROVEN inbound media delivery, as the reply-context lookups see it.
+
+    Only settled attempts are returned: an attempt nobody has proven says
+    nothing about which Chatwoot message a wamid became, and quoting it would
+    point an operator at a message that may not exist.
+    """
+
+    provider_message_id: str
+    conversation_id: int
+    chatwoot_message_id: int
+    whatsapp_event_id: int | None
+    media_kind: str
+
+
+def _as_settled(row: WhatsAppInboundAudioDelivery) -> SettledMediaDelivery | None:
+    message_id = _positive_int(row.chatwoot_message_id)
+    conversation_id = _positive_int(row.chatwoot_conversation_id)
+    if message_id is None or conversation_id is None:
+        return None
+    return SettledMediaDelivery(
+        provider_message_id=str(row.provider_message_id),
+        conversation_id=conversation_id,
+        chatwoot_message_id=message_id,
+        whatsapp_event_id=_positive_int(row.whatsapp_event_id),
+        media_kind=_media_kind_of(row.media_kind),
+    )
+
+
+async def settled_deliveries_for_wamid(
+    session: AsyncSession,
+    *,
+    installation_id: str | None,
+    provider_message_id: str | None,
+) -> list[SettledMediaDelivery]:
+    """Proven deliveries of ONE wamid in this installation.
+
+    Read in the CALLER's session on purpose, unlike every write above: this is a
+    plain SELECT with no lock and no transaction of its own, asked while the
+    event transaction is open, and it has to see what that transaction has
+    already written — the delivery of the clip two messages earlier in the same
+    webhook.
+
+    Returns a list rather than one row so the caller can apply its own
+    ambiguity rule instead of being handed a choice made by row order.
+    """
+    key = _key(installation_id, provider_message_id)
+    if key is None:
+        return []
+    installation, wamid = key
+
+    rows = (
+        (
+            await session.execute(
+                select(WhatsAppInboundAudioDelivery).where(
+                    WhatsAppInboundAudioDelivery.chatwoot_installation_id == installation,
+                    WhatsAppInboundAudioDelivery.provider_message_id == wamid,
+                    WhatsAppInboundAudioDelivery.chatwoot_message_id.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [settled for settled in (_as_settled(row) for row in rows) if settled is not None]
+
+
+async def settled_deliveries_for_chatwoot_message(
+    session: AsyncSession,
+    *,
+    installation_id: str | None,
+    chatwoot_message_id: Any,
+    conversation_id: Any,
+) -> list[SettledMediaDelivery]:
+    """Proven deliveries that became ONE Chatwoot message in one conversation.
+
+    The other direction of the same question: an operator replied to a message
+    in Chatwoot, and the wamid that message came from decides what Meta context
+    the answer carries. Scoped to the conversation as well as the message id,
+    because a message id alone is only meaningful inside the installation and
+    account this row was written for.
+    """
+    installation = (installation_id or "").strip()
+    message_id = _positive_int(chatwoot_message_id)
+    conversation = _positive_int(conversation_id)
+    if not installation or message_id is None or conversation is None:
+        return []
+
+    rows = (
+        (
+            await session.execute(
+                select(WhatsAppInboundAudioDelivery).where(
+                    WhatsAppInboundAudioDelivery.chatwoot_installation_id == installation,
+                    WhatsAppInboundAudioDelivery.chatwoot_message_id == message_id,
+                    WhatsAppInboundAudioDelivery.chatwoot_conversation_id == conversation,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [settled for settled in (_as_settled(row) for row in rows) if settled is not None]
+
+
 __all__ = [
     "MEDIA_KINDS",
     "MEDIA_KIND_AUDIO",
     "MEDIA_KIND_VIDEO",
     "AudioDeliveryAttempt",
     "AudioDeliveryClaim",
+    "SettledMediaDelivery",
     "claim_audio_delivery",
     "deliveries_needing_attention",
     "find_audio_delivery",
     "record_audio_delivery_reason",
     "release_audio_delivery_claim",
     "settle_audio_delivery",
+    "settled_deliveries_for_chatwoot_message",
+    "settled_deliveries_for_wamid",
     "touch_audio_delivery_checked",
 ]
