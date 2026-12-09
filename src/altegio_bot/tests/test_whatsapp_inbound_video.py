@@ -1,0 +1,2357 @@
+"""Inbound WhatsApp video → one playable Chatwoot attachment.
+
+What this module is about: a customer sends an ordinary MP4, and the operator
+gets ONE incoming Chatwoot message with a playable clip in the right
+conversation. When the customer typed a caption, it is the body of that same
+message, so the words sit next to the player instead of arriving as a second
+bubble nobody can associate with the file.
+
+The defect it pins down is silence rather than an error, exactly as for audio.
+``extract_message_text`` answers ``""`` for ``type: "video"``, so the worker's
+``if text and cmd is None`` branch was never entered: the event was marked
+``processed`` with no Chatwoot message id and no destination conversation, and
+the clip was never shown to anybody. That is the shape of the real production
+event. ``test_video_without_the_video_branch_is_dropped`` keeps it stated rather
+than remembered.
+
+Exactly-once is NOT answered by searching Chatwoot. The right to POST comes from
+the durable claim in ``whatsapp_inbound_audio_deliveries``, which video reuses
+because ``(installation, wamid)`` already identifies one Meta message of any
+type; the bounded search only ever settles an attempt that claim says was begun,
+and it is always asked about the attachment TYPE the attempt recorded. The two
+asymmetric facts that forced that design for audio are unchanged here: a bounded
+page walk of a long conversation runs out of budget, and an empty answer moments
+after a timed-out POST is not proof that nothing was created.
+
+Every expectation here is derived from a contract — Meta's two-step media API,
+Chatwoot's attachment endpoint and its ``file_type`` enum, the project's own
+routing rules — never from what the code currently answers. Preconditions are
+synthetic fixtures; external HTTP is mocked with ``respx`` under
+``assert_all_mocked=True``, so an unmocked real request to Meta or Chatwoot fails
+loudly instead of leaking. Each negative scenario carries a sensitivity check:
+the guard under test is mutated, the scenario is shown to change, and
+``monkeypatch`` rolls the mutation back.
+
+Out of scope here, deliberately: a video sent as ``document``, any container
+other than MP4, outbound video, and transcoding.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import httpx
+import pytest
+import respx
+from sqlalchemy import select
+
+import altegio_bot.chatwoot_client as cc
+import altegio_bot.whatsapp_media as wm
+import altegio_bot.workers.whatsapp_inbox_worker as worker
+from altegio_bot.chatwoot_client import (
+    ChatwootAttachmentError,
+    ChatwootClient,
+    IncomingMediaLookup,
+    build_chatwoot_installation_id,
+)
+from altegio_bot.models.models import (
+    WhatsAppEvent,
+    WhatsAppInboundAudioDelivery,
+    WhatsAppSender,
+)
+from altegio_bot.providers.base import WhatsAppProvider
+from altegio_bot.settings import settings
+from altegio_bot.whatsapp_consent import (
+    extract_inbound_receipts,
+    ledger_state,
+    record_inbound_receipts,
+)
+from altegio_bot.whatsapp_inbound_audio_registry import (
+    MEDIA_KIND_AUDIO,
+    MEDIA_KIND_VIDEO,
+    claim_audio_delivery,
+    find_audio_delivery,
+)
+from altegio_bot.whatsapp_media import (
+    INBOUND_VIDEO_MAX_BYTES,
+    SUPPORTED_VIDEO_MIME_TYPES,
+    InboundMediaError,
+    download_inbound_video,
+    normalize_video_mime_type,
+    safe_video_filename,
+)
+from altegio_bot.workers.whatsapp_inbox_worker import _extract_actions, handle_event
+
+# ---------------------------------------------------------------------------
+# Synthetic world. Nothing is taken from the production deployment: the task
+# states that the real conversation (230) and message (14819) ids must not
+# decide routing, so no number here is one of theirs.
+# ---------------------------------------------------------------------------
+
+PHONE_NUMBER_ID = "PNID-VIDEO-ROUTE"
+FOREIGN_PHONE_NUMBER_ID = "PNID-SOMEBODY-ELSE"
+FROM_PHONE = "49555333444"
+PHONE_E164 = "+49555333444"
+
+VIDEO_WAMID = "wamid.VIDEO-ONE"
+MEDIA_ID = "MEDIA-9911"
+MP4_MIME = "video/mp4"
+MP4_BYTES = b"\x00\x00\x00\x18ftypmp42mp4-clip-bytes"
+CAPTION = "Schauen Sie mal, so sieht es jetzt aus"
+
+GRAPH_URL = "https://graph.facebook.com"
+API_VERSION = "v21.0"
+ACCESS_TOKEN = "META-ACCESS-TOKEN-NEVER-LOGGED"
+MEDIA_METADATA_URL = f"{GRAPH_URL}/{API_VERSION}/{MEDIA_ID}"
+MEDIA_DOWNLOAD_URL = "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=MEDIA-9911&hash=secret-hash"
+
+CHATWOOT_BASE_URL = "https://chatwoot.test"
+CHATWOOT_ACCOUNT_ID = 1
+CHATWOOT_INBOX_ID = 4201
+CHATWOOT_CONVERSATION_ID = 78001
+CHATWOOT_VIDEO_MESSAGE_ID = 91001
+CHATWOOT_AUDIO_MESSAGE_ID = 91002
+CHATWOOT_TEXT_MESSAGE_ID = 91003
+
+INSTALLATION_ID = build_chatwoot_installation_id(CHATWOOT_BASE_URL, CHATWOOT_ACCOUNT_ID)
+
+
+class _CaptureProvider(WhatsAppProvider):
+    """Records any WhatsApp send. An inbound clip must never produce one."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[int, str, str]] = []
+
+    async def send(
+        self,
+        sender_id: int,
+        phone_e164: str,
+        text: str,
+        contact_name: str | None = None,
+    ) -> str:
+        self.sent.append((sender_id, phone_e164, text))
+        return "wamid.SHOULD-NEVER-HAPPEN"
+
+
+def _video_message(
+    *,
+    wamid: str = VIDEO_WAMID,
+    media_id: object = MEDIA_ID,
+    mime_type: object = MP4_MIME,
+    caption: object = None,
+    from_phone: str = FROM_PHONE,
+    context_id: str | None = None,
+    video: object = None,
+) -> dict[str, Any]:
+    video_object: Any
+    if video is not None:
+        video_object = video
+    else:
+        video_object = {"id": media_id, "mime_type": mime_type}
+        if caption is not None:
+            video_object["caption"] = caption
+    msg: dict[str, Any] = {
+        "from": from_phone,
+        "id": wamid,
+        "timestamp": "1700000000",
+        "type": "video",
+        "video": video_object,
+    }
+    if context_id is not None:
+        msg["context"] = {"id": context_id}
+    return msg
+
+
+def _audio_message(*, wamid: str, media_id: str = MEDIA_ID, mime_type: str = MP4_MIME) -> dict[str, Any]:
+    """An ``audio`` message whose media is really an MP4 — the regression shape."""
+    return {
+        "from": FROM_PHONE,
+        "id": wamid,
+        "timestamp": "1700000002",
+        "type": "audio",
+        "audio": {"id": media_id, "mime_type": mime_type},
+    }
+
+
+def _text_message(text: str, *, wamid: str) -> dict[str, Any]:
+    return {
+        "from": FROM_PHONE,
+        "id": wamid,
+        "timestamp": "1700000001",
+        "type": "text",
+        "text": {"body": text},
+    }
+
+
+def _payload(
+    *messages: dict[str, Any],
+    phone_number_id: str = PHONE_NUMBER_ID,
+) -> dict[str, Any]:
+    return {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "metadata": {"phone_number_id": phone_number_id},
+                            "messages": list(messages),
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+
+
+def _event(payload: dict[str, Any], *, dedupe_key: str = "wa:video-1") -> WhatsAppEvent:
+    return WhatsAppEvent(
+        dedupe_key=dedupe_key,
+        status="received",
+        error=None,
+        query={},
+        headers={},
+        payload=payload,
+    )
+
+
+# ---------------------------------------------------------------------------
+# _extract_actions — the video action
+# ---------------------------------------------------------------------------
+
+
+def test_an_mp4_becomes_a_video_action() -> None:
+    actions = _extract_actions(_payload(_video_message()))
+
+    assert len(actions) == 1
+    action = actions[0]
+    assert action["kind"] == "video"
+    assert action["media_id"] == MEDIA_ID
+    assert action["media_mime_type"] == MP4_MIME
+    assert action["whatsapp_message_id"] == VIDEO_WAMID
+    assert action["phone_e164"] == PHONE_E164
+    assert action["phone_number_id"] == PHONE_NUMBER_ID
+    # No caption on this clip, and no text or command either way: a clip must
+    # never reach STOP/START/promo.
+    assert action["media_caption"] is None
+    assert action["text"] == ""
+    assert action["cmd"] is None
+
+
+def test_a_captioned_mp4_carries_its_caption_out_of_band() -> None:
+    """The caption is its own field, never ``text``.
+
+    ``text`` is what the command parser reads. Putting a caption there would
+    make the body of a video decide consent, so the caption travels beside it.
+    """
+    actions = _extract_actions(_payload(_video_message(caption=CAPTION)))
+
+    assert actions[0]["media_caption"] == CAPTION
+    assert actions[0]["text"] == ""
+    assert actions[0]["cmd"] is None
+
+
+@pytest.mark.parametrize("word", ["STOP", "stop", "START", "Start"])
+def test_a_consent_word_in_a_caption_is_not_a_command(word: str) -> None:
+    """A clip captioned STOP is a clip.
+
+    Withdrawing a customer's marketing consent because of a word written under
+    a video would be a silent, invisible side effect of sending a file. The
+    caption is carried as content and ``cmd`` is pinned to None, so the consent
+    branches are unreachable from here.
+    """
+    actions = _extract_actions(_payload(_video_message(caption=word)))
+
+    assert actions[0]["kind"] == "video"
+    assert actions[0]["media_caption"] == word
+    assert actions[0]["cmd"] is None
+    assert actions[0]["text"] == ""
+
+
+def test_the_same_word_in_a_text_message_is_still_a_command() -> None:
+    """Positive control: the consent path itself is untouched and reachable."""
+    actions = _extract_actions(_payload(_text_message("STOP", wamid="wamid.T-STOP")))
+
+    assert actions[0].get("kind") is None
+    assert actions[0]["cmd"] == "stop"
+
+
+def test_video_action_carries_its_reply_context() -> None:
+    actions = _extract_actions(_payload(_video_message(context_id="wamid.OPERATOR")))
+
+    assert actions[0]["reply_to_provider_message_id"] == "wamid.OPERATOR"
+
+
+@pytest.mark.parametrize("hostile_video", ["not-a-dict", 42, [], None, {"id": 17}, {"id": "  "}])
+def test_malformed_video_object_yields_an_action_without_a_media_id(hostile_video: object) -> None:
+    """A malformed ``video`` leaf is narrowed, never crashed on.
+
+    The action is still produced, so the worker fails the event closed with a
+    diagnosable reason instead of silently dropping a message the customer
+    believes was delivered.
+    """
+    payload = _payload(_video_message())
+    payload["entry"][0]["changes"][0]["value"]["messages"][0]["video"] = hostile_video
+
+    actions = _extract_actions(payload)
+
+    assert actions[0]["kind"] == "video"
+    assert actions[0]["media_id"] is None
+
+
+@pytest.mark.parametrize("hostile_caption", [17, [], {}, True, None])
+def test_a_caption_that_is_not_a_string_does_not_become_one(hostile_caption: object) -> None:
+    """A non-string caption is carried as-is and narrowed at the worker edge."""
+    actions = _extract_actions(_payload(_video_message(caption=hostile_caption)))
+
+    assert actions[0]["kind"] == "video"
+    assert actions[0]["text"] == ""
+
+
+def test_video_keeps_the_positional_join_with_the_inbound_receipts() -> None:
+    """``_actions_on_allowed_routes`` joins actions to receipts BY POSITION.
+
+    The two readings of one payload must therefore agree on which messages
+    exist. Video changes nothing about that only as long as both walkers keep
+    counting it, which is what this asserts.
+    """
+    payload = _payload(
+        _text_message("Hallo", wamid="wamid.T1"),
+        _video_message(wamid="wamid.V1"),
+        {"from": "not-a-phone", "id": "wamid.BAD", "type": "text", "text": {"body": "x"}},
+        _video_message(wamid="wamid.V2", caption=CAPTION),
+    )
+
+    actions = _extract_actions(payload)
+    receipts = extract_inbound_receipts(payload, observed_at=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc))
+
+    assert [action.get("kind") for action in actions] == [None, "video", "video"]
+    assert len(receipts) == len(actions)
+    assert [receipt.whatsapp_message_id for receipt in receipts] == ["wamid.T1", "wamid.V1", "wamid.V2"]
+
+
+# ---------------------------------------------------------------------------
+# whatsapp_media — normalisation and filename composition
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("video/mp4", "video/mp4"),
+        ("VIDEO/MP4", "video/mp4"),
+        ("  video/mp4  ", "video/mp4"),
+        ("video/mp4; codecs=avc1.42E01E", "video/mp4"),
+        ("", None),
+        ("   ", None),
+        (b"video/mp4", None),
+        (17, None),
+        (None, None),
+    ],
+)
+def test_normalize_video_mime_type(value: object, expected: str | None) -> None:
+    assert normalize_video_mime_type(value) == expected
+
+
+@pytest.mark.parametrize(
+    "media_id,mime_type,expected",
+    [
+        (MEDIA_ID, MP4_MIME, "wa-video-MEDIA-9911.mp4"),
+        ("../../etc/passwd", MP4_MIME, "wa-video-etcpasswd.mp4"),
+        ('a"\r\nContent-Type: text/html', MP4_MIME, "wa-video-aContent-Typetexthtml.mp4"),
+        ("", MP4_MIME, "wa-video-video.mp4"),
+        ("___", MP4_MIME, "wa-video-video.mp4"),
+    ],
+)
+def test_safe_video_filename_cannot_carry_a_path_or_a_header_break(
+    media_id: str,
+    mime_type: str,
+    expected: str,
+) -> None:
+    """The filename is COMPOSED here, never taken from the payload.
+
+    A separator, a quote or a CRLF in the name would be a multipart header
+    injection; the character class allows none of them through.
+    """
+    result = safe_video_filename(media_id, mime_type)
+
+    assert result == expected
+    assert not any(ch in result for ch in '/\\"\r\n\x00')
+
+
+def test_the_video_filename_is_not_the_audio_one() -> None:
+    """Two prefixes, so a downloaded file says which kind it is."""
+    assert safe_video_filename(MEDIA_ID, MP4_MIME) != wm.safe_audio_filename(MEDIA_ID, "audio/mp4")
+    assert safe_video_filename(MEDIA_ID, MP4_MIME).endswith(".mp4")
+    assert wm.safe_audio_filename(MEDIA_ID, "audio/mp4").endswith(".m4a")
+
+
+# ---------------------------------------------------------------------------
+# whatsapp_media — the two-step Meta retrieval for a video
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def meta_access(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "whatsapp_access_token", ACCESS_TOKEN)
+    monkeypatch.setattr(settings, "whatsapp_graph_url", GRAPH_URL)
+    monkeypatch.setattr(settings, "whatsapp_api_version", API_VERSION)
+
+
+def _metadata_response(
+    *,
+    mime_type: str | None = MP4_MIME,
+    file_size: object = len(MP4_BYTES),
+    url: object = MEDIA_DOWNLOAD_URL,
+) -> httpx.Response:
+    body: dict[str, Any] = {"id": MEDIA_ID, "messaging_product": "whatsapp"}
+    if url is not None:
+        body["url"] = url
+    if mime_type is not None:
+        body["mime_type"] = mime_type
+    if file_size is not None:
+        body["file_size"] = file_size
+    return httpx.Response(200, json=body)
+
+
+async def test_a_video_is_retrieved_in_two_legs_scoped_to_the_route(meta_access: None) -> None:
+    """Metadata first, then the short-lived link, both with the same bearer.
+
+    ``phone_number_id`` is the business number the message arrived on — the
+    media read is scoped to it, not to whatever number happens to be configured.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        metadata = router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response())
+        download = router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=MP4_BYTES))
+
+        video = await download_inbound_video(
+            media_id=MEDIA_ID,
+            phone_number_id=PHONE_NUMBER_ID,
+            declared_mime_type=MP4_MIME,
+        )
+
+    assert video.content == MP4_BYTES
+    assert video.mime_type == MP4_MIME
+    assert video.filename == f"wa-video-{MEDIA_ID}.mp4"
+    assert video.size_bytes == len(MP4_BYTES)
+
+    metadata_request = metadata.calls.last.request
+    assert metadata_request.url.params["phone_number_id"] == PHONE_NUMBER_ID
+    assert metadata_request.headers["authorization"] == f"Bearer {ACCESS_TOKEN}"
+    assert download.calls.last.request.headers["authorization"] == f"Bearer {ACCESS_TOKEN}"
+
+
+async def test_the_media_type_meta_reports_is_authoritative_for_a_video(meta_access: None) -> None:
+    """Meta's metadata decides; the webhook's own type is only a fallback.
+
+    Here the webhook claims MP4 and the metadata says the media is really an
+    audio file. The fallback must not rescue it.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response(mime_type="audio/ogg"))
+        download = router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=MP4_BYTES))
+
+        with pytest.raises(InboundMediaError) as excinfo:
+            await download_inbound_video(
+                media_id=MEDIA_ID,
+                phone_number_id=PHONE_NUMBER_ID,
+                declared_mime_type=MP4_MIME,
+            )
+
+    assert excinfo.value.reason == "media_unsupported_mime"
+    assert not download.called
+
+
+async def test_video_media_type_falls_back_to_the_webhook_when_metadata_omits_it(meta_access: None) -> None:
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response(mime_type=None))
+        router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=MP4_BYTES))
+
+        video = await download_inbound_video(
+            media_id=MEDIA_ID,
+            phone_number_id=PHONE_NUMBER_ID,
+            declared_mime_type="video/mp4; codecs=avc1",
+        )
+
+    assert video.mime_type == MP4_MIME
+
+
+@pytest.mark.parametrize("unsupported", ["video/3gpp", "video/quicktime", "video/webm", "audio/ogg", "image/jpeg"])
+async def test_a_container_outside_the_supported_set_is_refused_before_any_byte(
+    meta_access: None,
+    monkeypatch: pytest.MonkeyPatch,
+    unsupported: str,
+) -> None:
+    """Only MP4 is in scope, and the refusal happens before the download.
+
+    Sensitivity check included: widening the supported set lets the same answer
+    through, which proves the refusal is the media-type rule and not a fixture
+    that happened to be missing something. ``monkeypatch`` restores the set.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response(mime_type=unsupported))
+        download = router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=MP4_BYTES))
+
+        with pytest.raises(InboundMediaError) as excinfo:
+            await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+
+        assert excinfo.value.reason == "media_unsupported_mime"
+        assert not download.called
+
+        monkeypatch.setattr(wm, "SUPPORTED_VIDEO_MIME_TYPES", frozenset({unsupported}))
+        mutated = await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+        assert mutated.content == MP4_BYTES
+        assert download.called
+
+
+async def test_widening_the_video_set_does_not_widen_the_audio_one(
+    meta_access: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The two acceptance sets are independent, which is the point of having two.
+
+    If one shared set decided both, this mutation would also make an ``audio``
+    message accept an MP4 — the exact confusion the per-type check exists to
+    prevent.
+    """
+    monkeypatch.setattr(wm, "SUPPORTED_VIDEO_MIME_TYPES", frozenset({MP4_MIME, "audio/ogg"}))
+
+    # The audio contract is unchanged by that mutation, which is the property
+    # under test rather than a background fact: one shared set would have made
+    # MP4 acceptable to an `audio` message too.
+    assert MP4_MIME not in wm.SUPPORTED_AUDIO_MIME_TYPES
+    assert "audio/ogg" in wm.SUPPORTED_AUDIO_MIME_TYPES
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response(mime_type=MP4_MIME))
+        router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=MP4_BYTES))
+
+        with pytest.raises(InboundMediaError) as excinfo:
+            await wm.download_inbound_audio(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+
+    assert excinfo.value.reason == "media_unsupported_mime"
+
+
+async def test_a_video_media_type_unknown_on_both_sides_is_refused(meta_access: None) -> None:
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response(mime_type=None))
+        download = router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=MP4_BYTES))
+
+        with pytest.raises(InboundMediaError) as excinfo:
+            await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+
+    assert excinfo.value.reason == "media_unknown_mime"
+    assert not download.called
+
+
+async def test_declared_size_above_the_video_ceiling_is_refused_before_download(
+    meta_access: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 16 MiB inbound ceiling, checked on the declared size first.
+
+    Sensitivity check included: with the ceiling raised, the same answer is
+    accepted — so the refusal was the limit, not the fixture.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(
+            return_value=_metadata_response(file_size=INBOUND_VIDEO_MAX_BYTES + 1),
+        )
+        download = router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=MP4_BYTES))
+
+        with pytest.raises(InboundMediaError) as excinfo:
+            await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+
+        assert excinfo.value.reason == "media_too_large"
+        assert not download.called
+
+        monkeypatch.setattr(wm, "INBOUND_VIDEO_MAX_BYTES", INBOUND_VIDEO_MAX_BYTES + 2)
+        assert (await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)).content == MP4_BYTES
+
+
+async def test_raising_the_video_ceiling_leaves_the_audio_ceiling_alone(
+    meta_access: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two independent ceilings, so one type's limit is never the other's."""
+    monkeypatch.setattr(wm, "INBOUND_VIDEO_MAX_BYTES", wm.INBOUND_AUDIO_MAX_BYTES * 4)
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(
+            return_value=_metadata_response(mime_type="audio/ogg", file_size=wm.INBOUND_AUDIO_MAX_BYTES + 1),
+        )
+        router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=MP4_BYTES))
+
+        with pytest.raises(InboundMediaError) as excinfo:
+            await wm.download_inbound_audio(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+
+    assert excinfo.value.reason == "media_too_large"
+
+
+async def test_a_video_body_that_exceeds_the_ceiling_mid_stream_is_abandoned(meta_access: None) -> None:
+    """The declared size is a cheap refusal; the stream is the real bound.
+
+    The metadata under-reports the size and the response carries no
+    ``Content-Length`` at all (chunked), which is exactly the shape a declared
+    size cannot protect against. The real 16 MiB constant is used: the body is
+    streamed in 1 MiB chunks and must be abandoned, never fully buffered.
+    """
+    chunk = b"\0" * (1024 * 1024)
+    chunks_requested = 0
+
+    async def oversized_body():
+        nonlocal chunks_requested
+        for _ in range(20):
+            chunks_requested += 1
+            yield chunk
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response(file_size=1024))
+        router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=oversized_body()))
+
+        with pytest.raises(InboundMediaError) as excinfo:
+            await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+
+    assert excinfo.value.reason == "media_too_large"
+    # Abandoned, not buffered to the end: the 17th chunk is the one that trips
+    # the 16 MiB limit and the remaining three are never asked for.
+    assert chunks_requested == 17
+
+
+async def test_a_video_content_length_above_the_ceiling_is_refused_without_reading_the_body(
+    meta_access: None,
+) -> None:
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response(file_size=None))
+        router.get(MEDIA_DOWNLOAD_URL).mock(
+            return_value=httpx.Response(
+                200,
+                headers={"content-length": str(INBOUND_VIDEO_MAX_BYTES + 1)},
+                content=MP4_BYTES,
+            )
+        )
+
+        with pytest.raises(InboundMediaError) as excinfo:
+            await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+
+    assert excinfo.value.reason == "media_too_large"
+
+
+async def test_a_video_redirect_to_an_untrusted_host_never_receives_the_token(
+    meta_access: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bearer token can send WhatsApp messages as the salon.
+
+    An untrusted hop is refused BEFORE the request is made, so the header is
+    never attached — not even once. Sensitivity check: trusting the host makes
+    the same redirect succeed.
+    """
+    evil = "https://evil-fbcdn.net/clip.mp4"
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response())
+        router.get(MEDIA_DOWNLOAD_URL).mock(
+            return_value=httpx.Response(302, headers={"location": evil}),
+        )
+        evil_route = router.get(evil).mock(return_value=httpx.Response(200, content=MP4_BYTES))
+
+        with pytest.raises(InboundMediaError) as excinfo:
+            await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+
+        assert excinfo.value.reason == "media_untrusted_download_host"
+        assert not evil_route.called
+
+        monkeypatch.setattr(wm, "is_trusted_media_host", lambda host: True)
+        assert (await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)).content == MP4_BYTES
+        assert evil_route.called
+
+
+async def test_a_failed_video_download_names_a_reason_and_leaks_nothing(
+    meta_access: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A download failure is a named reason, never a token or a signed URL."""
+    caplog.set_level(logging.DEBUG)
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response())
+        router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(401, text="unauthorised"))
+
+        with pytest.raises(InboundMediaError) as excinfo:
+            await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+
+    haystack = f"{excinfo.value.reason} {caplog.text}"
+    assert ACCESS_TOKEN not in haystack
+    assert "secret-hash" not in haystack
+    assert MEDIA_DOWNLOAD_URL not in haystack
+    assert excinfo.value.reason == "media_download_http_401"
+
+
+async def test_a_video_request_without_a_route_is_refused(meta_access: None) -> None:
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False):
+        with pytest.raises(InboundMediaError) as excinfo:
+            await download_inbound_video(media_id=MEDIA_ID, phone_number_id=None)
+
+    assert excinfo.value.reason == "media_request_incomplete"
+
+
+async def test_a_video_request_without_a_configured_token_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "whatsapp_access_token", "")
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False):
+        with pytest.raises(InboundMediaError) as excinfo:
+            await download_inbound_video(media_id=MEDIA_ID, phone_number_id=PHONE_NUMBER_ID)
+
+    assert excinfo.value.reason == "media_access_not_configured"
+
+
+def test_only_mp4_is_in_scope_for_this_change() -> None:
+    """The supported set is the PR's scope, stated so widening it is a decision."""
+    assert SUPPORTED_VIDEO_MIME_TYPES == frozenset({MP4_MIME})
+
+
+# ---------------------------------------------------------------------------
+# ChatwootClient — the attachment POST for a clip, and its caption
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def chatwoot_client():
+    client = ChatwootClient(
+        base_url=CHATWOOT_BASE_URL,
+        api_token="cw-token",
+        account_id=CHATWOOT_ACCOUNT_ID,
+        inbox_id=CHATWOOT_INBOX_ID,
+    )
+    try:
+        yield client
+    finally:
+        await client.aclose()
+
+
+def _messages_url(conversation_id: int = CHATWOOT_CONVERSATION_ID) -> str:
+    return f"{CHATWOOT_BASE_URL}/api/v1/accounts/{CHATWOOT_ACCOUNT_ID}/conversations/{conversation_id}/messages"
+
+
+async def test_the_video_post_is_multipart_with_the_mp4_type_and_the_wamid(chatwoot_client) -> None:
+    """Chatwoot takes a file only as an upload, so this leg cannot be JSON.
+
+    The part's declared ``Content-Type`` is what Chatwoot classifies the
+    attachment by, so ``video/mp4`` on the part is what makes the operator get a
+    player rather than a download link. The boundary is the HTTP client's: it is
+    generated together with the body it describes, so composing one here would
+    be a second source of truth for the same string.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        route = router.post(_messages_url()).mock(
+            return_value=httpx.Response(201, json={"id": CHATWOOT_VIDEO_MESSAGE_ID}),
+        )
+
+        message_id = await chatwoot_client.send_incoming_attachment(
+            CHATWOOT_CONVERSATION_ID,
+            attachment=MP4_BYTES,
+            filename="wa-video-MEDIA-9911.mp4",
+            mime_type=MP4_MIME,
+            source_id=VIDEO_WAMID,
+        )
+
+    assert message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    request = route.calls.last.request
+    content_type = request.headers["content-type"]
+    assert content_type.startswith("multipart/form-data; boundary=")
+    body = request.content
+    assert content_type.split("boundary=", 1)[1].encode() in body
+    assert b'Content-Disposition: form-data; name="message_type"\r\n\r\nincoming' in body
+    assert f'name="source_id"\r\n\r\n{VIDEO_WAMID}'.encode() in body
+    assert b'name="attachments[]"; filename="wa-video-MEDIA-9911.mp4"' in body
+    assert b"Content-Type: video/mp4" in body
+    assert MP4_BYTES in body
+    # Neither a `private` field nor a JSON content type may appear: Chatwoot
+    # answers 422 when an incoming message carries `private` at all.
+    assert b'name="private"' not in body
+    assert "application/json" not in content_type
+    assert b'name="content"' not in body
+    assert request.headers["api_access_token"] == "cw-token"
+
+
+async def test_a_caption_rides_on_the_same_message_as_the_clip(chatwoot_client) -> None:
+    """One message, one POST: the player and the words the customer typed.
+
+    A second message would leave the operator to associate two bubbles by hand,
+    and would double the count the delivery claim is supposed to keep at one.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        route = router.post(_messages_url()).mock(
+            return_value=httpx.Response(201, json={"id": CHATWOOT_VIDEO_MESSAGE_ID}),
+        )
+
+        await chatwoot_client.send_incoming_attachment(
+            CHATWOOT_CONVERSATION_ID,
+            attachment=MP4_BYTES,
+            filename="wa-video-MEDIA-9911.mp4",
+            mime_type=MP4_MIME,
+            source_id=VIDEO_WAMID,
+            content=CAPTION,
+        )
+
+    assert len(route.calls) == 1
+    body = route.calls.last.request.content
+    assert f'name="content"\r\n\r\n{CAPTION}'.encode() in body
+    assert MP4_BYTES in body
+
+
+# ---------------------------------------------------------------------------
+# ChatwootClient — the reconciliation, and why the attachment TYPE is part of it
+# ---------------------------------------------------------------------------
+
+
+def _message_row(
+    *,
+    message_id: int = CHATWOOT_VIDEO_MESSAGE_ID,
+    conversation_id: object = CHATWOOT_CONVERSATION_ID,
+    source_id: object = VIDEO_WAMID,
+    message_type: object = "incoming",
+    attachments: object = None,
+) -> dict[str, Any]:
+    return {
+        "id": message_id,
+        "conversation_id": conversation_id,
+        "source_id": source_id,
+        "message_type": message_type,
+        "attachments": [{"id": 1, "file_type": "video"}] if attachments is None else attachments,
+    }
+
+
+def _page(*rows: dict[str, Any]) -> httpx.Response:
+    return httpx.Response(200, json={"payload": list(rows)})
+
+
+async def test_reconciliation_finds_the_clip_this_wamid_already_became(chatwoot_client) -> None:
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(_messages_url()).mock(return_value=_page(_message_row()))
+
+        lookup = await chatwoot_client.find_incoming_video_message(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)
+
+    assert lookup == IncomingMediaLookup(message_id=CHATWOOT_VIDEO_MESSAGE_ID, conclusive=True, reason="found")
+
+
+@pytest.mark.parametrize("ordinal_file_type", [2, "video"])
+async def test_both_shapes_of_the_video_file_type_are_recognised(
+    chatwoot_client,
+    ordinal_file_type: object,
+) -> None:
+    """Chatwoot has served ``file_type`` as its enum ordinal and as a string.
+
+    ``video`` is ordinal 2 in Chatwoot's own ``Attachment`` enum, so both
+    shapes name the same thing and both must match.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(_messages_url()).mock(
+            return_value=_page(_message_row(attachments=[{"id": 1, "file_type": ordinal_file_type}]))
+        )
+
+        lookup = await chatwoot_client.find_incoming_video_message(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)
+
+    assert lookup.message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+
+async def test_an_audio_message_with_the_same_wamid_does_not_prove_a_video(
+    chatwoot_client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The attachment type is part of the question, not a detail of it.
+
+    Adopting an audio message as proof of a video delivery would settle the
+    claim, clear the event, and leave the clip undelivered with nothing left in
+    the system to notice it. Sensitivity check: making the video predicate
+    accept anything turns the same page into a match, so the refusal is the
+    type test and not the fixture.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(_messages_url()).mock(
+            return_value=_page(
+                _message_row(
+                    message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+                    attachments=[{"id": 1, "file_type": "audio"}],
+                )
+            )
+        )
+
+        assert (
+            await chatwoot_client.find_incoming_video_message(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)
+        ).message_id is None
+
+        monkeypatch.setattr(cc, "_has_video_attachment", lambda message: True)
+        mutated = await chatwoot_client.find_incoming_video_message(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)
+        assert mutated.message_id == CHATWOOT_AUDIO_MESSAGE_ID
+
+
+async def test_a_video_message_with_the_same_wamid_does_not_prove_an_audio(chatwoot_client) -> None:
+    """And the other way round, so neither scan can be satisfied by the other."""
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(_messages_url()).mock(return_value=_page(_message_row()))
+
+        assert (
+            await chatwoot_client.find_incoming_audio_message(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)
+        ).message_id is None
+
+
+@pytest.mark.parametrize(
+    "row_kwargs",
+    [
+        {"source_id": "wamid.SOMEBODY-ELSE"},
+        {"source_id": None},
+        {"source_id": 17},
+        {"message_type": "outgoing"},
+        {"message_type": 1},
+        {"message_type": False},
+        {"conversation_id": CHATWOOT_CONVERSATION_ID + 1},
+        {"attachments": []},
+        {"attachments": "not-a-list"},
+        {"message_id": 0},
+    ],
+)
+async def test_every_condition_of_the_video_match_is_load_bearing(
+    chatwoot_client,
+    row_kwargs: dict[str, Any],
+) -> None:
+    """Each condition alone disqualifies a candidate; none is decorative.
+
+    Positive control follows in ``test_the_unmutated_row_is_a_match``, so this
+    parametrised refusal cannot be passing because the row is unreachable.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(_messages_url()).mock(return_value=_page(_message_row(**row_kwargs)))
+
+        lookup = await chatwoot_client.find_incoming_video_message(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)
+
+    assert lookup.message_id is None
+
+
+async def test_the_unmutated_row_is_a_match(chatwoot_client) -> None:
+    """Positive control for the parametrised refusals above."""
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(_messages_url()).mock(return_value=_page(_message_row()))
+
+        assert (
+            await chatwoot_client.find_incoming_video_message(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)
+        ).message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+
+async def test_an_absent_clip_in_a_short_page_is_conclusive(chatwoot_client) -> None:
+    """A short page proves the walked history ends there and has no match."""
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(_messages_url()).mock(return_value=_page())
+
+        lookup = await chatwoot_client.find_incoming_video_message(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)
+
+    assert lookup == IncomingMediaLookup(message_id=None, conclusive=True, reason="absent")
+
+
+async def test_an_unusable_page_is_inconclusive_and_never_an_absence(chatwoot_client) -> None:
+    """A malformed page is never read as "no more messages".
+
+    This is the asymmetry the whole claim design rests on: "I did not see it"
+    and "it does not exist" are different statements, and only the first one is
+    ever true here.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(_messages_url()).mock(return_value=httpx.Response(500, text="boom"))
+
+        lookup = await chatwoot_client.find_incoming_video_message(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)
+
+    assert lookup.message_id is None
+    assert lookup.conclusive is False
+    assert lookup.reason == "page_unusable"
+
+
+async def test_two_messages_claiming_one_wamid_are_refused_rather_than_chosen_between(
+    chatwoot_client,
+) -> None:
+    """``source_id`` is not unique on an API inbox, so ambiguity is possible.
+
+    Adopting either id would assert something nobody proved, and posting again
+    would make it three.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(_messages_url()).mock(
+            return_value=_page(
+                _message_row(message_id=CHATWOOT_VIDEO_MESSAGE_ID),
+                _message_row(message_id=CHATWOOT_VIDEO_MESSAGE_ID + 1),
+            )
+        )
+
+        lookup = await chatwoot_client.find_incoming_video_message(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)
+
+    assert lookup.message_id is None
+    assert lookup.conclusive is False
+    assert lookup.reason == "ambiguous_matches"
+
+
+# ---------------------------------------------------------------------------
+# Worker integration. Meta is a real HTTP exchange through respx; Chatwoot is a
+# recorder, so what the worker ASKS of Chatwoot is asserted directly.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _ChatwootRecorder:
+    conversation_id: int = CHATWOOT_CONVERSATION_ID
+    attachment_message_id: int = CHATWOOT_VIDEO_MESSAGE_ID
+    text_message_id: int = CHATWOOT_TEXT_MESSAGE_ID
+    attachment_error: ChatwootAttachmentError | None = None
+    video_lookup_by_conversation: dict[int, IncomingMediaLookup] = field(default_factory=dict)
+    audio_lookup_by_conversation: dict[int, IncomingMediaLookup] = field(default_factory=dict)
+    attachment_gate: asyncio.Event | None = None
+    attachment_entered: asyncio.Event | None = None
+    installation_id: str | None = INSTALLATION_ID
+    inbox_ids: list[int | None] = field(default_factory=list)
+    conversation_calls: list[tuple[str, str | None]] = field(default_factory=list)
+    video_lookups: list[tuple[int, str]] = field(default_factory=list)
+    audio_lookups: list[tuple[int, str]] = field(default_factory=list)
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    created: list[int] = field(default_factory=list)
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    closed: int = 0
+
+    def next_video_lookup(self, conversation_id: int) -> IncomingMediaLookup:
+        if conversation_id in self.video_lookup_by_conversation:
+            return self.video_lookup_by_conversation[conversation_id]
+        return IncomingMediaLookup(message_id=None, conclusive=True, reason="absent")
+
+    def next_audio_lookup(self, conversation_id: int) -> IncomingMediaLookup:
+        if conversation_id in self.audio_lookup_by_conversation:
+            return self.audio_lookup_by_conversation[conversation_id]
+        return IncomingMediaLookup(message_id=None, conclusive=True, reason="absent")
+
+
+def _patch_chatwoot(monkeypatch: pytest.MonkeyPatch, recorder: _ChatwootRecorder) -> None:
+    class _Recorded:
+        def __init__(self, *, inbox_id: int | None = None, **_: Any) -> None:
+            recorder.inbox_ids.append(inbox_id)
+            self._inbox_id = inbox_id
+
+        @property
+        def installation_id(self) -> str | None:
+            return recorder.installation_id
+
+        @property
+        def inbox_id(self) -> int | None:
+            return self._inbox_id
+
+        async def get_or_create_incoming_conversation(
+            self,
+            phone_e164: str,
+            *,
+            contact_name: str | None = None,
+        ) -> int:
+            recorder.conversation_calls.append((phone_e164, contact_name))
+            return recorder.conversation_id
+
+        async def find_incoming_video_message(self, conversation_id: int, source_id: str) -> IncomingMediaLookup:
+            recorder.video_lookups.append((conversation_id, source_id))
+            return recorder.next_video_lookup(conversation_id)
+
+        async def find_incoming_audio_message(self, conversation_id: int, source_id: str) -> IncomingMediaLookup:
+            recorder.audio_lookups.append((conversation_id, source_id))
+            return recorder.next_audio_lookup(conversation_id)
+
+        async def send_incoming_attachment(
+            self,
+            conversation_id: int,
+            *,
+            attachment: bytes,
+            filename: str,
+            mime_type: str,
+            source_id: str,
+            content: str = "",
+        ) -> int:
+            recorder.attachments.append(
+                {
+                    "conversation_id": conversation_id,
+                    "attachment": attachment,
+                    "filename": filename,
+                    "mime_type": mime_type,
+                    "source_id": source_id,
+                    "content": content,
+                }
+            )
+            if recorder.attachment_entered is not None:
+                recorder.attachment_entered.set()
+            if recorder.attachment_gate is not None:
+                # Held here so a test can decide exactly what a second webhook
+                # sees: a claim taken and a POST not yet answered.
+                await recorder.attachment_gate.wait()
+            if recorder.attachment_error is not None:
+                raise recorder.attachment_error
+            # `attachments` counts POST ATTEMPTS; `created` counts the ones
+            # Chatwoot actually answered for.
+            recorder.created.append(recorder.attachment_message_id)
+            return recorder.attachment_message_id
+
+        async def send_message(
+            self,
+            conversation_id: int,
+            content: str,
+            *,
+            message_type: str = "outgoing",
+            private: bool = False,
+            content_attributes: dict[str, Any] | None = None,
+            log_response_body: bool = True,
+        ) -> int:
+            recorder.messages.append({"conversation_id": conversation_id, "content": content})
+            return recorder.text_message_id
+
+        async def aclose(self) -> None:
+            recorder.closed += 1
+
+    monkeypatch.setattr(worker, "ChatwootClient", _Recorded)
+
+
+@pytest.fixture
+def chatwoot_recorder(monkeypatch: pytest.MonkeyPatch) -> _ChatwootRecorder:
+    recorder = _ChatwootRecorder()
+    _patch_chatwoot(monkeypatch, recorder)
+    return recorder
+
+
+@pytest.fixture
+def inbound_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deployment's shape, stated here instead of inherited from a `.env`."""
+    monkeypatch.setattr(settings, "whatsapp_access_token", ACCESS_TOKEN)
+    monkeypatch.setattr(settings, "whatsapp_graph_url", GRAPH_URL)
+    monkeypatch.setattr(settings, "whatsapp_api_version", API_VERSION)
+    monkeypatch.setattr(settings, "chatwoot_base_url", CHATWOOT_BASE_URL)
+    monkeypatch.setattr(settings, "chatwoot_api_token", "cw-token")
+    monkeypatch.setattr(settings, "chatwoot_account_id", CHATWOOT_ACCOUNT_ID)
+    monkeypatch.setattr(settings, "chatwoot_inbox_id", CHATWOOT_INBOX_ID)
+    monkeypatch.setattr(settings, "chatwoot_inbox_company_map", "{}")
+    monkeypatch.setattr(settings, "chatwoot_inbound_routing_mode", "context")
+
+
+def _meta_routes(
+    router: respx.Router,
+    *,
+    content: bytes = MP4_BYTES,
+    mime_type: str = MP4_MIME,
+    file_size: object = "auto",
+) -> respx.Route:
+    router.get(MEDIA_METADATA_URL).mock(
+        return_value=_metadata_response(
+            mime_type=mime_type,
+            file_size=len(content) if file_size == "auto" else file_size,
+        ),
+    )
+    return router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(200, content=content))
+
+
+async def _seed_sender(session_maker: Any) -> None:
+    async with session_maker() as session:
+        async with session.begin():
+            existing = (
+                (await session.execute(select(WhatsAppSender).where(WhatsAppSender.phone_number_id == PHONE_NUMBER_ID)))
+                .scalars()
+                .first()
+            )
+            if existing is None:
+                session.add(
+                    WhatsAppSender(
+                        company_id=1,
+                        sender_code="default",
+                        phone_number_id=PHONE_NUMBER_ID,
+                        display_phone="+49555000000",
+                        is_active=True,
+                    )
+                )
+
+
+async def _run_handle_event(
+    session_maker: Any,
+    payload: dict[str, Any],
+    *,
+    dedupe_key: str = "wa:video-1",
+    seed: Any = None,
+) -> tuple[WhatsAppEvent, _CaptureProvider]:
+    provider = _CaptureProvider()
+    await _seed_sender(session_maker)
+    async with session_maker() as session:
+        async with session.begin():
+            event = _event(payload, dedupe_key=dedupe_key)
+            session.add(event)
+            await session.flush()
+            if seed is not None:
+                await seed(session, event)
+            await handle_event(session, event, provider)
+    return event, provider
+
+
+async def _run_handle_event_like_the_worker(
+    session_maker: Any,
+    payload: dict[str, Any],
+    *,
+    dedupe_key: str = "wa:video-1",
+) -> str:
+    """Drive one event the way ``process_one_event`` does, failure included.
+
+    The plain helper above lets the exception out of ``session.begin()``, which
+    rolls the event row back with it — fine when the assertion is about the
+    claim table, which lives in a transaction of its own precisely so it
+    survives that. A test about what an operator finds afterwards needs the row
+    production would actually have: ``failed``, with the diagnosable reason on
+    it. Returns the persisted ``event.error``.
+    """
+    provider = _CaptureProvider()
+    await _seed_sender(session_maker)
+    async with session_maker() as session:
+        async with session.begin():
+            event = _event(payload, dedupe_key=dedupe_key)
+            session.add(event)
+            await session.flush()
+            try:
+                await handle_event(session, event, provider)
+                event.status = "processed"
+            except Exception as exc:
+                event.status = "failed"
+                event.error = str(exc)
+            return str(event.error or "")
+
+
+async def _write_receipts(session: Any, event: WhatsAppEvent, *, allowed: set[str]) -> None:
+    await record_inbound_receipts(
+        session,
+        dedupe_key=event.dedupe_key,
+        event_id=event.id,
+        payload=event.payload,
+        signature_verified=True,
+        observed_at=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
+        allowed_phone_number_ids=allowed,
+    )
+    await session.flush()
+
+
+async def _claim_row(session_maker: Any, provider_message_id: str) -> WhatsAppInboundAudioDelivery | None:
+    async with session_maker() as session:
+        return (
+            (
+                await session.execute(
+                    select(WhatsAppInboundAudioDelivery).where(
+                        WhatsAppInboundAudioDelivery.provider_message_id == provider_message_id
+                    )
+                )
+            )
+            .scalars()
+            .first()
+        )
+
+
+async def _insert_claim(
+    session_maker: Any,
+    *,
+    provider_message_id: str,
+    conversation_id: int,
+    attempt_started_at: datetime,
+    media_kind: str = MEDIA_KIND_VIDEO,
+    inbox_id: int | None = None,
+    whatsapp_event_id: int | None = None,
+    chatwoot_message_id: int | None = None,
+    settled_at: datetime | None = None,
+) -> None:
+    """Leave behind exactly the row a worker that died mid-attempt would leave."""
+    async with session_maker() as session:
+        async with session.begin():
+            session.add(
+                WhatsAppInboundAudioDelivery(
+                    chatwoot_installation_id=INSTALLATION_ID,
+                    provider_message_id=provider_message_id,
+                    chatwoot_conversation_id=conversation_id,
+                    chatwoot_inbox_id=inbox_id,
+                    attempt_started_at=attempt_started_at,
+                    whatsapp_event_id=whatsapp_event_id,
+                    chatwoot_message_id=chatwoot_message_id,
+                    settled_at=settled_at,
+                    media_kind=media_kind,
+                )
+            )
+
+
+async def _insert_event(
+    session_maker: Any,
+    *,
+    dedupe_key: str,
+    status: str = "failed",
+    whatsapp_message_id: str | None = None,
+    error: str | None = None,
+    payload: dict[str, Any] | None = None,
+) -> int:
+    async with session_maker() as session:
+        async with session.begin():
+            event = WhatsAppEvent(
+                dedupe_key=dedupe_key,
+                status=status,
+                error=error,
+                query={},
+                headers={},
+                payload=payload if payload is not None else _payload(_video_message()),
+                whatsapp_message_id=whatsapp_message_id,
+            )
+            session.add(event)
+            await session.flush()
+            return int(event.id)
+
+
+async def _event_by_key(session_maker: Any, dedupe_key: str) -> WhatsAppEvent:
+    async with session_maker() as session:
+        return (
+            (await session.execute(select(WhatsAppEvent).where(WhatsAppEvent.dedupe_key == dedupe_key))).scalars().one()
+        )
+
+
+# ---------------------------------------------------------------------------
+# The happy paths, through the real worker
+# ---------------------------------------------------------------------------
+
+
+async def test_an_mp4_becomes_one_incoming_attachment_with_both_ids_stored(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        download = _meta_routes(router)
+        event, provider = await _run_handle_event(session_maker, _payload(_video_message()))
+
+    assert download.called
+    # Exactly one incoming message, carrying the clip and the wamid.
+    assert len(chatwoot_recorder.attachments) == 1
+    posted = chatwoot_recorder.attachments[0]
+    assert posted["conversation_id"] == CHATWOOT_CONVERSATION_ID
+    assert posted["attachment"] == MP4_BYTES
+    assert posted["mime_type"] == MP4_MIME
+    assert posted["filename"] == f"wa-video-{MEDIA_ID}.mp4"
+    assert posted["source_id"] == VIDEO_WAMID
+    # No caption on this clip, so no body is sent with it.
+    assert posted["content"] == ""
+    # Nothing is sent back to the customer, and no separate text message is
+    # created in Chatwoot either.
+    assert provider.sent == []
+    assert chatwoot_recorder.messages == []
+    # Two clients: one to ask the registry whether an attempt exists (built
+    # before routing, so a redelivery costs no conversation and no media) and
+    # one routed to the destination. Both closed.
+    assert chatwoot_recorder.closed == 2
+    # A first delivery asks Chatwoot NOTHING about its own history: the right to
+    # post comes from the claim, so conversation length cannot veto it.
+    assert chatwoot_recorder.video_lookups == []
+    assert chatwoot_recorder.audio_lookups == []
+
+    # The ids are written only after delivery is confirmed, and the
+    # Chatwoot-origin marker is left alone.
+    assert event.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert event.whatsapp_message_id == VIDEO_WAMID
+    assert event.chatwoot_conversation_id is None
+    assert event.error is None
+
+    claim = await _claim_row(session_maker, VIDEO_WAMID)
+    assert claim is not None
+    assert claim.media_kind == MEDIA_KIND_VIDEO
+    assert claim.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert claim.settled_at is not None
+    assert claim.whatsapp_event_id == event.id
+
+
+async def test_a_caption_is_delivered_as_the_body_of_the_same_message(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        event, _ = await _run_handle_event(session_maker, _payload(_video_message(caption=CAPTION)))
+
+    assert len(chatwoot_recorder.attachments) == 1
+    assert chatwoot_recorder.attachments[0]["content"] == CAPTION
+    # Still ONE message: the caption did not become a second one.
+    assert chatwoot_recorder.messages == []
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+
+@pytest.mark.parametrize("word", ["STOP", "start"])
+async def test_a_clip_captioned_with_a_consent_word_is_still_only_a_clip(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    word: str,
+) -> None:
+    """The caption is delivered as text and changes no consent state.
+
+    Proven on the ledger itself rather than on the absence of a log line: the
+    customer's consent row must be exactly as it was.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        event, provider = await _run_handle_event(session_maker, _payload(_video_message(caption=word)))
+
+    assert chatwoot_recorder.attachments[0]["content"] == word
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert provider.sent == []
+
+    async with session_maker() as session:
+        state = await ledger_state(session, phone=PHONE_E164)
+    # Unrecorded: the caption reached Chatwoot and the consent ledger not at all.
+    assert state.state is None
+
+
+async def test_a_clip_in_a_native_reply_lands_in_the_proven_conversation(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Routing is the text path's own, reached through the shared resolver.
+
+    An unknown reply target legitimately stays General, which is what this
+    asserts: the clip is delivered, and it is delivered through the same
+    destination rules the audio path uses.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        event, _ = await _run_handle_event(
+            session_maker,
+            _payload(_video_message(context_id="wamid.UNKNOWN-TARGET")),
+        )
+
+    assert len(chatwoot_recorder.attachments) == 1
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+
+async def test_video_without_the_video_branch_is_dropped(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The defect this change removes, stated rather than remembered.
+
+    With the video action suppressed, the event follows the pre-change path
+    exactly: ``extract_message_text`` answers ``""`` for a video, the
+    ``if text and cmd is None`` branch is never entered, and the event is
+    processed with no Chatwoot message and no conversation — the shape of the
+    real production event. The mutation is reverted by ``monkeypatch``.
+    """
+    original = worker._extract_actions
+
+    def without_video_kind(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        actions = original(payload)
+        for action in actions:
+            if action.get("kind") == "video":
+                action["kind"] = None
+        return actions
+
+    monkeypatch.setattr(worker, "_extract_actions", without_video_kind)
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        download = _meta_routes(router)
+        event, provider = await _run_handle_event(session_maker, _payload(_video_message()))
+
+    assert not download.called
+    assert chatwoot_recorder.attachments == []
+    assert provider.sent == []
+    assert event.chatwoot_message_id is None
+    assert event.forwarded_chatwoot_conversation_id is None
+
+
+# ---------------------------------------------------------------------------
+# The refusals, each with its own sensitivity check
+# ---------------------------------------------------------------------------
+
+
+async def test_a_clip_from_another_business_number_is_not_fetched_or_forwarded(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The ingress refused this route, so nothing here acts on the message.
+
+    Not the media read, not the Chatwoot delivery. The verdict is the one
+    recorded per message when it arrived, never re-decided against today's
+    configuration.
+    """
+
+    async def seed(session: Any, event: WhatsAppEvent) -> None:
+        await _write_receipts(session, event, allowed={PHONE_NUMBER_ID})
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        download = _meta_routes(router)
+        event, _ = await _run_handle_event(
+            session_maker,
+            _payload(_video_message(), phone_number_id=FOREIGN_PHONE_NUMBER_ID),
+            seed=seed,
+        )
+
+    assert not download.called
+    assert chatwoot_recorder.attachments == []
+    assert event.chatwoot_message_id is None
+    assert event.forwarded_chatwoot_conversation_id is None
+    assert await _claim_row(session_maker, VIDEO_WAMID) is None
+
+
+async def test_the_same_clip_on_an_accepted_route_is_forwarded(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Positive control for the route filter: the path is reachable."""
+
+    async def seed(session: Any, event: WhatsAppEvent) -> None:
+        await _write_receipts(session, event, allowed={PHONE_NUMBER_ID})
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        event, _ = await _run_handle_event(session_maker, _payload(_video_message()), seed=seed)
+
+    assert len(chatwoot_recorder.attachments) == 1
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+
+async def test_a_missing_media_id_leaves_a_diagnosable_reason(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        download = _meta_routes(router)
+        error = await _run_handle_event_like_the_worker(
+            session_maker,
+            _payload(_video_message(video={"mime_type": MP4_MIME})),
+        )
+
+    assert error == "inbound video failed: missing_media_id"
+    assert not download.called
+    assert chatwoot_recorder.attachments == []
+    assert await _claim_row(session_maker, VIDEO_WAMID) is None
+
+
+async def test_a_download_failure_leaves_a_reason_and_takes_no_claim(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The media read happens BEFORE the claim, deliberately.
+
+    A stale link must not take a claim it would then have to give back, so a
+    failed download leaves no row at all and a later redelivery starts clean.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.get(MEDIA_METADATA_URL).mock(return_value=_metadata_response())
+        router.get(MEDIA_DOWNLOAD_URL).mock(return_value=httpx.Response(410, text="expired"))
+
+        error = await _run_handle_event_like_the_worker(session_maker, _payload(_video_message()))
+
+    assert error == (f"inbound video failed: media_download_http_410 conversation_id={CHATWOOT_CONVERSATION_ID}")
+    assert chatwoot_recorder.attachments == []
+    assert await _claim_row(session_maker, VIDEO_WAMID) is None
+
+
+async def test_a_successful_download_is_the_positive_control_for_that_failure(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        error = await _run_handle_event_like_the_worker(session_maker, _payload(_video_message()))
+
+    assert error == ""
+    assert len(chatwoot_recorder.attachments) == 1
+
+
+async def test_an_unsupported_container_is_refused_at_the_worker_too(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sensitivity check: widening the set makes the same event deliver."""
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        download = _meta_routes(router, mime_type="video/3gpp")
+
+        error = await _run_handle_event_like_the_worker(session_maker, _payload(_video_message()))
+        assert error == (f"inbound video failed: media_unsupported_mime conversation_id={CHATWOOT_CONVERSATION_ID}")
+        assert not download.called
+        assert chatwoot_recorder.attachments == []
+        assert await _claim_row(session_maker, VIDEO_WAMID) is None
+
+        monkeypatch.setattr(wm, "SUPPORTED_VIDEO_MIME_TYPES", frozenset({"video/3gpp"}))
+        assert (
+            await _run_handle_event_like_the_worker(
+                session_maker,
+                _payload(_video_message()),
+                dedupe_key="wa:video-widened",
+            )
+            == ""
+        )
+        assert len(chatwoot_recorder.attachments) == 1
+
+
+async def test_a_clip_over_the_ceiling_is_refused_at_the_worker_too(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sensitivity check: raising the ceiling makes the same event deliver."""
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        download = _meta_routes(router, file_size=INBOUND_VIDEO_MAX_BYTES + 1)
+
+        error = await _run_handle_event_like_the_worker(session_maker, _payload(_video_message()))
+        assert error == f"inbound video failed: media_too_large conversation_id={CHATWOOT_CONVERSATION_ID}"
+        assert not download.called
+        assert chatwoot_recorder.attachments == []
+        assert await _claim_row(session_maker, VIDEO_WAMID) is None
+
+        monkeypatch.setattr(wm, "INBOUND_VIDEO_MAX_BYTES", INBOUND_VIDEO_MAX_BYTES + 2)
+        assert (
+            await _run_handle_event_like_the_worker(
+                session_maker,
+                _payload(_video_message()),
+                dedupe_key="wa:video-raised",
+            )
+            == ""
+        )
+        assert len(chatwoot_recorder.attachments) == 1
+
+
+async def test_a_proven_refusal_from_chatwoot_releases_the_claim(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """A 429 proves nothing was created, so the attempt is rolled back.
+
+    Keeping the row would block the redelivery that is supposed to succeed.
+    """
+    chatwoot_recorder.attachment_error = ChatwootAttachmentError("http_429", outcome_unknown=False)
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        error = await _run_handle_event_like_the_worker(session_maker, _payload(_video_message()))
+
+    assert error == (
+        f"inbound video failed: attachment_not_created:http_429 conversation_id={CHATWOOT_CONVERSATION_ID}"
+    )
+    assert len(chatwoot_recorder.attachments) == 1
+    assert chatwoot_recorder.created == []
+    assert await _claim_row(session_maker, VIDEO_WAMID) is None
+    # No second POST was attempted in the same pass.
+    assert chatwoot_recorder.video_lookups == []
+
+
+# ---------------------------------------------------------------------------
+# Exactly once: a redelivered webhook, a concurrent one, and a lost answer
+# ---------------------------------------------------------------------------
+
+
+async def test_a_redelivered_webhook_creates_no_second_clip(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Meta redelivers inside a NEW envelope, so the wamid is the boundary.
+
+    The second event has its own ``dedupe_key`` and is therefore a different
+    row; only the wamid identifies the message across envelopes. The settled
+    claim answers it with no Chatwoot request of any kind.
+    """
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        first, _ = await _run_handle_event(
+            session_maker,
+            _payload(_video_message()),
+            dedupe_key="wa:video-envelope-1",
+        )
+        assert first.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+        download_calls_after_first = len(router.calls)
+        second, _ = await _run_handle_event(
+            session_maker,
+            _payload(_video_message()),
+            dedupe_key="wa:video-envelope-2",
+        )
+
+        # One POST in total, and the redelivery cost no media read at all.
+        # Asserted inside the router's own context, which is the only place its
+        # call log exists.
+        assert len(chatwoot_recorder.attachments) == 1
+        assert len(router.calls) == download_calls_after_first
+        assert download_calls_after_first == 2
+    # The second event adopts the same pair rather than inventing one.
+    assert second.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert second.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+    assert second.error is None
+
+
+async def test_a_concurrent_second_webhook_reconciles_instead_of_posting(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Two deliveries of one wamid in flight at the same time.
+
+    The first holds the claim with its POST unanswered. The second must not
+    POST: it reads the conversation the first one chose, exactly once, and when
+    the clip is found there it adopts that id.
+    """
+    chatwoot_recorder.attachment_gate = asyncio.Event()
+    chatwoot_recorder.attachment_entered = asyncio.Event()
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+
+        first = asyncio.create_task(
+            _run_handle_event(session_maker, _payload(_video_message()), dedupe_key="wa:video-race-1")
+        )
+        await asyncio.wait_for(chatwoot_recorder.attachment_entered.wait(), timeout=5)
+
+        # While the first POST hangs, the clip IS already in Chatwoot — the
+        # state a lost answer leaves behind.
+        chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+            message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+            conclusive=True,
+            reason="found",
+        )
+        second, _ = await _run_handle_event(
+            session_maker,
+            _payload(_video_message()),
+            dedupe_key="wa:video-race-2",
+        )
+
+        chatwoot_recorder.attachment_gate.set()
+        await asyncio.wait_for(first, timeout=5)
+
+    # Exactly one POST attempt, by the claim holder.
+    assert len(chatwoot_recorder.attachments) == 1
+    # The second pass reconciled in the ORIGINAL conversation, once.
+    assert chatwoot_recorder.video_lookups == [(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)]
+    assert second.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert second.error is None
+
+
+async def test_an_empty_history_does_not_license_a_second_post(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The asymmetry that the whole design rests on.
+
+    An outstanding attempt plus an ``absent`` answer is NOT permission to post:
+    Chatwoot may have accepted the upload and still be committing it. So the
+    event fails closed with a diagnosable reason, the claim stays on record for
+    the recovery pass, and no second POST happens in between.
+    """
+    await _insert_claim(
+        session_maker,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+    chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=None,
+        conclusive=True,
+        reason="absent",
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        download = _meta_routes(router)
+        error = await _run_handle_event_like_the_worker(session_maker, _payload(_video_message()))
+
+    assert error == (
+        f"inbound video failed: outstanding_attempt_unsettled:absent conversation_id={CHATWOOT_CONVERSATION_ID}"
+    )
+    assert chatwoot_recorder.attachments == []
+    # Nothing was even downloaded: a redelivery of a begun attempt costs no
+    # media read and no conversation.
+    assert not download.called
+    assert chatwoot_recorder.conversation_calls == []
+
+    claim = await _claim_row(session_maker, VIDEO_WAMID)
+    assert claim is not None
+    assert claim.chatwoot_message_id is None
+    assert claim.last_reason == "outstanding_attempt_unsettled:absent"
+
+
+async def test_an_outstanding_attempt_whose_clip_is_found_is_settled_without_a_post(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Positive control for the refusal above: the same path can settle."""
+    await _insert_claim(
+        session_maker,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+    chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+        conclusive=True,
+        reason="found",
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        event, _ = await _run_handle_event(session_maker, _payload(_video_message()))
+
+    assert chatwoot_recorder.attachments == []
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert event.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+
+    claim = await _claim_row(session_maker, VIDEO_WAMID)
+    assert claim is not None
+    assert claim.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+
+async def test_an_audio_message_in_that_conversation_does_not_settle_a_video_attempt(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The reconciliation is asked about VIDEO, so an audio hit is not an answer.
+
+    The recorder answers the audio scan with a match and the video scan with
+    ``absent``. The video attempt must stay unsettled: settling it on the audio
+    message would clear the event and lose the clip silently.
+    """
+    await _insert_claim(
+        session_maker,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+    chatwoot_recorder.audio_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+        conclusive=True,
+        reason="found",
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False):
+        error = await _run_handle_event_like_the_worker(session_maker, _payload(_video_message()))
+
+    assert "outstanding_attempt_unsettled" in error
+    assert chatwoot_recorder.audio_lookups == []
+    assert chatwoot_recorder.video_lookups == [(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)]
+    claim = await _claim_row(session_maker, VIDEO_WAMID)
+    assert claim is not None
+    assert claim.chatwoot_message_id is None
+
+
+async def test_an_ambiguous_422_is_reconciled_in_the_original_conversation(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Chatwoot 4.11.1 answers 422 even after committing the attachment.
+
+    So a 422 is an UNKNOWN outcome, not a failure: the original conversation is
+    read once and the clip found there settles the attempt. No second POST.
+    """
+    chatwoot_recorder.attachment_error = ChatwootAttachmentError("http_422", outcome_unknown=True)
+    chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+        conclusive=True,
+        reason="found",
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        event, _ = await _run_handle_event(session_maker, _payload(_video_message()))
+
+    assert len(chatwoot_recorder.attachments) == 1
+    assert chatwoot_recorder.created == []
+    assert chatwoot_recorder.video_lookups == [(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)]
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert event.error is None
+
+    claim = await _claim_row(session_maker, VIDEO_WAMID)
+    assert claim is not None
+    assert claim.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+
+async def test_an_ambiguous_422_whose_clip_is_not_found_keeps_the_claim(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Not found is not proof of absence, so the claim survives for recovery."""
+    chatwoot_recorder.attachment_error = ChatwootAttachmentError("http_422", outcome_unknown=True)
+    chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=None,
+        conclusive=False,
+        reason="page_unusable",
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        error = await _run_handle_event_like_the_worker(session_maker, _payload(_video_message()))
+
+    assert error == (
+        "inbound video failed: attachment_outcome_unknown:http_422:page_unusable "
+        f"conversation_id={CHATWOOT_CONVERSATION_ID}"
+    )
+    assert len(chatwoot_recorder.attachments) == 1
+    claim = await _claim_row(session_maker, VIDEO_WAMID)
+    assert claim is not None
+    assert claim.chatwoot_message_id is None
+    assert claim.last_reason == "attachment_outcome_unknown:http_422:page_unusable"
+
+
+async def test_a_recorded_attempt_of_the_other_kind_is_refused_not_adopted(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """A wamid can only belong to one message, so this takes a forged id.
+
+    It is refused rather than reasoned about: every branch after it would be
+    acting on evidence about a different file. Proven by storing a SETTLED
+    audio attempt under this wamid — the one shape that would otherwise make the
+    video event adopt somebody else's message id.
+    """
+    await _insert_claim(
+        session_maker,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+        media_kind=MEDIA_KIND_AUDIO,
+        chatwoot_message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+        settled_at=datetime.now(timezone.utc) - timedelta(minutes=4),
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False):
+        error = await _run_handle_event_like_the_worker(session_maker, _payload(_video_message()))
+
+    assert error == (
+        f"inbound video failed: recorded_attempt_kind_mismatch:audio conversation_id={CHATWOOT_CONVERSATION_ID}"
+    )
+    assert chatwoot_recorder.attachments == []
+    assert chatwoot_recorder.video_lookups == []
+
+
+async def test_the_same_attempt_recorded_as_video_is_adopted(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """Positive control for the mismatch refusal: only the kind differed."""
+    await _insert_claim(
+        session_maker,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+        media_kind=MEDIA_KIND_VIDEO,
+        chatwoot_message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+        settled_at=datetime.now(timezone.utc) - timedelta(minutes=4),
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False):
+        event, _ = await _run_handle_event(session_maker, _payload(_video_message()))
+
+    assert chatwoot_recorder.attachments == []
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+
+
+# ---------------------------------------------------------------------------
+# The recovery pass, for both kinds in one queue
+# ---------------------------------------------------------------------------
+
+
+async def test_recovery_settles_a_video_attempt_with_the_video_lookup(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A POST that landed while the worker was stopped is finished later.
+
+    The event is brought in line too: its wamid, its Chatwoot pair, its status
+    and its own error. The lookup used is the VIDEO one, because that is what
+    the attempt recorded.
+    """
+    monkeypatch.setattr(worker, "SessionLocal", session_maker)
+    moment = datetime.now(timezone.utc)
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:video-recovered",
+        status="failed",
+        whatsapp_message_id=None,
+        error=f"inbound video failed: attachment_outcome_unknown:http_422 conversation_id={CHATWOOT_CONVERSATION_ID}",
+    )
+    await _insert_claim(
+        session_maker,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment - timedelta(hours=1),
+        whatsapp_event_id=event_id,
+    )
+    chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+        conclusive=True,
+        reason="found",
+    )
+
+    assert await worker.recover_inbound_audio_deliveries(session_maker=session_maker) == 1
+
+    assert chatwoot_recorder.video_lookups == [(CHATWOOT_CONVERSATION_ID, VIDEO_WAMID)]
+    assert chatwoot_recorder.audio_lookups == []
+    assert chatwoot_recorder.attachments == []
+
+    event = await _event_by_key(session_maker, "wa:video-recovered")
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert event.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+    assert event.whatsapp_message_id == VIDEO_WAMID
+    assert event.status == "processed"
+    assert event.error is None
+
+    claim = await _claim_row(session_maker, VIDEO_WAMID)
+    assert claim is not None
+    assert claim.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert claim.last_reason is None
+
+
+async def test_recovery_of_a_video_attempt_never_asks_the_audio_scan(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An audio message under the same wamid must not finish a video attempt.
+
+    The audio scan is given a match and the video scan ``absent``. The pass must
+    settle nothing — if the kind were ignored, this would settle the claim with
+    the audio message's id and the clip would be lost without a trace.
+    """
+    monkeypatch.setattr(worker, "SessionLocal", session_maker)
+    moment = datetime.now(timezone.utc)
+    await _insert_claim(
+        session_maker,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment - timedelta(hours=1),
+    )
+    chatwoot_recorder.audio_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+        conclusive=True,
+        reason="found",
+    )
+
+    assert await worker.recover_inbound_audio_deliveries(session_maker=session_maker) == 0
+
+    assert chatwoot_recorder.audio_lookups == []
+    claim = await _claim_row(session_maker, VIDEO_WAMID)
+    assert claim is not None
+    assert claim.chatwoot_message_id is None
+    # The cursor still advanced, so this unprovable attempt cannot starve the
+    # rest of the queue.
+    assert claim.last_checked_at is not None
+
+
+async def test_recovery_still_settles_an_audio_attempt_written_before_this_change(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compatibility with the rows PR #227 already wrote.
+
+    The migration backfills ``media_kind='audio'`` onto every existing row,
+    which is what they are. Such an attempt is still finished by the AUDIO scan
+    and still clears an ``inbound audio failed:`` error — a video prefix would
+    leave the event's error standing.
+    """
+    monkeypatch.setattr(worker, "SessionLocal", session_maker)
+    moment = datetime.now(timezone.utc)
+    legacy_wamid = "wamid.LEGACY-AUDIO"
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:legacy-audio",
+        status="failed",
+        whatsapp_message_id=None,
+        error=f"inbound audio failed: attachment_outcome_unknown:http_422 conversation_id={CHATWOOT_CONVERSATION_ID}",
+        payload=_payload(_audio_message(wamid=legacy_wamid, mime_type="audio/ogg")),
+    )
+    await _insert_claim(
+        session_maker,
+        provider_message_id=legacy_wamid,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment - timedelta(hours=1),
+        media_kind=MEDIA_KIND_AUDIO,
+        whatsapp_event_id=event_id,
+    )
+    chatwoot_recorder.audio_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=CHATWOOT_AUDIO_MESSAGE_ID,
+        conclusive=True,
+        reason="found",
+    )
+
+    assert await worker.recover_inbound_audio_deliveries(session_maker=session_maker) == 1
+
+    assert chatwoot_recorder.audio_lookups == [(CHATWOOT_CONVERSATION_ID, legacy_wamid)]
+    assert chatwoot_recorder.video_lookups == []
+
+    event = await _event_by_key(session_maker, "wa:legacy-audio")
+    assert event.chatwoot_message_id == CHATWOOT_AUDIO_MESSAGE_ID
+    assert event.whatsapp_message_id == legacy_wamid
+    assert event.status == "processed"
+    assert event.error is None
+
+
+async def test_a_video_confirmation_does_not_clear_an_audio_failure(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each kind may only clear its OWN error.
+
+    An event carrying somebody else's failure keeps its verdict and its status:
+    a late video confirmation records the ids but must not launder a failure it
+    knows nothing about.
+    """
+    monkeypatch.setattr(worker, "SessionLocal", session_maker)
+    moment = datetime.now(timezone.utc)
+    foreign_error = "inbound audio failed: media_download_http_500"
+    event_id = await _insert_event(
+        session_maker,
+        dedupe_key="wa:video-foreign-error",
+        status="failed",
+        whatsapp_message_id=None,
+        error=foreign_error,
+    )
+    await _insert_claim(
+        session_maker,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=moment - timedelta(hours=1),
+        whatsapp_event_id=event_id,
+    )
+    chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+        conclusive=True,
+        reason="found",
+    )
+
+    assert await worker.recover_inbound_audio_deliveries(session_maker=session_maker) == 1
+
+    event = await _event_by_key(session_maker, "wa:video-foreign-error")
+    # The ids are recorded, because the delivery really is proven...
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    # ...and the foreign failure is left exactly as it was.
+    assert event.error == foreign_error
+    assert event.status == "failed"
+
+
+async def test_the_registry_refuses_a_claim_for_an_unknown_media_kind(session_maker: Any) -> None:
+    """An unprovable claim would occupy the key for ever, so it is never taken."""
+    assert (
+        await claim_audio_delivery(
+            session_maker,
+            installation_id=INSTALLATION_ID,
+            provider_message_id="wamid.NONSENSE",
+            conversation_id=CHATWOOT_CONVERSATION_ID,
+            media_kind="sticker",
+        )
+        is None
+    )
+    assert await _claim_row(session_maker, "wamid.NONSENSE") is None
+
+    # Positive control: the same call with a known kind does take the claim.
+    granted = await claim_audio_delivery(
+        session_maker,
+        installation_id=INSTALLATION_ID,
+        provider_message_id="wamid.NONSENSE",
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        media_kind=MEDIA_KIND_VIDEO,
+    )
+    assert granted is not None
+    assert granted.granted is True
+    assert granted.media_kind == MEDIA_KIND_VIDEO
+
+
+async def test_a_claim_defaults_to_audio_so_the_existing_call_path_is_unchanged(
+    session_maker: Any,
+) -> None:
+    """The audio path's own call reads exactly as it did before video existed."""
+    claim = await claim_audio_delivery(
+        session_maker,
+        installation_id=INSTALLATION_ID,
+        provider_message_id="wamid.DEFAULTED",
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+    )
+    assert claim is not None
+    assert claim.media_kind == MEDIA_KIND_AUDIO
+
+    recorded = await find_audio_delivery(
+        session_maker,
+        installation_id=INSTALLATION_ID,
+        provider_message_id="wamid.DEFAULTED",
+    )
+    assert recorded is not None
+    assert recorded.media_kind == MEDIA_KIND_AUDIO
+
+
+async def test_one_wamid_can_only_be_claimed_once_across_the_two_kinds(session_maker: Any) -> None:
+    """The claim's key is kind-independent, which is why one table serves both.
+
+    A second claim for the same wamid is refused whichever type asks, and the
+    answer names the WINNER's kind so the caller can see it is not its own.
+    """
+    first = await claim_audio_delivery(
+        session_maker,
+        installation_id=INSTALLATION_ID,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        media_kind=MEDIA_KIND_VIDEO,
+    )
+    assert first is not None and first.granted is True
+
+    second = await claim_audio_delivery(
+        session_maker,
+        installation_id=INSTALLATION_ID,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID + 500,
+        media_kind=MEDIA_KIND_AUDIO,
+    )
+    assert second is not None
+    assert second.granted is False
+    assert second.media_kind == MEDIA_KIND_VIDEO
+    # And it names the conversation the WINNER chose, not the one asked for.
+    assert second.conversation_id == CHATWOOT_CONVERSATION_ID
+
+
+# ---------------------------------------------------------------------------
+# What must never reach the log
+# ---------------------------------------------------------------------------
+
+
+async def test_the_video_path_logs_no_token_no_signed_url_no_caption_no_phone(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Technical ids, the proven type and the byte count — nothing else."""
+    caplog.set_level(logging.DEBUG)
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        await _run_handle_event(session_maker, _payload(_video_message(caption=CAPTION)))
+
+    text = caplog.text
+    assert ACCESS_TOKEN not in text
+    assert "secret-hash" not in text
+    assert MEDIA_DOWNLOAD_URL not in text
+    assert CAPTION not in text
+    assert PHONE_E164 not in text
+    assert FROM_PHONE not in text
+    assert MP4_BYTES.decode("latin-1") not in text
+    # The safe facts ARE there, so the assertions above are not passing because
+    # nothing was logged at all.
+    assert "inbound_video: forwarded to Chatwoot" in text
+    assert "mime=video/mp4" in text
+    assert "captioned=True" in text
+
+
+async def test_a_claim_that_turns_out_settled_is_adopted_without_reading_chatwoot(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The window between the registry read and the claim insert.
+
+    Two passes for one wamid can interleave so that the first finds no attempt
+    on record and the second one settles before the first takes its claim. The
+    conflicting insert then answers with a message id, and that id is PROOF —
+    the clip is already in Chatwoot. Adopting it must cost no request at all:
+    reading the conversation to re-learn what the claim just told us would spend
+    a Chatwoot page walk under a held event lock on every such race.
+
+    The interleaving is staged by making the registry read answer ``None`` while
+    a settled row exists, which is exactly what the losing pass observes.
+    ``monkeypatch`` reverts it.
+    """
+
+    async def no_attempt_on_record(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(worker, "find_audio_delivery", no_attempt_on_record)
+    await _insert_claim(
+        session_maker,
+        provider_message_id=VIDEO_WAMID,
+        conversation_id=CHATWOOT_CONVERSATION_ID,
+        attempt_started_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        chatwoot_message_id=CHATWOOT_VIDEO_MESSAGE_ID,
+        settled_at=datetime.now(timezone.utc),
+    )
+    # If the adoption below were replaced by a reconciliation, this is the answer
+    # it would get — so the test cannot pass by accident through the lookup.
+    chatwoot_recorder.video_lookup_by_conversation[CHATWOOT_CONVERSATION_ID] = IncomingMediaLookup(
+        message_id=None,
+        conclusive=True,
+        reason="absent",
+    )
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        _meta_routes(router)
+        event, _ = await _run_handle_event(session_maker, _payload(_video_message()))
+
+    assert chatwoot_recorder.attachments == []
+    assert chatwoot_recorder.video_lookups == []
+    assert chatwoot_recorder.audio_lookups == []
+    assert event.chatwoot_message_id == CHATWOOT_VIDEO_MESSAGE_ID
+    assert event.forwarded_chatwoot_conversation_id == CHATWOOT_CONVERSATION_ID
+    assert event.error is None
+
+
+async def test_a_video_sent_as_a_document_is_out_of_scope_and_untouched(
+    session_maker: Any,
+    inbound_settings: None,
+    chatwoot_recorder: _ChatwootRecorder,
+) -> None:
+    """The PR boundary, asserted rather than assumed.
+
+    WhatsApp lets a client attach the same MP4 as a ``document``, which arrives
+    as ``type: "document"`` with its own leaf. That is a separate task: it needs
+    its own answer about the filename the sender chose and about what Chatwoot
+    renders. So this change must not pick it up — and it must not crash on it
+    either. The event follows the path it followed before, with no media read
+    and no attachment.
+    """
+    document = {
+        "from": FROM_PHONE,
+        "id": "wamid.DOCUMENT-ONE",
+        "timestamp": "1700000003",
+        "type": "document",
+        "document": {"id": MEDIA_ID, "mime_type": MP4_MIME, "filename": "clip.mp4"},
+    }
+
+    actions = _extract_actions(_payload(document))
+    # It becomes an ordinary action: no kind, and therefore no media fields for
+    # the delivery path to act on.
+    assert actions[0].get("kind") is None
+    assert "media_id" not in actions[0]
+
+    async with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        download = _meta_routes(router)
+        event, provider = await _run_handle_event(
+            session_maker,
+            _payload(document),
+            dedupe_key="wa:document-1",
+        )
+
+    assert not download.called
+    assert chatwoot_recorder.attachments == []
+    assert provider.sent == []
+    assert event.chatwoot_message_id is None
+    assert await _claim_row(session_maker, "wamid.DOCUMENT-ONE") is None

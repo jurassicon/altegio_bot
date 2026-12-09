@@ -1,8 +1,8 @@
-"""The durable claim that gives ONE caller the right to deliver one audio.
+"""The durable claim that gives ONE caller the right to deliver one media file.
 
-A customer's voice note must appear in the operator's Chatwoot conversation
-exactly once. The problem is not knowing what Chatwoot holds — it is that
-nobody can find out in time:
+A customer's voice note or video must appear in the operator's Chatwoot
+conversation exactly once. The problem is not knowing what Chatwoot holds — it
+is that nobody can find out in time:
 
 * a bounded page walk of a long conversation runs out of budget, and treating
   "I could not read far enough" as a reason to refuse would mean a first
@@ -15,6 +15,27 @@ single ``INSERT ... ON CONFLICT DO NOTHING`` on
 ``(chatwoot_installation_id, provider_message_id)``. Exactly one caller inserts
 the row; everybody else is told to reconcile against the conversation that row
 names, and never to post.
+
+One registry for both media types, and the key is why
+----------------------------------------------------
+A wamid names one Meta message, and that message is either audio or video —
+never both. So ``(installation, wamid)`` is already the right uniqueness scope
+for every inbound media type, and a second table keyed the same way would add a
+second recovery queue and a second set of constraints without protecting
+anything the first one does not.
+
+What the kind IS needed for is reconciliation: an attempt that was never proven
+has to be looked for as the attachment TYPE it uploaded, so ``media_kind`` is
+recorded with the claim and read back by the recovery pass. Deriving it later
+from the event payload would not work — the event link is nullable, and the
+payload of a rolled-back event transaction is exactly the thing recovery cannot
+rely on.
+
+The module, the functions and the table keep the ``audio`` spelling they were
+born with. Renaming a shipped table and the rows already in it buys nothing
+here, and keeping the names means the audio deliveries recorded before
+``media_kind`` existed are read by the same code, through the same queries, with
+no compatibility branch anywhere except the column's own backfilled default.
 
 Every function runs in its OWN short transaction, taken from the session maker
 rather than from the caller's session, and that is the whole point: the event
@@ -44,6 +65,14 @@ from altegio_bot.models.models import WhatsAppEvent, WhatsAppInboundAudioDeliver
 logger = logging.getLogger(__name__)
 
 CLAIM_CONSTRAINT = "uq_wa_inbound_audio_delivery_installation_message"
+
+# The inbound media types a claim may be taken for. `audio` is also the value
+# the migration backfilled onto every row that predates the column, which is
+# correct rather than a convention: until video existed this table could only
+# ever hold audio deliveries.
+MEDIA_KIND_AUDIO = "audio"
+MEDIA_KIND_VIDEO = "video"
+MEDIA_KINDS: frozenset[str] = frozenset({MEDIA_KIND_AUDIO, MEDIA_KIND_VIDEO})
 
 # Reason codes are stored in a String(64) column; a longer one is truncated here
 # rather than failing the write that records WHY something could not be settled.
@@ -88,6 +117,11 @@ class AudioDeliveryClaim:
     inbox_id: int | None
     chatwoot_message_id: int | None
     attempt_started_at: datetime | None
+    # The media type the WINNING attempt is for, which on a conflict is the
+    # other caller's and not this one's. A caller that asked about a video and
+    # is told the recorded attempt is an audio has not found its own delivery,
+    # and must not adopt that attempt's message id.
+    media_kind: str
 
 
 @dataclass(frozen=True)
@@ -106,6 +140,9 @@ class AudioDeliveryAttempt:
     whatsapp_event_id: int | None
     attempt_started_at: datetime
     last_reason: str | None
+    # Which attachment type this attempt uploaded, and therefore the only type
+    # a reconciliation of it may accept as proof.
+    media_kind: str
 
     @property
     def settled(self) -> bool:
@@ -120,13 +157,23 @@ async def claim_audio_delivery(
     conversation_id: Any,
     inbox_id: Any = None,
     whatsapp_event_id: Any = None,
+    media_kind: str = MEDIA_KIND_AUDIO,
 ) -> AudioDeliveryClaim | None:
-    """Take the right to deliver one audio, or report who already has it.
+    """Take the right to deliver one media file, or report who already has it.
 
     Returns ``None`` when the inputs cannot form a claim — no installation
-    namespace, no wamid, no usable conversation. The caller must then refuse to
-    deliver: posting without a claim is posting without the one guarantee that
-    keeps a redelivery from creating a second recording.
+    namespace, no wamid, no usable conversation, or a ``media_kind`` outside
+    :data:`MEDIA_KINDS`. The caller must then refuse to deliver: posting without
+    a claim is posting without the one guarantee that keeps a redelivery from
+    creating a second attachment.
+
+    An unknown ``media_kind`` is refused rather than stored, and refused HERE
+    rather than left to the table's check constraint: a claim whose recorded
+    type nobody can reconcile against is worse than no claim at all, because it
+    would occupy the key and then never be provable.
+
+    ``media_kind`` defaults to ``"audio"`` so the audio call path reads exactly
+    as it did, and so does every audio row already in the table.
 
     The conflicting insert is not a lost race to be retried. PostgreSQL makes
     ``ON CONFLICT DO NOTHING`` wait on an uncommitted conflicting key, so by the
@@ -137,6 +184,9 @@ async def claim_audio_delivery(
     key = _key(installation_id, provider_message_id)
     conversation = _positive_int(conversation_id)
     if key is None or conversation is None:
+        return None
+    if media_kind not in MEDIA_KINDS:
+        logger.error("inbound_media_claim: refusing a claim for an unknown media kind")
         return None
     installation, wamid = key
 
@@ -155,6 +205,7 @@ async def claim_audio_delivery(
                         # attempt that outlived a rollback points at a row whose
                         # `whatsapp_message_id` is still NULL.
                         whatsapp_event_id=_positive_int(whatsapp_event_id),
+                        media_kind=media_kind,
                     )
                     .on_conflict_do_nothing(constraint=CLAIM_CONSTRAINT)
                     .returning(WhatsAppInboundAudioDelivery.id)
@@ -168,6 +219,7 @@ async def claim_audio_delivery(
                     inbox_id=_positive_int(inbox_id),
                     chatwoot_message_id=None,
                     attempt_started_at=None,
+                    media_kind=media_kind,
                 )
 
             existing = (
@@ -177,6 +229,7 @@ async def claim_audio_delivery(
                         WhatsAppInboundAudioDelivery.chatwoot_inbox_id,
                         WhatsAppInboundAudioDelivery.chatwoot_message_id,
                         WhatsAppInboundAudioDelivery.attempt_started_at,
+                        WhatsAppInboundAudioDelivery.media_kind,
                     ).where(
                         WhatsAppInboundAudioDelivery.chatwoot_installation_id == installation,
                         WhatsAppInboundAudioDelivery.provider_message_id == wamid,
@@ -197,6 +250,10 @@ async def claim_audio_delivery(
         inbox_id=_positive_int(existing[1]),
         chatwoot_message_id=_positive_int(existing[2]),
         attempt_started_at=existing[3],
+        # The WINNER's recorded type, deliberately not the one asked for: the
+        # caller has to be able to see that the attempt on record is about a
+        # different kind of attachment than the one it is holding.
+        media_kind=_media_kind_of(existing[4]),
     )
 
 
@@ -240,6 +297,19 @@ async def find_audio_delivery(
         return _as_attempt(row) if row is not None else None
 
 
+def _media_kind_of(value: Any) -> str:
+    """The recorded media type of one row, or ``"audio"``.
+
+    The column is ``NOT NULL`` with a backfilled ``'audio'`` default, so the
+    fallback is not expected to fire against a migrated database. It is still
+    written down rather than assumed, because an attempt whose type could not be
+    read must be reconciled as SOMETHING, and audio is the only type this table
+    could hold before the column existed — so it is the one answer that cannot
+    invent a delivery that never happened.
+    """
+    return value if isinstance(value, str) and value in MEDIA_KINDS else MEDIA_KIND_AUDIO
+
+
 def _as_attempt(row: WhatsAppInboundAudioDelivery) -> AudioDeliveryAttempt:
     return AudioDeliveryAttempt(
         provider_message_id=str(row.provider_message_id),
@@ -249,6 +319,7 @@ def _as_attempt(row: WhatsAppInboundAudioDelivery) -> AudioDeliveryAttempt:
         whatsapp_event_id=_positive_int(row.whatsapp_event_id),
         attempt_started_at=row.attempt_started_at,
         last_reason=row.last_reason,
+        media_kind=_media_kind_of(row.media_kind),
     )
 
 
@@ -458,6 +529,9 @@ async def touch_audio_delivery_checked(
 
 
 __all__ = [
+    "MEDIA_KINDS",
+    "MEDIA_KIND_AUDIO",
+    "MEDIA_KIND_VIDEO",
     "AudioDeliveryAttempt",
     "AudioDeliveryClaim",
     "claim_audio_delivery",

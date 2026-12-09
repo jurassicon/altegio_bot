@@ -5515,7 +5515,17 @@ class ChatwootOutboundMirror(Base):
 
 
 class WhatsAppInboundAudioDelivery(Base):
-    """The single right to create ONE inbound audio message in Chatwoot.
+    """The single right to create ONE inbound media message in Chatwoot.
+
+    Audio and video both, under the table's original name
+    ----------------------------------------------------
+    A wamid names one Meta message, and that message is either a recording or a
+    clip — never both — so ``(installation, wamid)`` is already the right
+    uniqueness scope for every inbound media type. A second table keyed the same
+    way would duplicate the constraints, the indexes and the recovery queue
+    without protecting anything this one does not, so ``media_kind`` names the
+    type instead and the table keeps the name it shipped with. Renaming it would
+    cost a data migration and buy nothing the column does not already give.
 
     Why this exists at all
     ----------------------
@@ -5581,6 +5591,16 @@ class WhatsAppInboundAudioDelivery(Base):
         # A conversation had to be chosen before the attempt could start; a
         # claim that named none could not be reconciled against anything.
         CheckConstraint("chatwoot_conversation_id > 0", name="ck_wa_inbound_audio_delivery_conversation_id"),
+        # The attachment type a reconciliation of this attempt must look for.
+        # Constrained in the database and not only in Python, because the whole
+        # value of the column is that a recovery pass years later can trust it:
+        # an unconstrained free-text kind could be written by a future caller
+        # and then match no lookup at all, leaving the attempt permanently
+        # unprovable while still occupying the claim.
+        CheckConstraint(
+            "media_kind IN ('audio', 'video')",
+            name="ck_wa_inbound_audio_delivery_media_kind",
+        ),
         CheckConstraint(
             "chatwoot_message_id IS NULL OR chatwoot_message_id > 0",
             name="ck_wa_inbound_audio_delivery_message_id",
@@ -5621,6 +5641,22 @@ class WhatsAppInboundAudioDelivery(Base):
 
     # The exact Meta wamid of the inbound audio message.
     provider_message_id: Mapped[str] = mapped_column(String(128), nullable=False)
+
+    # Which inbound media type this attempt uploaded: `audio` or `video`.
+    #
+    # NOT NULL with a server default of `audio`, and both halves of that are
+    # deliberate. The default backfills every row written before this column
+    # existed, which is correct rather than convenient — until video was
+    # delivered at all, this table could only hold audio attempts. It also stays
+    # on the column permanently, so an older worker still running during a
+    # rolling deploy writes a correct value instead of violating NOT NULL: the
+    # only inserts that omit the column are the ones from code that can only
+    # deliver audio.
+    media_kind: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        server_default="audio",
+    )
 
     # The conversation the attempt targeted, frozen when the claim was taken.
     # A reconciliation must look in the ORIGINAL conversation: re-resolving one
