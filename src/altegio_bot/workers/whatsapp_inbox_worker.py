@@ -106,6 +106,7 @@ from altegio_bot.whatsapp_inbound_audio_registry import (
     SettledMediaDelivery,
     claim_audio_delivery,
     deliveries_needing_attention,
+    events_with_unfinished_media_batches,
     find_audio_delivery,
     record_audio_delivery_reason,
     release_audio_delivery_claim,
@@ -4762,6 +4763,158 @@ async def _settle_unknown_media_attempt(
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+async def recover_unstarted_batch_videos(
+    *,
+    session_maker: async_sessionmaker[AsyncSession] | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Deliver the clips a stopped worker never began, and nothing else.
+
+    The gap this closes. ``run_poll_cycle`` locks a webhook carrying
+    ``[video A, video B]`` and commits ``processing``. A is delivered and its
+    claim is settled in a transaction of its own. The worker stops before B's
+    attempt is even created, so the event transaction rolls back. Settling A
+    then brings the event's own ids in line and marks it ``processed`` — and B,
+    which nothing ever recorded, is delivered by nobody. The customer sent two
+    files and the operator got one.
+
+    Scoped to inbound VIDEO and to nothing else, which is the whole safety
+    argument. This is not a retry of the event: the primary message's text is
+    not forwarded again, no command is re-applied and no acknowledgement is sent
+    back to the customer — re-running the webhook is exactly what would do that.
+    Only ``_forward_video_to_chatwoot`` is called, and only for a clip that has
+    no attempt on record at all.
+
+    What is preserved, per message:
+
+    * the ORDER — the clips are walked in payload order;
+    * the original ROUTING VERDICT — ``_actions_on_allowed_routes`` applies the
+      per-message decision the ingress recorded, so a clip on a refused route is
+      never fetched here either;
+    * the OWNERSHIP of the event's ids — a clip binds the row only if it is the
+      message that row represents, so recovering an extra clip cannot move the
+      primary message's Chatwoot ids.
+
+    The event is read ``FOR UPDATE SKIP LOCKED``, so an event a live worker is
+    still holding is left to it rather than raced. Even if that guard were lost,
+    exactly-once would hold: the claim's unique key decides who may POST.
+
+    Returns how many clips this pass delivered.
+    """
+    maker = session_maker if session_maker is not None else SessionLocal
+    moment = now or utcnow()
+
+    cw = ChatwootClient()
+    try:
+        installation_id = cw.installation_id
+        if installation_id is None:
+            return 0
+        event_ids = await events_with_unfinished_media_batches(
+            maker,
+            installation_id=installation_id,
+            started_before=moment - timedelta(seconds=_AUDIO_DELIVERY_RECOVERY_MIN_AGE_SEC),
+            limit=_AUDIO_DELIVERY_RECOVERY_BATCH,
+        )
+    finally:
+        await cw.aclose()
+
+    delivered = 0
+    for event_id in event_ids:
+        try:
+            delivered += await _continue_one_media_batch(
+                maker,
+                event_id=event_id,
+                installation_id=installation_id,
+            )
+        except Exception as exc:
+            # One stuck delivery must never stop the rest of the pass.
+            logger.error(
+                "inbound_video_recovery: continuing a batch failed event_id=%s error_type=%s",
+                event_id,
+                type(exc).__name__,
+            )
+    return delivered
+
+
+async def _continue_one_media_batch(
+    maker: async_sessionmaker[AsyncSession],
+    *,
+    event_id: int,
+    installation_id: str,
+) -> int:
+    """Deliver the not-yet-started clips of ONE event. Own transaction."""
+    async with maker() as session:
+        async with session.begin():
+            event = (
+                await session.execute(
+                    select(WhatsAppEvent).where(WhatsAppEvent.id == event_id).with_for_update(skip_locked=True)
+                )
+            ).scalar_one_or_none()
+            if event is None:
+                # Held by a live worker, or gone. Either way not ours.
+                return 0
+
+            payload = event.payload or {}
+            if not isinstance(payload, dict) or _is_operator_relay(payload) or _is_chatwoot_origin(event, payload):
+                return 0
+
+            actions = await _actions_on_allowed_routes(session, event, _extract_actions(payload))
+            if not actions:
+                return 0
+
+            delivered = 0
+            for candidate in actions:
+                if candidate.get("kind") != "video":
+                    continue
+                wamid = _normalize_reply_context_id(candidate.get("whatsapp_message_id"))
+                if wamid is None:
+                    continue
+                # "Not started" means no attempt was ever recorded. An attempt
+                # that exists — settled or not — belongs to the ordinary
+                # reconciliation, which must run before any repeat.
+                if (
+                    await find_audio_delivery(
+                        maker,
+                        installation_id=installation_id,
+                        provider_message_id=wamid,
+                    )
+                    is not None
+                ):
+                    continue
+
+                try:
+                    await _forward_video_to_chatwoot(
+                        session,
+                        event,
+                        phone_e164=str(candidate["phone_e164"]),
+                        phone_number_id=candidate.get("phone_number_id"),
+                        media_id=candidate.get("media_id"),
+                        media_mime_type=candidate.get("media_mime_type"),
+                        caption=nonempty_str(candidate.get("media_caption")) or "",
+                        reply_to_provider_message_id=candidate.get("reply_to_provider_message_id"),
+                        whatsapp_message_id=candidate.get("whatsapp_message_id"),
+                        bind_event=candidate is actions[0],
+                    )
+                except Exception as exc:
+                    # Logged and left for the next pass. Raising would abandon
+                    # the clips after this one and, for an unbound clip, would
+                    # charge another message's row with a failure of its own.
+                    logger.warning(
+                        "inbound_video_recovery: a clip of a stopped batch was not delivered event_id=%s detail=%s",
+                        event.id,
+                        safe_log_value(str(exc), limit=200),
+                    )
+                    continue
+
+                delivered += 1
+                logger.info(
+                    "inbound_video_recovery: delivered a clip a stopped worker never began event_id=%s",
+                    event.id,
+                )
+
+            return delivered
+
+
 async def recover_inbound_audio_deliveries(
     *,
     session_maker: async_sessionmaker[AsyncSession] | None = None,
@@ -7556,6 +7709,9 @@ class PollCycleStats:
     # Keeps its original name so the field an operator and the existing reports
     # already read does not change meaning under them.
     audio_deliveries_settled: int = 0
+    # Clips of a stopped batch that this cycle delivered because nothing had
+    # ever begun them.
+    batch_videos_continued: int = 0
     processed: int = 0
     failed: int = 0
 
@@ -7578,6 +7734,21 @@ async def run_poll_cycle(
     stats = PollCycleStats()
     if run_recovery:
         stats.recovery = await recover_operator_relay_lifecycle(provider)
+        # FIRST, and the order is load-bearing: this one only looks at events
+        # still in `processing`, and the settle pass below is what takes them
+        # out of it. Run the other way round, a webhook whose first clip was
+        # proven would be marked `processed` by that pass and the clip nobody
+        # had begun would never be delivered at all — which is the defect this
+        # step exists for. It delivers inbound video only: no text is
+        # re-forwarded, no command re-applied, nothing sent to the customer.
+        try:
+            stats.batch_videos_continued = await recover_unstarted_batch_videos()
+        except Exception as exc:
+            logger.error(
+                "inbound_video_recovery: pass failed error_type=%s",
+                type(exc).__name__,
+            )
+
         # Narrow, read-only, and never a send: an inbound audio or video whose
         # POST landed while the worker was stopped is settled from the
         # conversation the attempt recorded, as the attachment type that attempt

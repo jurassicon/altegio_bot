@@ -453,6 +453,15 @@ async def deliveries_needing_attention(
        looks like a failure, which is what makes the next text reply lose its
        native target.
 
+       This branch is restricted to ``binds_event`` attempts, and that is not a
+       detail: an attempt that does NOT bind its event has no ids to put on that
+       row, so "the event does not say so" is the permanent, correct state for
+       it. Selecting it anyway made every pass re-examine a delivery that was
+       already proven and report it as recovered again — a queue that never
+       drained and a recovery count that never reached zero. The unsettled
+       branch above is deliberately NOT restricted: a file whose POST outcome is
+       unknown has to be reconciled whichever message its event represents.
+
     ``started_before`` keeps the pass off attempts that may be running right
     now: a claim taken a second ago is not a crashed delivery, it is a
     delivery, and reading its conversation would race the upload.
@@ -483,8 +492,12 @@ async def deliveries_needing_attention(
                         WhatsAppInboundAudioDelivery.chatwoot_installation_id == installation,
                         WhatsAppInboundAudioDelivery.attempt_started_at < started_before,
                         or_(
+                            # Unsettled: both kinds of attempt, bound or not.
                             WhatsAppInboundAudioDelivery.chatwoot_message_id.is_(None),
+                            # Settled but its event is unaware: only an attempt
+                            # whose ids belong on that row.
                             and_(
+                                WhatsAppInboundAudioDelivery.binds_event.is_(True),
                                 WhatsAppInboundAudioDelivery.whatsapp_event_id.is_not(None),
                                 event_still_unaware.exists(),
                             ),
@@ -502,6 +515,62 @@ async def deliveries_needing_attention(
         )
 
     return [_as_attempt(row) for row in rows]
+
+
+async def events_with_unfinished_media_batches(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    installation_id: str | None,
+    started_before: datetime,
+    limit: int,
+) -> list[int]:
+    """Events still mid-flight that already have a media attempt on record.
+
+    The shape a stopped worker leaves behind for a webhook carrying SEVERAL
+    messages: ``lock_next_batch`` committed ``processing``, one file's claim
+    committed in its own transaction, and the event transaction — which would
+    have delivered the rest — rolled back. Nothing re-queues such an event:
+    the stale-``processing`` recovery is scoped in SQL to operator relays, and a
+    settled claim only brings the event's own ids in line. So the files that had
+    not been started yet are simply never delivered.
+
+    Narrow on purpose, in three ways at once, because this must not become a
+    general retry of ``processing`` events:
+
+    * ``status = 'processing'`` only — the state that commit left and that
+      nothing else clears for a media event;
+    * it must already have a media attempt of THIS installation, so an event
+      this worker never began is not picked up here;
+    * that attempt must be older than ``started_before``, so a delivery running
+      right now is not mistaken for a crashed one.
+
+    Newest first, so fresh crash residue is always served; an ancient event that
+    can never be finished therefore cannot starve it out of a bounded pass.
+    """
+    installation = (installation_id or "").strip()
+    if not installation or limit <= 0:
+        return []
+
+    async with session_maker() as session:
+        rows = (
+            await session.execute(
+                select(WhatsAppEvent.id)
+                .join(
+                    WhatsAppInboundAudioDelivery,
+                    WhatsAppInboundAudioDelivery.whatsapp_event_id == WhatsAppEvent.id,
+                )
+                .where(
+                    WhatsAppInboundAudioDelivery.chatwoot_installation_id == installation,
+                    WhatsAppInboundAudioDelivery.attempt_started_at < started_before,
+                    WhatsAppEvent.status == "processing",
+                )
+                .group_by(WhatsAppEvent.id, WhatsAppEvent.received_at)
+                .order_by(WhatsAppEvent.received_at.desc(), WhatsAppEvent.id.desc())
+                .limit(limit)
+            )
+        ).all()
+
+    return [int(row[0]) for row in rows]
 
 
 async def touch_audio_delivery_checked(
@@ -649,6 +718,7 @@ __all__ = [
     "SettledMediaDelivery",
     "claim_audio_delivery",
     "deliveries_needing_attention",
+    "events_with_unfinished_media_batches",
     "find_audio_delivery",
     "record_audio_delivery_reason",
     "release_audio_delivery_claim",
