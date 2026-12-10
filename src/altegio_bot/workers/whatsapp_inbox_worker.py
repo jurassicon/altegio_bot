@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Collection, Final, Sequence
 
-from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -103,6 +103,7 @@ from altegio_bot.whatsapp_inbound_audio_registry import (
     _MEDIA_RECOVERY_HORIZON_HOURS,
     MEDIA_KIND_AUDIO,
     MEDIA_KIND_VIDEO,
+    PAYLOAD_CARRIES_AN_INBOUND_VIDEO,
     AudioDeliveryAttempt,
     SettledMediaDelivery,
     claim_audio_delivery,
@@ -117,6 +118,7 @@ from altegio_bot.whatsapp_inbound_audio_registry import (
     settled_deliveries_for_chatwoot_message,
     settled_deliveries_for_wamid,
     touch_audio_delivery_checked,
+    touch_event_media_recovery_checked,
 )
 from altegio_bot.whatsapp_inbound_commands import START_KEYWORDS as _START_KEYWORDS
 from altegio_bot.whatsapp_inbound_commands import STOP_KEYWORDS as _STOP_KEYWORDS
@@ -1547,13 +1549,68 @@ def _ack_text(cmd: str) -> str:
     return "Sie sind wieder angemeldet und erhalten Marketing-Nachrichten. Um sich abzumelden, senden Sie STOP."
 
 
+# How long a reservation NOBODY EVER BEGAN may sit before an ordinary claim may
+# take it again. Deliberately far beyond the continuation's own gap: a worker
+# walking a batch holds no lock on the events it has not reached, so this number
+# is the only thing standing between an ordinary claim and a live worker's tail.
+# See :func:`lock_next_batch` for why being wrong about it cannot cost
+# exactly-once.
+_ABANDONED_RESERVATION_SEC: Final[int] = 900
+
+
 async def lock_next_batch(
     session: AsyncSession,
     batch_size: int,
 ) -> Sequence[WhatsAppEvent]:
+    """Reserve the next events for this worker run, oldest webhook first.
+
+    A reservation is not a start. The whole batch moves to ``processing`` in
+    this one transaction and is then walked one event at a time, so
+    ``processing`` says only that this run owns the event; ``processing_claimed_at``
+    is that ownership, and ``processing_started_at`` — written by
+    :func:`begin_event_processing` — is the separate fact that a worker has
+    begun the event itself.
+
+    The second branch is what keeps a reservation from becoming a grave. A
+    worker that dies between reserving a batch and reaching one of its events
+    leaves that event in ``processing`` with nothing begun, and nothing else
+    looks at it: the first branch takes only ``received``, and
+    ``recover_stale_processing_events`` is scoped in SQL to operator-relay
+    payloads. So such a reservation is claimed again once it is old enough that
+    the worker holding it is gone, and the ordinary handler then does the whole
+    webhook in its own order — which is the only thing that can, since the clip
+    arrived with a text nobody has forwarded yet.
+
+    It is deliberately NOT a general replay of arbitrary webhooks:
+
+    * only Meta-origin deliveries CARRYING AN INBOUND VIDEO are re-claimed,
+      which is the delivery shape this pass exists for;
+    * only reservations nobody ever began, so no acknowledgement, no Chatwoot
+      message and no consent decision can be repeated by it — the event's start
+      is committed before any of those happen;
+    * and ``_ABANDONED_RESERVATION_SEC`` later, far beyond the continuation's
+      own gap, because a worker walking a long batch holds no lock on the rows
+      it has not reached and this number is the only thing keeping an ordinary
+      claim off a live worker's tail. Being wrong about it costs ORDER between
+      two webhooks, never exactly-once: that is decided by
+      :func:`begin_event_processing`, which exactly one of the two workers wins.
+    """
+    claimed_at = utcnow()
     stmt = (
         select(WhatsAppEvent)
-        .where(WhatsAppEvent.status == "received")
+        .where(
+            or_(
+                WhatsAppEvent.status == "received",
+                and_(
+                    WhatsAppEvent.status == "processing",
+                    WhatsAppEvent.processing_started_at.is_(None),
+                    WhatsAppEvent.processing_claimed_at.is_not(None),
+                    WhatsAppEvent.processing_claimed_at < claimed_at - timedelta(seconds=_ABANDONED_RESERVATION_SEC),
+                    WhatsAppEvent.dedupe_key.like("wa:%"),
+                    PAYLOAD_CARRIES_AN_INBOUND_VIDEO,
+                ),
+            )
+        )
         .order_by(WhatsAppEvent.received_at.asc())
         .limit(batch_size)
         .with_for_update(skip_locked=True)
@@ -1561,18 +1618,59 @@ async def lock_next_batch(
     res = await session.execute(stmt)
     events = list(res.scalars().all())
 
-    claimed_at = utcnow()
     for event in events:
         event.status = "processing"
-        # The whole batch is reserved in this one transaction and then processed
-        # one event at a time, so `processing` alone does not say that anything
-        # of an event's own has begun — only that this worker owns it. The
-        # timestamp is what a background pass needs in order to leave an event
-        # that is simply NEXT to the worker that reserved it, instead of
-        # delivering a file ahead of the message it arrived with.
-        event.processing_started_at = claimed_at
+        event.processing_claimed_at = claimed_at
 
     return events
+
+
+async def begin_event_processing(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    event_id: int,
+    started_at: datetime,
+) -> bool:
+    """Take the right to process ONE event, in a transaction of its own.
+
+    Committed FIRST, before this event's consent write, before any Chatwoot
+    message and before any acknowledgement, and that order is the contract. Two
+    things depend on it:
+
+    * a stop anywhere after it can never make the event look unbegun again. The
+      event transaction rolls back and the row keeps ``processing`` with this
+      stamp — which is what the inbound-media continuation reads, and what keeps
+      an ordinary claim from taking the webhook back and answering a customer's
+      STOP a second time;
+    * it is the RIGHT to process, not a note about it. A reservation that was
+      handed back and claimed again is held by two worker runs at once — the one
+      that died is gone, but a live worker walking a long batch is not — and the
+      conditional update is what makes exactly one of them do the work. The row
+      lock serialises them; the loser is told to leave the event alone.
+
+    A row nobody ever reserved is never refused. ``processing_claimed_at`` NULL
+    means this event did not come out of :func:`lock_next_batch` — a direct
+    caller, an operator re-running one event — and such a caller is not racing
+    anybody; refusing it would turn a deliberate re-run into silence.
+    """
+    async with session_maker() as session:
+        async with session.begin():
+            won = (
+                await session.execute(
+                    update(WhatsAppEvent)
+                    .where(
+                        WhatsAppEvent.id == event_id,
+                        or_(
+                            WhatsAppEvent.processing_started_at.is_(None),
+                            WhatsAppEvent.processing_claimed_at.is_(None),
+                            WhatsAppEvent.processing_started_at < WhatsAppEvent.processing_claimed_at,
+                        ),
+                    )
+                    .values(processing_started_at=started_at)
+                    .returning(WhatsAppEvent.id)
+                )
+            ).first()
+    return won is not None
 
 
 def _extract_actions(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3600,12 +3698,16 @@ def _inbound_general_inbox() -> tuple[int | None, str | None]:
     return resolve_chatwoot_general_inbox(parsed, settings.chatwoot_inbox_id)
 
 
+_TENANT_ROUTE_ERROR_PREFIX: Final = "chatwoot tenant routing failed: "
+
+
 def _raise_inbound_tenant_route_error(
     event: WhatsAppEvent,
     reason: str,
     *,
     action: str,
     bind_event: bool = True,
+    error_prefix: str = _TENANT_ROUTE_ERROR_PREFIX,
 ) -> None:
     """Persist/log only a stable technical reason, then fail the event closed.
 
@@ -3614,8 +3716,17 @@ def _raise_inbound_tenant_route_error(
     raised, but it is NOT written to ``event.error``: that field holds the
     verdict of the message the row stands for, and overwriting it would erase a
     delivery that succeeded moments earlier.
+
+    ``error_prefix`` is who the refusal BELONGS to. A media delivery passes its
+    own kind's prefix, because a routing refusal is the reason that delivery did
+    not happen — and the reconciliation may only clear an error its own file's
+    proof answers. Written under the generic prefix, the refusal looked like
+    somebody else's failure: the operator corrected the inbox map, the clip was
+    delivered on the next pass, and the event still reported a map that was no
+    longer wrong. The log line keeps the routing marker either way, so what an
+    operator greps for does not depend on which message hit it.
     """
-    safe_error = f"chatwoot tenant routing failed: {reason}"
+    safe_error = f"{error_prefix}{reason}"
     if bind_event:
         event.error = safe_error
     logger.warning(
@@ -3659,12 +3770,17 @@ async def _resolve_inbound_destination(
     reply_to_provider_message_id: str | None,
     action: str,
     bind_event: bool = True,
+    error_prefix: str = _TENANT_ROUTE_ERROR_PREFIX,
 ) -> InboundDestination:
     """Resolve the inbox/conversation an inbound customer message is shown in.
 
     Behaviour is the text path's own, unchanged. ``action`` only labels the
     routing-refusal reason an operator reads, so a blocked audio and a blocked
     reply are distinguishable in the log without changing either verdict.
+
+    ``error_prefix`` is passed straight to
+    :func:`_raise_inbound_tenant_route_error`: a media delivery owns the refusal
+    that stopped it, so a later proof of that file is allowed to clear it.
     """
     target: ReplyContextTarget | None = None
     inbox_id: int | None = None
@@ -3681,7 +3797,9 @@ async def _resolve_inbound_destination(
         if target is not None:
             if target.exact_conversation:
                 if target.tenant_error is not None:
-                    _raise_inbound_tenant_route_error(event, target.tenant_error, action=action, bind_event=bind_event)
+                    _raise_inbound_tenant_route_error(
+                        event, target.tenant_error, action=action, bind_event=bind_event, error_prefix=error_prefix
+                    )
                 exact_conversation_id = optional_chatwoot_id(target.chatwoot_conversation_id)
                 exact_message_id = optional_chatwoot_id(target.chatwoot_message_id)
                 if exact_conversation_id in (None, 0) or exact_message_id in (None, 0):
@@ -3690,6 +3808,7 @@ async def _resolve_inbound_destination(
                         "invalid_prior_inbound_conversation",
                         action=action,
                         bind_event=bind_event,
+                        error_prefix=error_prefix,
                     )
             else:
                 destination_route = target.chatwoot_route
@@ -3700,7 +3819,9 @@ async def _resolve_inbound_destination(
                     tenant_error=target.tenant_error,
                 )
                 if routing_error is not None:
-                    _raise_inbound_tenant_route_error(event, routing_error, action=action, bind_event=bind_event)
+                    _raise_inbound_tenant_route_error(
+                        event, routing_error, action=action, bind_event=bind_event, error_prefix=error_prefix
+                    )
 
     if _inbound_mode_forces_general():
         # One-inbox display rollback: drop any branch destination and any
@@ -3712,7 +3833,9 @@ async def _resolve_inbound_destination(
     elif exact_conversation_id is None and inbox_id is None:
         affinity_inbox, affinity_route, affinity_error = await _inbound_affinity_inbox(session, phone_e164)
         if affinity_error is not None:
-            _raise_inbound_tenant_route_error(event, affinity_error, action=action, bind_event=bind_event)
+            _raise_inbound_tenant_route_error(
+                event, affinity_error, action=action, bind_event=bind_event, error_prefix=error_prefix
+            )
         if affinity_inbox is not None:
             inbox_id = affinity_inbox
             destination_route = affinity_route
@@ -3720,7 +3843,9 @@ async def _resolve_inbound_destination(
     if exact_conversation_id is None and inbox_id is None:
         inbox_id, routing_error = _inbound_general_inbox()
         if routing_error is not None:
-            _raise_inbound_tenant_route_error(event, routing_error, action=action, bind_event=bind_event)
+            _raise_inbound_tenant_route_error(
+                event, routing_error, action=action, bind_event=bind_event, error_prefix=error_prefix
+            )
 
     return InboundDestination(
         inbox_id=inbox_id,
@@ -3922,6 +4047,15 @@ class _InboundMediaSpec:
       would settle its claim and leave the clip undelivered;
     * ``error_prefix`` is the only error a late confirmation of this kind may
       clear, so a video confirmation cannot launder an audio failure;
+    * ``records_a_final_attachment_refusal`` is whether a refusal of the FILE
+      itself is written onto the claim for this kind. Only video does. A
+      recording has always been treated the other way round — the claim is
+      released and a later envelope of the same wamid delivers the file once the
+      receiving side will take it — and that is a SHIPPED behaviour, not an
+      oversight to tidy up on the way past: it is what makes an operator raising
+      Chatwoot's attachment limit enough for the voice note already in the
+      queue. Changing it belongs to a change about audio, with its own
+      reasoning, not to this one;
     * ``log_label``, ``blocked_marker`` and ``log_details`` keep each kind's log
       lines greppable and carry nothing but technical facts.
 
@@ -3944,6 +4078,7 @@ class _InboundMediaSpec:
     retrieve: Callable[..., Awaitable[Any]]
     find_message: Callable[[ChatwootClient, int, str], Awaitable[Any]]
     log_details: Callable[[Any, str], str]
+    records_a_final_attachment_refusal: bool
 
     @property
     def recovery_log_label(self) -> str:
@@ -3995,6 +4130,7 @@ _AUDIO_MEDIA_SPEC: Final[_InboundMediaSpec] = _InboundMediaSpec(
     # it. Read directly, because this spec's `retrieve` always answers with an
     # `InboundAudio` and a defensive default would hide the day it does not.
     log_details=lambda media, caption: f" voice={media.voice}",
+    records_a_final_attachment_refusal=False,
 )
 
 _VIDEO_MEDIA_SPEC: Final[_InboundMediaSpec] = _InboundMediaSpec(
@@ -4007,6 +4143,10 @@ _VIDEO_MEDIA_SPEC: Final[_InboundMediaSpec] = _InboundMediaSpec(
     # Whether a caption travelled with the clip, never the caption itself: the
     # text is the customer's words and does not belong in the log.
     log_details=lambda media, caption: f" captioned={bool(caption)}",
+    # A clip is the size this exists for: refused for what it IS, it would
+    # otherwise be downloaded and uploaded in full on every pass for the same
+    # answer.
+    records_a_final_attachment_refusal=True,
 )
 
 # How a recorded attempt is mapped back to the code that can finish it. Keyed by
@@ -4164,13 +4304,15 @@ _AUDIO_DELIVERY_RECOVERY_MIN_AGE_SEC: Final[int] = 120
 # each row costs one Chatwoot read.
 _AUDIO_DELIVERY_RECOVERY_BATCH = 20
 
-# How long an event must have been IN a worker's hands before the continuation
-# will finish a clip of it. The same number as above and for the same reason —
-# work this young may be running right now — but measured on the event's
-# `processing_started_at`, which is the only clock that separates "a worker
-# stopped in the middle of this" from "a worker reserved it and has not reached
-# it yet". `lock_next_batch` commits a whole batch at once, so the second one is
-# ordinary and the webhook's own age says nothing about it.
+# How long an event's own processing must have been under way before the
+# continuation will finish a clip of it. The same number as above and for the
+# same reason: work this young may be running right now.
+#
+# What separates "a worker stopped in the middle of this" from "a worker
+# reserved it and has not reached it yet" is not this gap but the existence of
+# `processing_started_at` at all — `lock_next_batch` commits a whole batch at
+# once and stamps only the reservation, so an unbegun event reads NULL however
+# long its reservation has been held.
 _UNSTARTED_BATCH_MIN_PROCESSING_AGE_SEC: Final[int] = 120
 
 
@@ -4566,6 +4708,11 @@ async def _forward_media_to_chatwoot(
         reply_to_provider_message_id=reply_to_provider_message_id,
         action=spec.kind,
         bind_event=bind_event,
+        # This refusal is why THIS file did not land, so it is recorded as this
+        # delivery's own verdict rather than as an unrelated operation's — which
+        # is what lets the proof of the same file, once the routing is
+        # corrected, take the event out of `failed`.
+        error_prefix=spec.error_prefix,
     )
     client_name = await _resolve_inbound_contact_name(session, destination, phone_e164=phone_e164)
 
@@ -4714,7 +4861,7 @@ async def _forward_media_to_chatwoot(
                 content=caption,
             )
         except ChatwootAttachmentError as exc:
-            if exc.final_refusal:
+            if exc.final_refusal and spec.records_a_final_attachment_refusal:
                 # Nothing was created, and nothing ever will be for these bytes:
                 # the receiving side read the whole upload and refused the FILE,
                 # not the moment. Recorded on the claim rather than released,
@@ -4988,6 +5135,13 @@ async def recover_unstarted_batch_videos(
                 event_id,
                 type(exc).__name__,
             )
+        finally:
+            # Examined, whatever came of it, so the next page starts with the
+            # candidates this one did not reach. In its own transaction and in a
+            # `finally`, because the candidate that cannot be finished is
+            # precisely the one that would otherwise hold the front of every
+            # page until its window expired.
+            await touch_event_media_recovery_checked(maker, event_id=event_id, checked_at=utcnow())
     return delivered
 
 
@@ -5065,6 +5219,15 @@ async def _continue_one_media_batch(
                     # Logged and left for the next pass. Raising would abandon
                     # the clips after this one and, for an unbound clip, would
                     # charge another message's row with a failure of its own.
+                    #
+                    # And the row keeps the verdict it had. This pass finishes
+                    # files; it does not re-judge the webhook. The delivery path
+                    # stamps its own reason on the event as it fails, and
+                    # committing that here overwrote the reason the operation
+                    # that really failed had left — a status update, a routing
+                    # refusal — so two attempts at a clip were enough to erase
+                    # why the event was failed at all.
+                    event.error = error_before
                     logger.warning(
                         "inbound_video_recovery: a clip of a stopped batch was not delivered event_id=%s detail=%s",
                         event.id,
@@ -7842,6 +8005,15 @@ async def process_one_event(
             await _process_operator_relay_event(event_id, provider)
         return
 
+    # The right to process this event, taken and committed before anything else
+    # — see `begin_event_processing`. A reservation nobody ever began can be
+    # handed back to the queue, so two worker runs may hold the same event; this
+    # is what makes exactly one of them do the work, and what stops the other
+    # from forwarding the customer's message or answering their STOP twice.
+    if not await begin_event_processing(SessionLocal, event_id=event_id, started_at=utcnow()):
+        logger.info("whatsapp_inbox: event already begun by another worker event_id=%s", event_id)
+        return
+
     # §46.4.6-7 — the refusal is made durable FIRST, in a transaction of its own.
     #
     # Before the event transaction below rather than inside it, and that order is
@@ -8067,11 +8239,15 @@ async def run_loop(
         just because a signal arrived;
       * the idle wait ends as soon as the flag is set.
 
-    This matters more here than convenience: nothing recovers ordinary inbound
-    messages or Meta status callbacks left in ``processing``. The normal claim
-    only selects ``received``, and ``recover_stale_processing_events`` is scoped
-    to Chatwoot operator-relay rows. A batch abandoned mid-flight would be
-    stranded permanently.
+    This matters more here than convenience: almost nothing recovers ordinary
+    inbound messages or Meta status callbacks left in ``processing``.
+    ``recover_stale_processing_events`` is scoped to Chatwoot operator-relay
+    rows, and the normal claim takes back exactly one other shape — a
+    reservation nobody ever BEGAN, on a Meta webhook carrying inbound video,
+    once it is far too old to belong to a live worker (see
+    :func:`lock_next_batch`). Anything a worker had already started is still
+    stranded by design: the inbound-media continuation finishes the file, and
+    re-running the webhook would answer the customer a second time.
     """
     effective_poll_sec = _resolve_poll_sec(poll_sec, settings.whatsapp_inbox_worker_poll_sec)
     logger.info(

@@ -1047,22 +1047,46 @@ class WhatsAppEvent(Base):
         nullable=True,
     )
 
-    # When a worker took this event out of the queue, which is a different
-    # question from when Meta delivered it (`received_at`) and from when it
-    # finished (`processed_at`).
+    # Two clocks, because reserving a batch and beginning one event of it are
+    # two different moments and the gap between them is unbounded.
     #
-    # It exists because `lock_next_batch` reserves a WHOLE batch in one
-    # committed transaction and then processes those events one at a time: an
-    # event can sit in `processing` for as long as its predecessors take, with
-    # nothing of its own begun yet. The age of the webhook cannot tell that
-    # apart from a delivery a stopped worker abandoned, and the inbound-media
-    # continuation has to, or it posts a clip ahead of the text it arrived
-    # with.
+    # `lock_next_batch` moves a WHOLE batch to `processing` in one committed
+    # transaction and then walks it one event at a time, so an event can sit in
+    # `processing` for as long as its predecessors take with nothing of its own
+    # begun. `processing_claimed_at` is the reservation; it says which worker
+    # run owns the event, not that anything has happened to it.
     #
-    # NULL therefore means "no worker has begun this event", which is also what
-    # every event stored before this column existed says — so a background pass
-    # scoped by it can never reach back into deliveries nobody ever handled.
+    # `processing_started_at` is written when a worker actually BEGINS this
+    # event, before any side effect of its own, and that is the clock the
+    # inbound-media continuation is scoped by: NULL means no worker has begun
+    # this event, so its clip is not abandoned — it is either next in a live
+    # worker's batch or waiting to be claimed again, and delivering it would put
+    # the file in Chatwoot ahead of the text it arrived with. Every event stored
+    # before this column existed reads NULL too, so a background pass can never
+    # reach back into deliveries nobody ever handled.
+    #
+    # It is also the right to process: a worker takes it with a conditional
+    # update, so when a reservation nobody ever began is handed back and claimed
+    # again, exactly one of the two workers does the work.
+    processing_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     processing_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    # When the inbound-media continuation last LOOKED at this webhook, whatever
+    # it concluded. The candidate query is bounded by a LIMIT, and a candidate
+    # can stay a candidate for the whole recovery window without anything ever
+    # being fetched for it — one whose clip the ingress refused, or whose file
+    # Meta keeps answering 503 for. Ordered by this column, nulls first, the
+    # ones nobody has examined yet always reach the front of the next page, so a
+    # page full of permanently stuck candidates cannot starve a deliverable clip
+    # out of its window. Neither a sort order nor a bigger LIMIT can do that:
+    # both only move the number at which it happens.
+    media_recovery_checked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )

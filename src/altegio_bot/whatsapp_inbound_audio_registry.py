@@ -677,6 +677,25 @@ async def deliveries_needing_attention(
 # a background pass — is the right answer to a webhook this old.
 _MEDIA_RECOVERY_HORIZON_HOURS = 48
 
+# A webhook that carries an inbound video at all, asked of the payload in SQL.
+#
+# Public, because the ordinary claim needs exactly this question: a reservation
+# nobody ever began is handed back only for the delivery shape the inbound-media
+# passes exist for, never for arbitrary webhooks. A video leaf with no id is
+# skipped, for the same reason it is skipped below.
+PAYLOAD_CARRIES_AN_INBOUND_VIDEO = text(
+    """
+    EXISTS (
+        SELECT 1
+        FROM jsonb_path_query(
+            whatsapp_events.payload,
+            '$.entry[*].changes[*].value.messages[*] ? (@.type == "video")'
+        ) AS video_message
+        WHERE video_message ->> 'id' IS NOT NULL
+    )
+    """
+)
+
 # A webhook that still has an inbound video NOBODY has a row for.
 #
 # Decided by the payload itself, in SQL, because the registry cannot answer the
@@ -748,9 +767,14 @@ async def events_with_inbound_video(
     * ``lock_next_batch`` reserves a whole batch in ONE committed transaction
       and then walks it one event at a time, so an event can be ``processing``,
       and the webhook it carries hours old, while nothing of its own has begun.
-      Only ``started_before`` tells that apart from an abandoned delivery, and
-      the row lock cannot: that transaction committed long ago and holds no
-      lock to collide with;
+      A clock stamped at reservation time cannot tell that apart from an
+      abandoned delivery — the worker holding the reservation may simply be
+      busy with the event before this one, for longer than any gap — and the
+      row lock cannot either: that transaction committed long ago and holds no
+      lock to collide with. NULL is what says it, because the stamp is taken
+      when a worker BEGINS this event;
+    * ``started_before`` is then about one thing only: a delivery that began may
+      still be running right now, so the youngest ones are left alone;
     * every event stored before this column existed reads NULL, so a pass
       scoped by it can never reach back and deliver a clip out of a webhook
       that was completed, for whatever reason, before inbound video existed at
@@ -767,21 +791,26 @@ async def events_with_inbound_video(
       so the candidate list cannot grow without end;
     * every video in the payload having a row at all, which is what makes the
       list drain — see :data:`_PAYLOAD_HAS_AN_UNRECORDED_VIDEO`;
-    * ``limit``, and the ORDER is oldest first, which is the other half of being
-      bounded. Newest first let a steady trickle of newer candidates hold the
-      front of a full page for ever, and a webhook can stay a candidate without
-      any clip of it ever being fetched — one whose clip the ingress refused
-      does exactly that. The oldest webhook in the window is the one closest to
-      losing its clip to the horizon, so it goes first, and a bigger ``limit``
-      would not have fixed that: it only moves the number at which the newer
-      ones fill the page.
+    * ``limit``, and the ORDER is the queue's cursor: least recently EXAMINED
+      first, the ones nobody has looked at yet ahead of all of them, and the
+      oldest webhook first among equals. That is the other half of being
+      bounded, and the part a sort by arrival could not do. A webhook can stay a
+      candidate for the whole window without any clip of it ever being fetched —
+      one whose clip the ingress refused does exactly that, and so does one
+      whose file Meta keeps answering 503 for — so with any fixed order, ``limit``
+      of them fill every page and a clip that could have been delivered waits
+      until its window expires. Oldest-first and newest-first each starve the
+      other end; a bigger ``limit`` only moves the number. The cursor
+      (:func:`touch_event_media_recovery_checked`, written for every candidate a
+      pass took) rotates them instead, so every candidate reaches the front
+      within a bounded number of passes.
 
     One honest limit: SQL cannot see the per-message ROUTE verdict, which lives
     in the receipts. A webhook carrying a clip the ingress refused therefore
     stays a candidate until the horizon passes, and each pass loads it, filters
     that clip out and does nothing — no media is ever fetched for it. Bounded,
-    oldest-first so it cannot starve anything, and cheaper than teaching this
-    query a join it would have to keep in step with the routing rules.
+    rotated so it cannot starve anything, and cheaper than teaching this query a
+    join it would have to keep in step with the routing rules.
     """
     if limit <= 0:
         return []
@@ -795,18 +824,24 @@ async def events_with_inbound_video(
                 select(WhatsAppEvent.id)
                 .where(
                     WhatsAppEvent.dedupe_key.like("wa:%"),
-                    # Begun by a worker, and long enough ago that no live worker
-                    # is still on its way to it. `status` is checked as well,
-                    # and not as a substitute: an event re-queued for the
-                    # ordinary handler keeps the timestamp of the run that was
-                    # interrupted, and it is waiting for that handler again.
-                    WhatsAppEvent.processing_started_at.is_not(None),
+                    # Begun by a worker, and long enough ago that no live
+                    # worker is still on its way to it. One comparison says
+                    # both: an event nobody has begun reads NULL, and a NULL
+                    # comparison is not TRUE, so it is excluded here without a
+                    # clause of its own. `status` is checked as well, and not as
+                    # a substitute: an event re-queued for the ordinary handler
+                    # keeps the timestamp of the run that was interrupted, and
+                    # it is waiting for that handler again.
                     WhatsAppEvent.processing_started_at < started_before,
                     WhatsAppEvent.status != "received",
                     WhatsAppEvent.received_at >= received_after,
                     _PAYLOAD_HAS_AN_UNRECORDED_VIDEO,
                 )
-                .order_by(WhatsAppEvent.received_at.asc(), WhatsAppEvent.id.asc())
+                .order_by(
+                    WhatsAppEvent.media_recovery_checked_at.asc().nullsfirst(),
+                    WhatsAppEvent.received_at.asc(),
+                    WhatsAppEvent.id.asc(),
+                )
                 .limit(limit),
                 {"installation": installation},
             )
@@ -843,6 +878,35 @@ async def touch_audio_delivery_checked(
                     WhatsAppInboundAudioDelivery.provider_message_id == wamid,
                 )
                 .values(last_checked_at=checked_at)
+            )
+
+
+async def touch_event_media_recovery_checked(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    event_id: int,
+    checked_at: datetime,
+) -> None:
+    """Move one WEBHOOK to the back of the continuation's candidate queue.
+
+    The same discipline :func:`touch_audio_delivery_checked` applies to one
+    attempt, applied to the list of candidate webhooks, and for a sharper
+    reason: a candidate here can stay a candidate for the whole recovery window
+    without anything ever being fetched for it. A webhook whose clip the ingress
+    refused does exactly that — SQL cannot see the per-message route verdict —
+    and so does one whose file Meta keeps answering 503 for. Twenty of those
+    filled every page, and the clip that could have been delivered waited until
+    its window expired.
+
+    Written for EVERY candidate a pass took, whatever came of it, and in a
+    transaction of its own: a pass that dies on one webhook must not leave the
+    queue exactly as it found it, and an examination that concluded nothing is
+    still an examination.
+    """
+    async with session_maker() as session:
+        async with session.begin():
+            await session.execute(
+                update(WhatsAppEvent).where(WhatsAppEvent.id == event_id).values(media_recovery_checked_at=checked_at)
             )
 
 
