@@ -103,9 +103,12 @@ class AudioDeliveryClaim:
 
     * ``chatwoot_message_id`` set — that attempt is SETTLED and the message is
       proven. Adopt the id and the conversation; make no request.
-    * ``chatwoot_message_id is None`` — the earlier attempt's outcome is
-      unknown. Reconcile ``conversation_id`` and, if that does not find the
-      message, leave a diagnosable state. Never post.
+    * ``refused_at`` set — the file was refused for good, and ``last_reason``
+      says why. There is nothing to reconcile: no POST was made, so reading the
+      conversation would answer "absent" and invite one.
+    * both ``None`` — the earlier attempt's outcome is unknown. Reconcile
+      ``conversation_id`` and, if that does not find the message, leave a
+      diagnosable state. Never post.
 
     ``conversation_id`` is always the conversation the ATTEMPT targeted, not the
     one this caller just resolved. Re-resolving could pick a different thread
@@ -122,6 +125,16 @@ class AudioDeliveryClaim:
     # is told the recorded attempt is an audio has not found its own delivery,
     # and must not adopt that attempt's message id.
     media_kind: str
+    # When the winning row recorded a FINAL refusal, and the reason it kept.
+    # Read on a conflict for the same purpose `chatwoot_message_id` is: to tell
+    # the caller that this file's answer is already written down, so it neither
+    # posts nor reads the conversation.
+    refused_at: datetime | None = None
+    last_reason: str | None = None
+
+    @property
+    def refused(self) -> bool:
+        return self.refused_at is not None
 
 
 @dataclass(frozen=True)
@@ -253,6 +266,8 @@ async def claim_audio_delivery(
                         WhatsAppInboundAudioDelivery.chatwoot_message_id,
                         WhatsAppInboundAudioDelivery.attempt_started_at,
                         WhatsAppInboundAudioDelivery.media_kind,
+                        WhatsAppInboundAudioDelivery.refused_at,
+                        WhatsAppInboundAudioDelivery.last_reason,
                     ).where(
                         WhatsAppInboundAudioDelivery.chatwoot_installation_id == installation,
                         WhatsAppInboundAudioDelivery.provider_message_id == wamid,
@@ -277,6 +292,8 @@ async def claim_audio_delivery(
         # caller has to be able to see that the attempt on record is about a
         # different kind of attachment than the one it is holding.
         media_kind=_media_kind_of(existing[4]),
+        refused_at=existing[5],
+        last_reason=existing[6],
     )
 
 
@@ -487,6 +504,55 @@ async def record_media_delivery_refusal(
             return inserted is not None
 
 
+async def refuse_claimed_media_delivery(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    installation_id: str | None,
+    provider_message_id: str | None,
+    reason: str,
+    refused_at: datetime,
+) -> bool:
+    """Turn an attempt THIS caller holds into a final refusal. Idempotent.
+
+    The other half of :func:`record_media_delivery_refusal`, and the difference
+    is only when the answer arrives. That one writes a refusal discovered before
+    any claim existed — a media type this project does not accept, a size over
+    the ceiling — so it inserts. This one is for a refusal discovered AFTER the
+    claim was taken: the receiving side read the whole upload and rejected the
+    file itself, which an insert could never record because the row is already
+    there.
+
+    Releasing the claim instead is what the code did, and it was wrong in a way
+    that cost the same bytes for ever: the file was fetched from Meta in full
+    and uploaded in full on every single pass, to be refused for the same
+    reason every time.
+
+    Only ever called with proof that NOTHING was created. ``chatwoot_message_id
+    IS NULL`` is therefore a guard rather than a filter — a proven delivery
+    outranks any refusal, and a row that already carries a refusal keeps its
+    ORIGINAL reason, because the first answer is the one that explains the
+    decision. Returns whether this call wrote the refusal.
+    """
+    key = _key(installation_id, provider_message_id)
+    if key is None:
+        return False
+    installation, wamid = key
+
+    async with session_maker() as session:
+        async with session.begin():
+            result = await session.execute(
+                update(WhatsAppInboundAudioDelivery)
+                .where(
+                    WhatsAppInboundAudioDelivery.chatwoot_installation_id == installation,
+                    WhatsAppInboundAudioDelivery.provider_message_id == wamid,
+                    WhatsAppInboundAudioDelivery.chatwoot_message_id.is_(None),
+                    WhatsAppInboundAudioDelivery.refused_at.is_(None),
+                )
+                .values(refused_at=refused_at, last_reason=reason[:_REASON_MAX_CHARS])
+            )
+            return bool(result.rowcount)
+
+
 async def release_audio_delivery_claim(
     session_maker: async_sessionmaker[AsyncSession],
     *,
@@ -651,7 +717,7 @@ async def events_with_inbound_video(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     installation_id: str | None,
-    received_before: datetime,
+    started_before: datetime,
     received_after: datetime,
     limit: int,
 ) -> list[int]:
@@ -665,31 +731,57 @@ async def events_with_inbound_video(
     could never see it. The same is true of ``[A delivered by an earlier
     webhook, new B]``, where the only row for A belongs to that other event.
 
-    Nor is it filtered by ``status``. A webhook whose first clip was proven is
-    moved to ``processed`` by the settle pass, and a clip that failed on a
-    transient Meta error has to survive that: filtering by ``processing`` made
-    one 503 permanent.
+    Nor is it filtered by the event's OUTCOME. A webhook whose first clip was
+    proven is moved to ``processed`` by the settle pass, and a clip that failed
+    on a transient Meta error has to survive that: filtering by ``processing``
+    made one 503 permanent.
 
-    What bounds it instead:
+    What it is scoped by instead is whether a worker has BEGUN the event, and
+    how long ago — ``processing_started_at``, not the age of the webhook. That
+    distinction is the whole guard, and the age of the webhook could not make
+    it:
+
+    * an event still in ``received`` has not been claimed by any worker. Its
+      clip is not abandoned, it is simply next, and delivering it here would put
+      the file in Chatwoot ahead of the text it arrived with — and ahead of the
+      message that clip quotes. NULL excludes it;
+    * ``lock_next_batch`` reserves a whole batch in ONE committed transaction
+      and then walks it one event at a time, so an event can be ``processing``,
+      and the webhook it carries hours old, while nothing of its own has begun.
+      Only ``started_before`` tells that apart from an abandoned delivery, and
+      the row lock cannot: that transaction committed long ago and holds no
+      lock to collide with;
+    * every event stored before this column existed reads NULL, so a pass
+      scoped by it can never reach back and deliver a clip out of a webhook
+      that was completed, for whatever reason, before inbound video existed at
+      all. Raising one of those is an operator's decision.
+
+    The rest of the bounds:
 
     * the payload must actually carry an inbound video, asked in SQL so an
       event without one is never read;
     * ``dedupe_key LIKE 'wa:%'`` — Meta-origin only. A Chatwoot mirror is the
       same message arriving a second time, and an operator relay is somebody
       else's pipeline;
-    * ``received_before`` keeps the pass off a delivery that may be running
-      right now, and ``received_after`` is the horizon past which nothing is
-      continued at all, so the candidate list cannot grow without end;
+    * ``received_after`` is the horizon past which nothing is continued at all,
+      so the candidate list cannot grow without end;
     * every video in the payload having a row at all, which is what makes the
       list drain — see :data:`_PAYLOAD_HAS_AN_UNRECORDED_VIDEO`;
-    * ``limit``, newest first.
+    * ``limit``, and the ORDER is oldest first, which is the other half of being
+      bounded. Newest first let a steady trickle of newer candidates hold the
+      front of a full page for ever, and a webhook can stay a candidate without
+      any clip of it ever being fetched — one whose clip the ingress refused
+      does exactly that. The oldest webhook in the window is the one closest to
+      losing its clip to the horizon, so it goes first, and a bigger ``limit``
+      would not have fixed that: it only moves the number at which the newer
+      ones fill the page.
 
     One honest limit: SQL cannot see the per-message ROUTE verdict, which lives
     in the receipts. A webhook carrying a clip the ingress refused therefore
     stays a candidate until the horizon passes, and each pass loads it, filters
     that clip out and does nothing — no media is ever fetched for it. Bounded,
-    and cheaper than teaching this query a join it would have to keep in step
-    with the routing rules.
+    oldest-first so it cannot starve anything, and cheaper than teaching this
+    query a join it would have to keep in step with the routing rules.
     """
     if limit <= 0:
         return []
@@ -703,11 +795,18 @@ async def events_with_inbound_video(
                 select(WhatsAppEvent.id)
                 .where(
                     WhatsAppEvent.dedupe_key.like("wa:%"),
-                    WhatsAppEvent.received_at < received_before,
+                    # Begun by a worker, and long enough ago that no live worker
+                    # is still on its way to it. `status` is checked as well,
+                    # and not as a substitute: an event re-queued for the
+                    # ordinary handler keeps the timestamp of the run that was
+                    # interrupted, and it is waiting for that handler again.
+                    WhatsAppEvent.processing_started_at.is_not(None),
+                    WhatsAppEvent.processing_started_at < started_before,
+                    WhatsAppEvent.status != "received",
                     WhatsAppEvent.received_at >= received_after,
                     _PAYLOAD_HAS_AN_UNRECORDED_VIDEO,
                 )
-                .order_by(WhatsAppEvent.received_at.desc(), WhatsAppEvent.id.desc())
+                .order_by(WhatsAppEvent.received_at.asc(), WhatsAppEvent.id.asc())
                 .limit(limit),
                 {"installation": installation},
             )

@@ -472,20 +472,61 @@ _NEVER_SENT_ERRORS: tuple[type[Exception], ...] = (
 
 
 class ChatwootAttachmentError(RuntimeError):
-    """A failed attachment POST, and whether its outcome is actually known.
+    """A failed attachment POST, and what is actually known about it.
 
-    ``outcome_unknown`` is the whole point of this type, and it is a statement
-    about EVIDENCE rather than about severity.
+    Two independent questions, and the caller needs both:
 
-    A proven refusal or a failure before sending lets the caller release the
-    attempt. A 422, a 5xx, a lost reply or a success body without an id leaves
-    the attempt open for reconciliation in its original conversation.
+    ``outcome_unknown`` is a statement about EVIDENCE rather than about
+    severity. A proven refusal or a failure before sending lets the caller
+    release the attempt. A 422, a 5xx, a lost reply or a success body without an
+    id leaves the attempt open for reconciliation in its original conversation.
+
+    ``final_refusal`` says the answer will not change. It is only ever set when
+    nothing was created AND the refusal is a property of what was sent rather
+    than of the moment — the receiving side read the whole upload and rejected
+    this file. Without it such a refusal is indistinguishable from a rate limit,
+    so the same bytes are fetched from Meta and uploaded again on every pass, to
+    be refused identically every time. It is never set for an unknown outcome: a
+    file that may already be in Chatwoot has not been refused at all.
     """
 
-    def __init__(self, reason: str, *, outcome_unknown: bool) -> None:
+    def __init__(self, reason: str, *, outcome_unknown: bool, final_refusal: bool = False) -> None:
         self.reason = reason
         self.outcome_unknown = outcome_unknown
+        self.final_refusal = final_refusal and not outcome_unknown
         super().__init__(reason)
+
+
+# Refusals that are about the UPLOAD itself and will therefore be repeated
+# verbatim for the same bytes. 413 is the one Chatwoot answers for a file past
+# its own attachment ceiling, which this project's inbound limit does not
+# decide: the receiving side's limit can be lower, and only it knows.
+#
+# Everything else a 4xx can mean is deliberately absent. 401, 403 and 404 look
+# permanent and are not — a token, a scope or a conversation that is wrong today
+# can be right after a fix, and writing those down as final would drop the
+# customer's file because of a misconfiguration. 429 is the explicit opposite.
+_FINAL_ATTACHMENT_REFUSAL_STATUSES: frozenset[int] = frozenset({413})
+
+
+def _attachment_refusal_is_final(res: Any) -> bool:
+    """Whether this refusal is about the file rather than about the moment.
+
+    ``Retry-After`` overrides the status, because a server that names a time to
+    come back has said in so many words that the answer is temporary — which
+    HTTP allows even for 413. Its value is not parsed and not acted on: the
+    retry schedule here is the recovery pass's own, and all that is read from
+    the header is that the server sent one.
+    """
+    try:
+        status = int(res.status_code)
+    except (TypeError, ValueError):  # pragma: no cover - httpx always has an int
+        return False
+    if status not in _FINAL_ATTACHMENT_REFUSAL_STATUSES:
+        return False
+    headers = getattr(res, "headers", None)
+    retry_after = headers.get("retry-after") if hasattr(headers, "get") else None
+    return not (isinstance(retry_after, str) and retry_after.strip())
 
 
 def _attachments_of(message: Any) -> list[Any]:
@@ -1613,12 +1654,18 @@ class ChatwootClient:
         if res.status_code >= 400:
             # A refusal. Chatwoot did not create the message, so this is a
             # clean failure and nothing has to be reconciled.
+            final = _attachment_refusal_is_final(res)
             logger.warning(
-                "chatwoot: incoming attachment refused conversation_id=%s status=%s",
+                "chatwoot: incoming attachment refused conversation_id=%s status=%s final=%s",
                 conversation_id,
                 res.status_code,
+                final,
             )
-            raise ChatwootAttachmentError(f"http_{res.status_code}", outcome_unknown=False)
+            raise ChatwootAttachmentError(
+                f"http_{res.status_code}",
+                outcome_unknown=False,
+                final_refusal=final,
+            )
 
         try:
             payload = res.json()

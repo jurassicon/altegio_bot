@@ -1047,6 +1047,26 @@ class WhatsAppEvent(Base):
         nullable=True,
     )
 
+    # When a worker took this event out of the queue, which is a different
+    # question from when Meta delivered it (`received_at`) and from when it
+    # finished (`processed_at`).
+    #
+    # It exists because `lock_next_batch` reserves a WHOLE batch in one
+    # committed transaction and then processes those events one at a time: an
+    # event can sit in `processing` for as long as its predecessors take, with
+    # nothing of its own begun yet. The age of the webhook cannot tell that
+    # apart from a delivery a stopped worker abandoned, and the inbound-media
+    # continuation has to, or it posts a clip ahead of the text it arrived
+    # with.
+    #
+    # NULL therefore means "no worker has begun this event", which is also what
+    # every event stored before this column existed says — so a background pass
+    # scoped by it can never reach back into deliveries nobody ever handled.
+    processing_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     status: Mapped[str] = mapped_column(
         String(32),
         default="received",
