@@ -27,6 +27,13 @@ def run_revision_chain() -> None:
         # A refused downgrade rolls back before taking inbox locks. Concurrent
         # index builds in the forward migration keep their own commit boundary.
         opts = context.get_context().opts
+        # A column of the inbox table is the same hazard as its index: the
+        # ALTER holds its lock until the whole chain commits, so a revision
+        # that runs it in place stops webhook ingress for as long as some
+        # later voucher DDL waits on its own reader. Such revisions register
+        # the statement here instead, and it runs once everything else is done.
+        for statement in opts.get("pending_whatsapp_table_ddl", ()):
+            context.execute(statement)
         pending = opts.get("pending_whatsapp_index_ddl", ())
         # An interrupted concurrent build may have left its index behind
         # without stamping its revision. Drop it before its expression function.

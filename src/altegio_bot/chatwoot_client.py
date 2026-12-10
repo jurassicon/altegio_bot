@@ -16,9 +16,9 @@ import json
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -47,8 +47,12 @@ _OUTGOING_MESSAGE_TYPES: frozenset[object] = frozenset({1, "outgoing"})
 _INCOMING_MESSAGE_TYPES: frozenset[object] = frozenset({0, "incoming"})
 
 # An attachment's `file_type`, in both shapes the Chatwoot API has used: the
-# serializer's string and the raw enum ordinal.
+# serializer's string and the raw enum ordinal. The ordinals are Chatwoot's own
+# `Attachment` enum (image: 0, audio: 1, video: 2, file: 3, ...), so a video
+# attachment and an audio one are told apart by a value Chatwoot assigns, never
+# by the file name or the MIME type we happened to upload.
 _AUDIO_ATTACHMENT_FILE_TYPES: frozenset[object] = frozenset({1, "audio"})
+_VIDEO_ATTACHMENT_FILE_TYPES: frozenset[object] = frozenset({2, "video"})
 
 # Bounds for the inbound-attachment reconciliation scan. Smaller than the mirror
 # note budget on purpose: it answers "did MY last POST land?", and the message it
@@ -404,8 +408,14 @@ def _mirror_note_message_id(
     return _message_id(message)
 
 
+class _IncomingMediaMatcher(Protocol):
+    """The per-type test one reconciliation scan applies to every message."""
+
+    def __call__(self, message: Any, *, conversation_id: int, source_id: str) -> int | None: ...
+
+
 @dataclass(frozen=True)
-class IncomingAudioLookup:
+class IncomingMediaLookup:
     """What one bounded reconciliation scan FOUND about an inbound wamid.
 
     ``message_id`` is the only load-bearing field. Set, the message exists in
@@ -435,6 +445,12 @@ class IncomingAudioLookup:
     reason: str
 
 
+# The same answer shape for every inbound media type, kept under its original
+# name as well. The scan differs between audio and video only in WHICH
+# attachment `file_type` counts as a match, never in what an answer means.
+IncomingAudioLookup = IncomingMediaLookup
+
+
 # Transport failures that prove the attachment POST never left this process.
 #
 # `ConnectError` and `ConnectTimeout`: no connection to Chatwoot was ever
@@ -456,20 +472,61 @@ _NEVER_SENT_ERRORS: tuple[type[Exception], ...] = (
 
 
 class ChatwootAttachmentError(RuntimeError):
-    """A failed attachment POST, and whether its outcome is actually known.
+    """A failed attachment POST, and what is actually known about it.
 
-    ``outcome_unknown`` is the whole point of this type, and it is a statement
-    about EVIDENCE rather than about severity.
+    Two independent questions, and the caller needs both:
 
-    A proven refusal or a failure before sending lets the caller release the
-    attempt. A 422, a 5xx, a lost reply or a success body without an id leaves
-    the attempt open for reconciliation in its original conversation.
+    ``outcome_unknown`` is a statement about EVIDENCE rather than about
+    severity. A proven refusal or a failure before sending lets the caller
+    release the attempt. A 422, a 5xx, a lost reply or a success body without an
+    id leaves the attempt open for reconciliation in its original conversation.
+
+    ``final_refusal`` says the answer will not change. It is only ever set when
+    nothing was created AND the refusal is a property of what was sent rather
+    than of the moment — the receiving side read the whole upload and rejected
+    this file. Without it such a refusal is indistinguishable from a rate limit,
+    so the same bytes are fetched from Meta and uploaded again on every pass, to
+    be refused identically every time. It is never set for an unknown outcome: a
+    file that may already be in Chatwoot has not been refused at all.
     """
 
-    def __init__(self, reason: str, *, outcome_unknown: bool) -> None:
+    def __init__(self, reason: str, *, outcome_unknown: bool, final_refusal: bool = False) -> None:
         self.reason = reason
         self.outcome_unknown = outcome_unknown
+        self.final_refusal = final_refusal and not outcome_unknown
         super().__init__(reason)
+
+
+# Refusals that are about the UPLOAD itself and will therefore be repeated
+# verbatim for the same bytes. 413 is the one Chatwoot answers for a file past
+# its own attachment ceiling, which this project's inbound limit does not
+# decide: the receiving side's limit can be lower, and only it knows.
+#
+# Everything else a 4xx can mean is deliberately absent. 401, 403 and 404 look
+# permanent and are not — a token, a scope or a conversation that is wrong today
+# can be right after a fix, and writing those down as final would drop the
+# customer's file because of a misconfiguration. 429 is the explicit opposite.
+_FINAL_ATTACHMENT_REFUSAL_STATUSES: frozenset[int] = frozenset({413})
+
+
+def _attachment_refusal_is_final(res: Any) -> bool:
+    """Whether this refusal is about the file rather than about the moment.
+
+    ``Retry-After`` overrides the status, because a server that names a time to
+    come back has said in so many words that the answer is temporary — which
+    HTTP allows even for 413. Its value is not parsed and not acted on: the
+    retry schedule here is the recovery pass's own, and all that is read from
+    the header is that the server sent one.
+    """
+    try:
+        status = int(res.status_code)
+    except (TypeError, ValueError):  # pragma: no cover - httpx always has an int
+        return False
+    if status not in _FINAL_ATTACHMENT_REFUSAL_STATUSES:
+        return False
+    headers = getattr(res, "headers", None)
+    retry_after = headers.get("retry-after") if hasattr(headers, "get") else None
+    return not (isinstance(retry_after, str) and retry_after.strip())
 
 
 def _attachments_of(message: Any) -> list[Any]:
@@ -479,21 +536,32 @@ def _attachments_of(message: Any) -> list[Any]:
     return attachments if isinstance(attachments, list) else []
 
 
-def _has_audio_attachment(message: Any) -> bool:
-    """Whether *message* carries at least one audio attachment."""
+def _has_attachment_of_type(message: Any, file_types: frozenset[object]) -> bool:
+    """Whether *message* carries at least one attachment of one of *file_types*."""
     return any(
-        isinstance(attachment, dict) and attachment.get("file_type") in _AUDIO_ATTACHMENT_FILE_TYPES
+        isinstance(attachment, dict) and attachment.get("file_type") in file_types
         for attachment in _attachments_of(message)
     )
 
 
-def _incoming_audio_message_id(
+def _has_audio_attachment(message: Any) -> bool:
+    """Whether *message* carries at least one audio attachment."""
+    return _has_attachment_of_type(message, _AUDIO_ATTACHMENT_FILE_TYPES)
+
+
+def _has_video_attachment(message: Any) -> bool:
+    """Whether *message* carries at least one video attachment."""
+    return _has_attachment_of_type(message, _VIDEO_ATTACHMENT_FILE_TYPES)
+
+
+def _incoming_media_message_id(
     message: Any,
     *,
     conversation_id: int,
     source_id: str,
+    has_attachment: Callable[[Any], bool],
 ) -> int | None:
-    """The id of *message* when it is OUR inbound audio, else ``None``.
+    """The id of *message* when it is OUR inbound media of this type, else ``None``.
 
     Every condition has to hold at once, and none of them is a heuristic:
 
@@ -509,8 +577,13 @@ def _incoming_audio_message_id(
     * ``source_id`` equals the Meta wamid EXACTLY. ``source_id`` is what makes
       the match possible, but on an API inbox it is not enforced to be unique,
       which is why it is one condition here rather than the whole test;
-    * the message actually carries an audio attachment, so a text message that
-      happens to share the ``source_id`` is not mistaken for the recording;
+    * the message actually carries an attachment of the EXPECTED type, so a
+      text message that happens to share the ``source_id`` is not mistaken for
+      the file — and neither is an attachment of the other media type. The type
+      is part of the test rather than a detail, because the reconciliation's
+      whole job is to say whether THIS delivery landed: a video attempt that
+      found an audio message under the same ``source_id`` has not been proven,
+      and adopting that id would leave the video undelivered and unnoticed;
     * the id is a positive integer, because an unusable id is not an answer.
 
     Nothing is matched by body text, position, ``created_at`` or time proximity.
@@ -525,9 +598,44 @@ def _incoming_audio_message_id(
         return None
     if not isinstance(message.get("source_id"), str) or message.get("source_id") != source_id:
         return None
-    if not _has_audio_attachment(message):
+    if not has_attachment(message):
         return None
     return _message_id(message)
+
+
+def _incoming_audio_message_id(
+    message: Any,
+    *,
+    conversation_id: int,
+    source_id: str,
+) -> int | None:
+    """:func:`_incoming_media_message_id` for an inbound AUDIO attachment.
+
+    The predicate is resolved from the module at call time, so each media
+    type's attachment test stays one named, independently checkable function
+    rather than a set captured inside a shared matcher.
+    """
+    return _incoming_media_message_id(
+        message,
+        conversation_id=conversation_id,
+        source_id=source_id,
+        has_attachment=_has_audio_attachment,
+    )
+
+
+def _incoming_video_message_id(
+    message: Any,
+    *,
+    conversation_id: int,
+    source_id: str,
+) -> int | None:
+    """:func:`_incoming_media_message_id` for an inbound VIDEO attachment."""
+    return _incoming_media_message_id(
+        message,
+        conversation_id=conversation_id,
+        source_id=source_id,
+        has_attachment=_has_video_attachment,
+    )
 
 
 def _log_and_raise(res: httpx.Response, ctx: str) -> None:
@@ -1475,7 +1583,14 @@ class ChatwootClient:
         ``source_id`` is the Meta wamid. It is what makes a later
         reconciliation possible, and it is NOT relied upon as a uniqueness
         constraint — an API inbox does not enforce one, so the duplicate
-        question is answered by :meth:`find_incoming_audio_message`.
+        question is answered by :meth:`find_incoming_audio_message` or
+        :meth:`find_incoming_video_message`, whichever matches the type that
+        was uploaded.
+
+        ``content`` is the operator-visible text of the SAME message, which is
+        how a WhatsApp caption arrives next to its file instead of as a second
+        message. It is omitted entirely when empty rather than sent as ``""``,
+        so an uncaptioned attachment is not given a blank body.
 
         Raises :class:`ChatwootAttachmentError`, which states whether the
         outcome is actually known. The response body is never logged: it echoes
@@ -1539,12 +1654,18 @@ class ChatwootClient:
         if res.status_code >= 400:
             # A refusal. Chatwoot did not create the message, so this is a
             # clean failure and nothing has to be reconciled.
+            final = _attachment_refusal_is_final(res)
             logger.warning(
-                "chatwoot: incoming attachment refused conversation_id=%s status=%s",
+                "chatwoot: incoming attachment refused conversation_id=%s status=%s final=%s",
                 conversation_id,
                 res.status_code,
+                final,
             )
-            raise ChatwootAttachmentError(f"http_{res.status_code}", outcome_unknown=False)
+            raise ChatwootAttachmentError(
+                f"http_{res.status_code}",
+                outcome_unknown=False,
+                final_refusal=final,
+            )
 
         try:
             payload = res.json()
@@ -1561,8 +1682,8 @@ class ChatwootClient:
         self,
         conversation_id: int,
         source_id: str,
-    ) -> IncomingAudioLookup:
-        """Has an inbound audio with this ``source_id`` already landed here?
+    ) -> IncomingMediaLookup:
+        """Has an inbound AUDIO with this ``source_id`` already landed here?
 
         The reconciliation that makes an attachment POST safe to repeat — or,
         more precisely, the one that makes a blind repeat unnecessary. It is
@@ -1581,39 +1702,84 @@ class ChatwootClient:
         result with its own reason code, and the caller is required to treat
         that differently from a proven absence.
         """
+        return await self._find_incoming_media_message(
+            conversation_id,
+            source_id,
+            match=_incoming_audio_message_id,
+            scan_label="inbound audio",
+        )
+
+    async def find_incoming_video_message(
+        self,
+        conversation_id: int,
+        source_id: str,
+    ) -> IncomingMediaLookup:
+        """Has an inbound VIDEO with this ``source_id`` already landed here?
+
+        The audio reconciliation, asked about a video attachment, and bounded
+        the same way for the same reason. The attachment type is part of the
+        question rather than a detail of it: a conversation can hold a customer
+        recording and a customer clip, and only a message whose attachment is a
+        VIDEO proves that THIS delivery landed.
+
+        Never returns a guess, exactly like the audio scan: every failure mode
+        comes back inconclusive with its own reason code, and the caller must
+        treat that differently from a proven absence.
+        """
+        return await self._find_incoming_media_message(
+            conversation_id,
+            source_id,
+            match=_incoming_video_message_id,
+            scan_label="inbound video",
+        )
+
+    async def _find_incoming_media_message(
+        self,
+        conversation_id: int,
+        source_id: str,
+        *,
+        match: _IncomingMediaMatcher,
+        scan_label: str,
+    ) -> IncomingMediaLookup:
+        """One bounded reconciliation scan. See the two callers above."""
         deadline = _monotonic() + _INBOUND_ATTACHMENT_TOTAL_DEADLINE_SEC
         try:
             async with asyncio.timeout(_INBOUND_ATTACHMENT_TOTAL_DEADLINE_SEC):
-                return await self._scan_for_incoming_audio(
+                return await self._scan_for_incoming_media(
                     conversation_id,
                     source_id,
                     deadline=deadline,
+                    match=match,
+                    scan_label=scan_label,
                 )
         except TimeoutError:
-            return IncomingAudioLookup(message_id=None, conclusive=False, reason="deadline_cancelled")
+            return IncomingMediaLookup(message_id=None, conclusive=False, reason="deadline_cancelled")
 
-    async def _scan_for_incoming_audio(
+    async def _scan_for_incoming_media(
         self,
         conversation_id: int,
         source_id: str,
         *,
         deadline: float,
-    ) -> IncomingAudioLookup:
-        """Walk the conversation for one inbound audio. See the caller."""
+        match: _IncomingMediaMatcher,
+        scan_label: str,
+    ) -> IncomingMediaLookup:
+        """Walk the conversation for one inbound attachment. See the caller."""
         matches: set[int] = set()
         cursor: int | None = None
         pages = 0
         scanned = 0
 
-        def inconclusive(reason: str) -> IncomingAudioLookup:
+        def inconclusive(reason: str) -> IncomingMediaLookup:
             logger.debug(
-                "chatwoot: inbound audio lookup inconclusive conversation_id=%s reason=%s pages=%s messages=%s",
+                "chatwoot: %s lookup inconclusive conversation_id=%s reason=%s pages=%s messages=%s",
+                scan_label,
                 conversation_id,
                 reason,
                 pages,
                 scanned,
             )
-            return IncomingAudioLookup(message_id=None, conclusive=False, reason=reason)
+            return IncomingMediaLookup(message_id=None, conclusive=False, reason=reason)
 
         while True:
             remaining = deadline - _monotonic()
@@ -1624,7 +1790,7 @@ class ChatwootClient:
                 conversation_id,
                 before=cursor,
                 timeout=min(_MIRROR_NOTE_PAGE_TIMEOUT_SEC, remaining),
-                scan_label="inbound audio",
+                scan_label=scan_label,
             )
 
             # Re-checked after the await and before the page is read, for the
@@ -1640,7 +1806,7 @@ class ChatwootClient:
             pages += 1
             scanned += len(page)
             for message in page:
-                candidate = _incoming_audio_message_id(
+                candidate = match(
                     message,
                     conversation_id=conversation_id,
                     source_id=source_id,
@@ -1655,11 +1821,12 @@ class ChatwootClient:
                 return inconclusive("ambiguous_matches")
             if matches:
                 logger.info(
-                    "chatwoot: inbound audio already present conversation_id=%s pages=%s",
+                    "chatwoot: %s already present conversation_id=%s pages=%s",
+                    scan_label,
                     conversation_id,
                     pages,
                 )
-                return IncomingAudioLookup(
+                return IncomingMediaLookup(
                     message_id=next(iter(matches)),
                     conclusive=True,
                     reason="found",
@@ -1669,7 +1836,7 @@ class ChatwootClient:
                 # A short or empty page proves the walked history ends here,
                 # and the message is not in it. This is the one outcome that
                 # licenses a POST.
-                return IncomingAudioLookup(message_id=None, conclusive=True, reason="absent")
+                return IncomingMediaLookup(message_id=None, conclusive=True, reason="absent")
 
             if pages >= _INBOUND_ATTACHMENT_MAX_PAGES:
                 return inconclusive("page_budget_exhausted")

@@ -288,6 +288,17 @@ class _WAFakeSessionResult:
     def scalar_one_or_none(self) -> _FakeWAEvent:
         return _FakeWAEvent()
 
+    def first(self) -> tuple[int]:
+        """The row a conditional UPDATE returns to the worker that won it.
+
+        ``process_one_event`` takes the right to process this event before it
+        does anything else, and the double has to be able to GRANT it: nobody
+        else is holding this event here, so the honest answer is "yours". A
+        ``None`` would make the perf log unreachable and quietly stop these
+        tests from covering what they are for.
+        """
+        return (_FakeWAEvent().id,)
+
 
 class _WAFakeScalars:
     """An empty scalars result.
@@ -369,6 +380,10 @@ def test_wa_inbox_perf_chatwoot_origin(
     class _CWResult:
         def scalar_one_or_none(self) -> _CWEvent:
             return _CWEvent()
+
+        def first(self) -> tuple[int]:
+            """Grant the right to process, as the real UPDATE does here."""
+            return (_CWEvent().id,)
 
     class _CWSession:
         def begin(self) -> _BeginCM:

@@ -9,7 +9,7 @@ impossible, and ``SELECT ... FOR UPDATE`` serialising a stage transition.
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -556,7 +556,10 @@ def _row(**changes: Any) -> EasyWeekVoucherCanaryLedger:
         {"customer_fingerprint": "short"},
         {"template_config_digest": "short"},
         # An inverted reconciliation window.
-        {"create_window_start": utcnow() + timedelta(hours=2)},
+        {
+            "create_window_start": datetime(2026, 1, 2, tzinfo=UTC),
+            "create_window_end": datetime(2026, 1, 1, tzinfo=UTC),
+        },
     ],
 )
 async def test_an_impossible_row_is_impossible(session_maker, changes) -> None:

@@ -1047,6 +1047,50 @@ class WhatsAppEvent(Base):
         nullable=True,
     )
 
+    # Two clocks, because reserving a batch and beginning one event of it are
+    # two different moments and the gap between them is unbounded.
+    #
+    # `lock_next_batch` moves a WHOLE batch to `processing` in one committed
+    # transaction and then walks it one event at a time, so an event can sit in
+    # `processing` for as long as its predecessors take with nothing of its own
+    # begun. `processing_claimed_at` is the reservation; it says which worker
+    # run owns the event, not that anything has happened to it.
+    #
+    # `processing_started_at` is written when a worker actually BEGINS this
+    # event, before any side effect of its own, and that is the clock the
+    # inbound-media continuation is scoped by: NULL means no worker has begun
+    # this event, so its clip is not abandoned — it is either next in a live
+    # worker's batch or waiting to be claimed again, and delivering it would put
+    # the file in Chatwoot ahead of the text it arrived with. Every event stored
+    # before this column existed reads NULL too, so a background pass can never
+    # reach back into deliveries nobody ever handled.
+    #
+    # It is also the right to process: a worker takes it with a conditional
+    # update, so when a reservation nobody ever began is handed back and claimed
+    # again, exactly one of the two workers does the work.
+    processing_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    processing_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    # When the inbound-media continuation last LOOKED at this webhook, whatever
+    # it concluded. The candidate query is bounded by a LIMIT, and a candidate
+    # can stay a candidate for the whole recovery window without anything ever
+    # being fetched for it — one whose clip the ingress refused, or whose file
+    # Meta keeps answering 503 for. Ordered by this column, nulls first, the
+    # ones nobody has examined yet always reach the front of the next page, so a
+    # page full of permanently stuck candidates cannot starve a deliverable clip
+    # out of its window. Neither a sort order nor a bigger LIMIT can do that:
+    # both only move the number at which it happens.
+    media_recovery_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     status: Mapped[str] = mapped_column(
         String(32),
         default="received",
@@ -5515,7 +5559,17 @@ class ChatwootOutboundMirror(Base):
 
 
 class WhatsAppInboundAudioDelivery(Base):
-    """The single right to create ONE inbound audio message in Chatwoot.
+    """The single right to create ONE inbound media message in Chatwoot.
+
+    Audio and video both, under the table's original name
+    ----------------------------------------------------
+    A wamid names one Meta message, and that message is either a recording or a
+    clip — never both — so ``(installation, wamid)`` is already the right
+    uniqueness scope for every inbound media type. A second table keyed the same
+    way would duplicate the constraints, the indexes and the recovery queue
+    without protecting anything this one does not, so ``media_kind`` names the
+    type instead and the table keeps the name it shipped with. Renaming it would
+    cost a data migration and buy nothing the column does not already give.
 
     Why this exists at all
     ----------------------
@@ -5581,6 +5635,16 @@ class WhatsAppInboundAudioDelivery(Base):
         # A conversation had to be chosen before the attempt could start; a
         # claim that named none could not be reconciled against anything.
         CheckConstraint("chatwoot_conversation_id > 0", name="ck_wa_inbound_audio_delivery_conversation_id"),
+        # The attachment type a reconciliation of this attempt must look for.
+        # Constrained in the database and not only in Python, because the whole
+        # value of the column is that a recovery pass years later can trust it:
+        # an unconstrained free-text kind could be written by a future caller
+        # and then match no lookup at all, leaving the attempt permanently
+        # unprovable while still occupying the claim.
+        CheckConstraint(
+            "media_kind IN ('audio', 'video')",
+            name="ck_wa_inbound_audio_delivery_media_kind",
+        ),
         CheckConstraint(
             "chatwoot_message_id IS NULL OR chatwoot_message_id > 0",
             name="ck_wa_inbound_audio_delivery_message_id",
@@ -5590,6 +5654,12 @@ class WhatsAppInboundAudioDelivery(Base):
         CheckConstraint(
             "(chatwoot_message_id IS NULL) = (settled_at IS NULL)",
             name="ck_wa_inbound_audio_delivery_settled_paired",
+        ),
+        # A row cannot be both proven and refused: those are answers to the same
+        # question and holding both would make every reader pick one.
+        CheckConstraint(
+            "chatwoot_message_id IS NULL OR refused_at IS NULL",
+            name="ck_wa_inbound_audio_delivery_refused_exclusive",
         ),
         # The recovery pass asks exactly this question: which attempts were
         # begun and never settled?
@@ -5622,6 +5692,45 @@ class WhatsAppInboundAudioDelivery(Base):
     # The exact Meta wamid of the inbound audio message.
     provider_message_id: Mapped[str] = mapped_column(String(128), nullable=False)
 
+    # Whether THIS attempt is the one the linked ``whatsapp_events`` row
+    # represents, and may therefore write its Chatwoot ids onto it.
+    #
+    # One webhook can carry several messages; the event row has a single
+    # ``whatsapp_message_id`` and a single ``chatwoot_message_id``, so only one
+    # delivery can be recorded there. Every attempt still records
+    # ``whatsapp_event_id``, because that is how a wamid is tied back to the
+    # sender that sent it — the event's payload — which the reply-context
+    # lookups verify before they will quote an attachment. What `binds_event`
+    # decides is narrower: whether the recovery pass may reconcile the event
+    # against this attempt. Without it, two attempts from one delivery would
+    # both try to write that row and the second would be refused as a conflict
+    # for ever.
+    #
+    # NOT NULL, server default TRUE: every row that predates the column is an
+    # attempt that did own its event, and an older worker that omits the column
+    # can only be delivering one message per event.
+    binds_event: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("true"),
+    )
+
+    # Which inbound media type this attempt uploaded: `audio` or `video`.
+    #
+    # NOT NULL with a server default of `audio`, and both halves of that are
+    # deliberate. The default backfills every row written before this column
+    # existed, which is correct rather than convenient — until video was
+    # delivered at all, this table could only hold audio attempts. It also stays
+    # on the column permanently, so an older worker still running during a
+    # rolling deploy writes a correct value instead of violating NOT NULL: the
+    # only inserts that omit the column are the ones from code that can only
+    # deliver audio.
+    media_kind: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        server_default="audio",
+    )
+
     # The conversation the attempt targeted, frozen when the claim was taken.
     # A reconciliation must look in the ORIGINAL conversation: re-resolving one
     # later could pick a different thread and find nothing.
@@ -5645,6 +5754,23 @@ class WhatsAppInboundAudioDelivery(Base):
     # A stable technical reason code for the last unsettled outcome, for ops.
     # Never a token, a URL, a phone number or any message content.
     last_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # When this file was refused for good, and therefore the third and last
+    # thing a row can say about an attempt.
+    #
+    # The other two are ``chatwoot_message_id`` set — delivered, proven — and
+    # both NULL, which means a POST may have happened and nobody knows: the
+    # reconciliation owns that one and must run before any repeat. A refusal is
+    # neither. It is written when the file CANNOT be delivered as a property of
+    # itself rather than of the moment — a media type this project does not
+    # accept, a size over the ceiling, a payload with no media id — so retrying
+    # would spend a Meta request every recovery pass to get the same answer.
+    #
+    # Deliberately NOT written for a transient failure. Meta answering 503, a
+    # transport error, an expired signed link and an unresolved conversation are
+    # all moments, and a file that failed on one of them has no row at all, so
+    # the next pass picks it up and tries again.
+    refused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # The WhatsAppEvent this attempt was begun for.
     #
