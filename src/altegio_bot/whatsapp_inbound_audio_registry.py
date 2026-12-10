@@ -902,9 +902,26 @@ async def touch_event_media_recovery_checked(
     transaction of its own: a pass that dies on one webhook must not leave the
     queue exactly as it found it, and an examination that concluded nothing is
     still an examination.
+
+    And NEVER waited for. The row is taken with ``FOR UPDATE SKIP LOCKED``,
+    exactly as the pass takes it to work on, because the two decisions are one:
+    a row another transaction holds is not this pass's to examine, and a plain
+    UPDATE of it would queue behind that holder with no deadline of its own —
+    inside a pass that runs before the ordinary batch, so one held row stopped
+    every later clip and every new webhook until the holder committed. A row
+    nobody could read was not examined; it keeps its place at the front of the
+    next page, which is where an unexamined candidate belongs.
     """
     async with session_maker() as session:
         async with session.begin():
+            mine = (
+                await session.execute(
+                    select(WhatsAppEvent.id).where(WhatsAppEvent.id == event_id).with_for_update(skip_locked=True)
+                )
+            ).scalar_one_or_none()
+            if mine is None:
+                # Held by somebody else, or gone. Nothing to record either way.
+                return
             await session.execute(
                 update(WhatsAppEvent).where(WhatsAppEvent.id == event_id).values(media_recovery_checked_at=checked_at)
             )

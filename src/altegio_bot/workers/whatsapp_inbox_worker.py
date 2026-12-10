@@ -5228,6 +5228,36 @@ async def _continue_one_media_batch(
                     # refusal — so two attempts at a clip were enough to erase
                     # why the event was failed at all.
                     event.error = error_before
+                    # Unless the registry says this file is finished. A refused
+                    # row for this wamid can only have been written by the
+                    # attempt that just failed — an earlier one would have been
+                    # found above and skipped — so it is this clip's final
+                    # answer, and the event's own clip has no other way to
+                    # report it. Left as "the verdict it had", the webhook kept
+                    # a reason that was no longer true, or none at all, while
+                    # the candidate list had rightly let it go: the clip HAS a
+                    # row now, so no pass would ever look at it again.
+                    if binds_event:
+                        final = await find_audio_delivery(
+                            maker,
+                            installation_id=installation_id,
+                            provider_message_id=wamid,
+                        )
+                        if final is not None and final.refused:
+                            outcome = _refuse_media_event_row(
+                                event,
+                                wamid=wamid,
+                                reason=final.last_reason,
+                                conversation_id=final.conversation_id,
+                                error_prefix=_VIDEO_MEDIA_SPEC.error_prefix,
+                                error_before=error_before,
+                            )
+                            logger.info(
+                                "inbound_video_recovery: a file refused for good closed its event "
+                                "event_id=%s outcome=%s",
+                                event.id,
+                                outcome,
+                            )
                     logger.warning(
                         "inbound_video_recovery: a clip of a stopped batch was not delivered event_id=%s detail=%s",
                         event.id,
@@ -5592,6 +5622,59 @@ def _settle_media_event_row(
     if own_error or finished or not consistent:
         return "updated"
     return "already_consistent"
+
+
+def _refuse_media_event_row(
+    event: WhatsAppEvent,
+    *,
+    wamid: str,
+    reason: str | None,
+    conversation_id: int | None,
+    error_prefix: str,
+    error_before: str | None,
+) -> str:
+    """Make ONE already-locked event row report a CONFIRMED final refusal.
+
+    The other half of :func:`_settle_media_event_row`, and deliberately its
+    mirror: a file that can never be delivered is as much an answer about this
+    webhook as a file that was, and an event is finished either way. What is
+    written is the reason the REGISTRY recorded, with the conversation that
+    attempt named, so the row an operator reads says the same thing as the row
+    the live handler would have left had the refusal come on the first try.
+
+    What it never does:
+
+    * touch the Chatwoot message id. Nothing was created — that is what a
+      refusal means — so an empty id is the truth and the only truth here. It
+      needs no conflict check of its own either: a clip that BINDS its event
+      and still reached a POST cannot have a proven pair on that row, because
+      the forward adopts one before it fetches or sends anything;
+    * outrank somebody else's failure. An error from another operation keeps its
+      reason AND its verdict, and the event stays unfinished, because a file
+      nobody could upload says nothing about a status update that failed. Its
+      own earlier reason — a transient Meta failure at the same clip — is what
+      this replaces, and that is the point: it is the reason that is no longer
+      true.
+
+    Returns a named outcome, for the same reason the settle does: a row count
+    cannot say which of these happened.
+    """
+    own_error = isinstance(error_before, str) and error_before.startswith(error_prefix)
+    if error_before and not own_error:
+        event.error = error_before
+        return "kept_foreign_error"
+
+    detail = reason or "attachment_refused"
+    if conversation_id is not None:
+        detail = f"{detail} conversation_id={conversation_id}"
+    event.error = f"{error_prefix}{detail}"
+    if not event.whatsapp_message_id:
+        event.whatsapp_message_id = wamid
+    if event.status in _AUDIO_EVENT_UNFINISHED_STATUSES:
+        event.status = "failed"
+        if event.processed_at is None:
+            event.processed_at = utcnow()
+    return "refused"
 
 
 async def _reconcile_audio_event(
