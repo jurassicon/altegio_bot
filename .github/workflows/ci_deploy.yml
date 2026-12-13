@@ -204,7 +204,19 @@ jobs:
             src/altegio_bot/tests/test_easyweek_manual_recipient.py \
             src/altegio_bot/tests/test_easyweek_visit_counter.py \
             src/altegio_bot/tests/test_easyweek_migration_cumulative_manifest.py \
-            src/altegio_bot/tests/test_easyweek_post_booking_handover.py
+            src/altegio_bot/tests/test_easyweek_post_booking_handover.py \
+            --durations=100 \
+            --durations-min=0.25 \
+            --junitxml=pytest-results-heavy.xml
+
+      # Temporary timing profile for the December diagnostic PR.
+      - name: Upload heavy shard timing profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-profile-heavy-${{ github.sha }}-${{ github.run_attempt }}
+          path: pytest-results-heavy.xml
+          retention-days: 7
+          if-no-files-found: error
 
   required-tests-rest:
     name: Required Tests (rest shard)
@@ -306,7 +318,19 @@ jobs:
             --ignore=src/altegio_bot/tests/test_easyweek_voucher_mailing_browser.py \
             --ignore=src/altegio_bot/tests/test_easyweek_zero_visit_browser.py \
             --ignore=src/altegio_bot/tests/test_easyweek_new_mailing_browser.py \
-            --ignore=src/altegio_bot/tests/test_easyweek_voucher_mailing_durability.py
+            --ignore=src/altegio_bot/tests/test_easyweek_voucher_mailing_durability.py \
+            --durations=100 \
+            --durations-min=0.25 \
+            --junitxml=pytest-results-rest.xml
+
+      # Temporary timing profile for the December diagnostic PR.
+      - name: Upload rest shard timing profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-profile-rest-${{ github.sha }}-${{ github.run_attempt }}
+          path: pytest-results-rest.xml
+          retention-days: 7
+          if-no-files-found: error
 
   required-tests-dedicated:
     name: Required Tests (dedicated gates)

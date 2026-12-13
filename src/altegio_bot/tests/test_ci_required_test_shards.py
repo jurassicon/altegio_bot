@@ -101,10 +101,10 @@ TEST_DATABASE_NAME = "altegio_bot_test"
 
 REQUIRED_PR_JOB_IF = "github.event_name == 'pull_request' && needs.lint.result == 'success'"
 
-# Anything that would let a shard reach outside its own runner.
-FORBIDDEN_STEP_ACTIONS = ("ssh-action", "telegram", "upload-artifact")
-# Diagnostics from the closed profiling branch must not ride along.
-FORBIDDEN_PYTEST_ARGS = ("--durations", "--junitxml", "--junit-xml", "-n", "--numprocesses", "--dist")
+FORBIDDEN_STEP_ACTIONS = ("ssh-action", "telegram")
+FORBIDDEN_PYTEST_ARGS = ("--durations", "--junit", "-n", "--numprocesses", "--dist")
+# Only these two jobs collect profiles in the temporary diagnostic PR.
+TIMING_PROFILE_SHARDS = {HEAVY_JOB: "heavy", REST_JOB: "rest"}
 
 
 # ===========================================================================
@@ -430,9 +430,36 @@ def test_the_union_is_total_by_construction() -> None:
 
 def test_no_shard_narrows_the_gate_with_an_extra_selector() -> None:
     """`-k`, `--maxfail`, `--deselect` or xdist would all silently shrink a shard."""
-    for job_name in EXECUTION_JOBS:
-        for invocation in _invocations(job_name):
+    for job_name in _jobs():
+        steps = _steps(job_name)
+        invocations = _invocations(job_name)
+        uploads = [index for index, step in enumerate(steps) if "upload-artifact" in str(step.get("uses", ""))]
+        shard = TIMING_PROFILE_SHARDS.get(job_name)
+        profile_args = []
+        if shard is not None:
+            report = f"pytest-results-{shard}.xml"
+            profile_args = ["--durations=100", "--durations-min=0.25", f"--junitxml={report}"]
+            assert len(invocations) == 1
+            assert invocations[0][-len(profile_args) :] == profile_args
+            pytest_index = next(index for index, step in enumerate(steps) if _pytest_invocations(step))
+            assert uploads == [pytest_index + 1], f"{job_name} must upload immediately after pytest"
+            assert steps[uploads[0]] == {
+                "name": f"Upload {shard} shard timing profile",
+                "uses": "actions/upload-artifact@v4",
+                "with": {
+                    "name": f"pytest-profile-{shard}-" + "${{ github.sha }}-${{ github.run_attempt }}",
+                    "path": report,
+                    "retention-days": 7,
+                    "if-no-files-found": "error",
+                },
+            }, f"{job_name} must upload only its XML, using the default success condition"
+        else:
+            assert not uploads, f"{job_name} must not upload a timing profile"
+
+        for invocation in invocations:
             arguments = invocation[3:]
+            if profile_args:
+                arguments = arguments[: -len(profile_args)]
             assert "-k" not in arguments, f"{job_name} narrows by keyword"
             assert not any(argument.startswith("--deselect") for argument in arguments), f"{job_name} deselects"
             assert not any(argument.startswith("--maxfail") for argument in arguments), f"{job_name} stops early"
