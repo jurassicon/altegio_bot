@@ -34,6 +34,7 @@ from altegio_bot.tests.test_easyweek_scheduled_history_completeness import (
     _more_envelopes,
     _old_primary_inbox,
     _receipt,
+    _sent_history,
     _two_earlier_vouchers,
 )
 from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import PERMANENT, SENT, UNCERTAIN, _next
@@ -263,8 +264,7 @@ async def test_one_payload_budget_covers_the_whole_primary_failure_check(
     delivery = await _receipt(
         session_maker, monkeypatch, "delivered", message=message_id, recipient=person(2)["phone"], version=900
     )
-    for version in range(254):
-        await _receipt(session_maker, monkeypatch, "sent", message=message_id, version=version)
+    await _sent_history(session_maker, monkeypatch, message_id, 254)
     async with session_maker() as db:
         envelopes = await db.scalar(
             select(func.count())

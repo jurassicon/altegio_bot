@@ -593,10 +593,19 @@ async def test_mixed_envelopes_only_charge_each_message_for_its_own_evidence(
         companion = quiet if second_target else "wamid.unrelated"
         await _mixed_receipt(session_maker, patch, [(companion, "sent"), ("\u202f" + veto + "\x1c", "failed")], 7)
     for message in (quiet, veto):
-        for version in range(budget // 2):
-            await _mixed_receipt(
-                session_maker, monkeypatch, [(message, "sent"), ("wamid.another", "delivered")], version
-            )
+        statuses = [(message, "sent"), ("wamid.another", "delivered")]
+        template = await _mixed_receipt(session_maker, monkeypatch, statuses, 0)
+        if budget == historical_primary_failures.MAX_HISTORICAL_FACTS:
+            # Only pricing varies: every envelope reports the very same foreign delivery.
+            await _more_envelopes(session_maker, template, budget // 2 - 1, first_version=1)
+        else:
+            for version in range(1, budget // 2):
+                await _mixed_receipt(session_maker, monkeypatch, statuses, version)
+    assert await _signed_journal_counts(session_maker, quiet, veto, "wamid.another") == {
+        quiet: budget // 2 + int(second_target),
+        veto: budget // 2 + 1,
+        "wamid.another": budget,
+    }
     monkeypatch.setattr(historical_primary_failures, "MAX_HISTORICAL_FACTS", budget)
     await _next(session_maker, PERMANENT, ui_client, monkeypatch)
 
