@@ -10,9 +10,9 @@ from sqlalchemy.engine import Engine
 
 from altegio_bot.campaigns.easyweek_voucher_followup import callbacks, historical_primary_failures, scheduled_dispatch
 from altegio_bot.models import whatsapp_status_keys_v1 as keys
+from altegio_bot.models.models import INBOUND_AUTHENTICITY_UNVERIFIED, WhatsAppEvent
 from altegio_bot.models.models import EasyWeekVoucherFollowupCallback as Callback
 from altegio_bot.models.models import EasyWeekVoucherFollowupSend as Send
-from altegio_bot.models.models import WhatsAppEvent
 from altegio_bot.tests.easyweek_voucher_followup_fixtures import (
     NOW,
     PERIOD_END,
@@ -36,6 +36,7 @@ from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import (
 from altegio_bot.tests.test_easyweek_scheduled_status_backlog import payload
 from altegio_bot.tests.test_easyweek_voucher_followup_send import _ready, _run
 from altegio_bot.tests.test_whatsapp_consent_ledger import CaptureProvider, _ingest, _process
+from altegio_bot.webhooks.whatsapp import _payload_dedupe_key
 
 
 async def _receipt(db, patch, kind, *, message=MESSAGE, **fields):
@@ -97,7 +98,7 @@ async def _more_projections(db, table, message, count):
         )
 
 
-async def _more_envelopes(db, template, count):
+async def _more_envelopes(db, template, count, *, first_version=None):
     """A retained signed journal as deep as the lookup's own limit.
 
     One envelope the ingress verified, copied under its own dedupe keys: these
@@ -114,12 +115,86 @@ async def _more_envelopes(db, template, count):
         }
         for index in range(count):
             envelope = deepcopy(row.payload)
+            copy_key = f"copy-{template}-{index}"
+            version = copy_key if first_version is None else first_version + index
             for change in envelope["entry"][0]["changes"]:
                 statuses = change["value"]["statuses"]
                 # A webhook's statuses need not be a list for this to copy it.
                 for record in statuses if isinstance(statuses, list) else [statuses]:
-                    record["pricing"] = {"envelope_version": f"copy-{template}-{index}"}
-            session.add(WhatsAppEvent(**fields, dedupe_key=f"copy-{template}-{index}", payload=envelope))
+                    record["pricing"] = {"envelope_version": version}
+            dedupe_key = copy_key if first_version is None else _payload_dedupe_key(envelope)
+            session.add(WhatsAppEvent(**fields, dedupe_key=dedupe_key, payload=envelope))
+
+
+async def _sent_history(db, patch, message, count):
+    # This message's real "sent" receipt establishes the signed journal entry.
+    # Its repeats contribute only distinct envelopes to the lookup budget.
+    template = await _receipt(db, patch, "sent", message=message, version=0)
+    await _more_envelopes(db, template, count - 1, first_version=1)
+
+
+async def _older_unsigned_failures(db, patch, message, code, count):
+    """Keep each old failure paired with its own processed unsigned webhook."""
+    first_at = NOW - timedelta(seconds=1)
+    template_id = await _receipt(db, patch, "failed", message=message, signed=False, code=code, at=first_at, version=0)
+    async with db.begin() as session:
+        template = await session.get(WhatsAppEvent, template_id)
+        fact = (await session.scalars(select(Callback).where(Callback.whatsapp_event_id == template_id))).one()
+        assert template.status == "processed" and template.inbound_authenticity == INBOUND_AUTHENTICITY_UNVERIFIED
+        assert fact.event_at == first_at and fact.authenticity == INBOUND_AUTHENTICITY_UNVERIFIED
+        event_fields = {
+            column.name: getattr(template, column.name)
+            for column in WhatsAppEvent.__table__.columns
+            if column.name not in {"id", "dedupe_key", "payload"}
+        }
+        fact_fields = {
+            column.name: getattr(fact, column.name)
+            for column in Callback.__table__.columns
+            if column.name not in {"id", "fact_key", "event_at", "whatsapp_event_id", "created_at"}
+        }
+        copies = []
+        for index in range(1, count):
+            event_at = first_at - timedelta(seconds=index)
+            envelope = deepcopy(template.payload)
+            status = envelope["entry"][0]["changes"][0]["value"]["statuses"][0]
+            status["timestamp"] = str(int(event_at.timestamp()))
+            status["pricing"]["envelope_version"] = index
+            source = WhatsAppEvent(**event_fields, dedupe_key=_payload_dedupe_key(envelope), payload=envelope)
+            copies.append((source, event_at))
+        session.add_all(source for source, _ in copies)
+        await session.flush()
+        session.add_all(
+            Callback(
+                **fact_fields,
+                fact_key=callbacks._fact_key(
+                    (
+                        fact.kind,
+                        message,
+                        fact.observed_sender_digest or "none",
+                        fact.observed_recipient_digest or "none",
+                        event_at.isoformat(),
+                        str(code),
+                    )
+                ),
+                event_at=event_at,
+                whatsapp_event_id=source.id,
+            )
+            for source, event_at in copies
+        )
+
+
+async def _signed_journal_counts(db, *messages):
+    async with db() as session:
+        rows = await session.execute(
+            text(
+                "SELECT m, (SELECT count(*) FROM whatsapp_events WHERE "
+                + keys.SIGNED_PROCESSED
+                + " AND wa_status_id_keys_v1(payload) && ARRAY[md5(m)]) "
+                "FROM unnest(CAST(:ids AS text[])) AS m"
+            ),
+            {"ids": list(messages)},
+        )
+        return dict(rows.all())
 
 
 @pytest.mark.parametrize(
@@ -282,10 +357,10 @@ async def test_related_journal_limit_preserves_only_an_independent_veto(
             await _receipt(
                 session_maker, patch, "read", signed=signed, at=NOW - timedelta(seconds=1), version=int(signed)
             )
-    for version in range(envelopes - 2):
-        await _receipt(session_maker, monkeypatch, "sent", version=version)
+    await _sent_history(session_maker, monkeypatch, MESSAGE, envelopes - 2)
     if independent_veto:
         await _receipt(session_maker, monkeypatch, "failed", message=other_message, code=131026)
+    assert await _signed_journal_counts(session_maker, MESSAGE) == {MESSAGE: envelopes}
     await _next(session_maker, expected, ui_client, monkeypatch)
 
 
@@ -365,10 +440,9 @@ async def test_each_independently_readable_history_keeps_its_own_veto(
         for message in messages:
             await _receipt(session_maker, patch, "failed", message=message, signed=False, code=131026)
         await _receipt(session_maker, patch, "failed", message=veto, code=131026, version=2)
-    for version in range(veto_events - 1):
-        await _receipt(session_maker, monkeypatch, "sent", message=veto, version=version)
-    for version in range(128):
-        await _receipt(session_maker, monkeypatch, "sent", message=quiet, version=version)
+    await _sent_history(session_maker, monkeypatch, veto, veto_events - 1)
+    await _sent_history(session_maker, monkeypatch, quiet, 128)
+    assert await _signed_journal_counts(session_maker, veto, quiet) == {veto: veto_events, quiet: 128}
     await _next(session_maker, expected, ui_client, monkeypatch)
 
 
@@ -648,17 +722,7 @@ async def test_the_readable_history_of_a_provable_veto_is_chosen_whichever_id_it
         _pre_upgrade_inbox(patch)
         if records == "projection":
             for message, code in ((veto, 131026), (decoy, 131026), (large, 131000)):
-                for index in range(171):
-                    await _receipt(
-                        session_maker,
-                        patch,
-                        "failed",
-                        message=message,
-                        signed=False,
-                        code=code,
-                        at=NOW - timedelta(seconds=index + 1),
-                        version=index,
-                    )
+                await _older_unsigned_failures(session_maker, patch, message, code, 171)
             await _receipt(
                 session_maker, patch, "failed", message=veto, code=131026, at=NOW - timedelta(seconds=1), version=500
             )
@@ -667,22 +731,9 @@ async def test_the_readable_history_of_a_provable_veto_is_chosen_whichever_id_it
                 await _receipt(session_maker, patch, "failed", message=message, signed=False, code=code)
             await _receipt(session_maker, patch, "failed", message=veto, code=131026, version=500)
             for message, envelopes in ((veto, 85), (decoy, 86), (large, 341)):
-                for index in range(envelopes):
-                    await _receipt(session_maker, patch, "sent", message=message, version=index)
+                await _sent_history(session_maker, patch, message, envelopes)
+    journals = await _signed_journal_counts(session_maker, veto, decoy, large)
     async with session_maker() as db:
-        journals = dict(
-            (
-                await db.execute(
-                    text(
-                        "SELECT m, (SELECT count(*) FROM whatsapp_events WHERE "
-                        + keys.SIGNED_PROCESSED
-                        + " AND wa_status_id_keys_v1(payload) && ARRAY[md5(m)]) "
-                        "FROM unnest(CAST(:ids AS text[])) AS m"
-                    ),
-                    {"ids": [veto, decoy, large]},
-                )
-            ).all()
-        )
         facts = dict(
             (
                 await db.execute(
@@ -690,13 +741,30 @@ async def test_the_readable_history_of_a_provable_veto_is_chosen_whichever_id_it
                 )
             ).all()
         )
+        if records == "projection":
+            unsigned_sources = dict(
+                (
+                    await db.execute(
+                        select(Callback.provider_message_id, func.count(func.distinct(Callback.whatsapp_event_id)))
+                        .join(WhatsAppEvent, WhatsAppEvent.id == Callback.whatsapp_event_id)
+                        .where(
+                            Callback.authenticity == INBOUND_AUTHENTICITY_UNVERIFIED,
+                            WhatsAppEvent.inbound_authenticity == INBOUND_AUTHENTICITY_UNVERIFIED,
+                            WhatsAppEvent.status == "processed",
+                        )
+                        .group_by(Callback.provider_message_id)
+                    )
+                ).all()
+            )
     if records == "projection":
         # The signed repeat is the same fact, so it upgrades nothing and adds
         # no row: three histories of 171 unverified projections each.
         assert [facts[m] for m in (veto, decoy, large)] == [171, 171, 171]
+        assert unsigned_sources == {message: 171 for message in (veto, decoy, large)}
         assert [journals[m] for m in (veto, decoy, large)] == [1, 0, 0]
     else:
         assert [journals[m] for m in (veto, decoy, large)] == [86, 86, 341]
+        assert [facts[m] for m in (veto, decoy, large)] == [1, 1, 1]
     await _next(session_maker, PERMANENT, ui_client, monkeypatch)
 
 
