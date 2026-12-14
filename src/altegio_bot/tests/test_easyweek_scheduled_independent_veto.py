@@ -21,7 +21,12 @@ from altegio_bot.tests.easyweek_voucher_followup_fixtures import (
 from altegio_bot.tests.easyweek_voucher_followup_send_fixtures import accepted
 from altegio_bot.tests.test_easyweek_scheduled_execution import authorize
 from altegio_bot.tests.test_easyweek_scheduled_execution import synthetic as synthetic
-from altegio_bot.tests.test_easyweek_scheduled_history_completeness import _more_envelopes, _receipt
+from altegio_bot.tests.test_easyweek_scheduled_history_completeness import (
+    _more_envelopes,
+    _receipt,
+    _sent_history,
+    _signed_journal_counts,
+)
 from altegio_bot.tests.test_easyweek_scheduled_legacy_repeats import (
     MESSAGE,
     PERMANENT,
@@ -123,9 +128,9 @@ async def test_prior_message_has_its_own_failure_evidence(
         if b_history == "incomplete":
             for version in range(limit):
                 await _receipt(session_maker, old, "sent", message=b, version=version)
-        for index in range(a_count - 1):
-            if many_ledger_facts:
-                # Distinct local facts, as opposed to repeated inbox envelopes.
+        if many_ledger_facts:
+            # Each unsigned failure contributes a distinct local fact.
+            for index in range(a_count - 1):
                 await _receipt(
                     session_maker,
                     old,
@@ -136,7 +141,11 @@ async def test_prior_message_has_its_own_failure_evidence(
                     at=NOW - timedelta(seconds=index + 1),
                     version=index,
                 )
-            else:
+        elif limit == 256:
+            await _sent_history(session_maker, old, a, a_count - 1)
+            assert await _signed_journal_counts(session_maker, a) == {a: a_count}
+        else:
+            for index in range(a_count - 1):
                 await _receipt(session_maker, old, "sent", message=a, version=index)
 
     if primary:
